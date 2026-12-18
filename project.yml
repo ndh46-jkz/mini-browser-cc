@@ -1,0 +1,23 @@
+name: MiniBrowserCC
+options:
+  bundleIdPrefix: local.minibrowser
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  MiniBrowserCC:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: MiniBrowserCC
+        excludes:
+          - "Info.plist"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.minibrowser.cc
+        INFOPLIST_FILE: MiniBrowserCC/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGN_IDENTITY: ""

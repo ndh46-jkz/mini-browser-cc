@@ -1,0 +1,1 @@
+[{"trigger":{"url-filter":"^https?://","url-filter-is-case-sensitive":true},"action":{"type":"css-display-none","selector":".gaBoxLinkDisplay"}},{"trigger":{"url-filter":"^[^:]+:(//)?([^/]+\\.)?accounts\\.google\\.com/gsi/iframe/select","resource-type":["image","style-sheet","script","font","media","raw","document"]},"action":{"type":"block"}}]
