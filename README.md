@@ -1,12 +1,33 @@
-# MiniBrowserCC (App phụ tối giản)
+# MiniCC (MiniBrowserCC)
 
-Khung app iOS SwiftUI + `WKWebView` tối giản, tích hợp bộ lọc AdBlock sạch từ Cốc Cốc iOS v146.0.208 (`light.txt`, `heavy.txt`, `extra.txt`), quản lý tab gom theo domain, dọn tab trùng, ấn giữ đóng tab để lưu **`"Đã check"` kèm note**, và hỗ trợ mở **`VideoGrid-Basecore`** cục bộ từ ứng dụng Tệp (không cần đẩy `Basecore` lên GitHub Public).
+Trình duyệt iOS tối giản viết bằng **SwiftUI + WKWebView**, tối ưu cho iPhone 11 (iOS 18.7) và build tự động thành file `.ipa` unsigned qua GitHub Actions (cài bằng LiveContainer / SideStore).
 
-## Cách build `.ipa` miễn phí bằng GitHub Actions
-1. Giải nén `mini-browser-cc-starter.zip` ra máy tính (hoặc Readdle Documents).
-2. Trên repo GitHub `mini-browser-cc`, upload **toàn bộ nội dung bên trong** (nhớ đảm bảo có thư mục ẩn `.github/workflows/build.yml`).
-3. Vào tab **Actions** → chọn workflow **Build Unsigned IPA** → chờ 3–5 phút → tải **MiniBrowserCC-ipa** ở mục **Artifacts**.
-4. Giải nén lấy `MiniBrowserCC.ipa`, cài lên iPhone 11 qua **SideStore / LiveContainer**.
+## Tính năng chính
 
-## Cách gắn `Basecore` kín đáo (offline)
-Mở ứng dụng **Tệp (Files)** → **Trên iPhone của tôi** → **MiniCC** → tạo thư mục `Basecore` rồi chép `index.html`, `Basecore.js`, `ccclb.js` vào đó.
+- **Chặn quảng cáo 4 mức** với cache 2 tầng (RAM + `WKContentRuleListStore`):
+  - `Tắt` — không nạp rule
+  - `Nhẹ` (`light.txt` + `extra.txt`, ~1.099 rule)
+  - `Vừa` (`medium.txt` + `extra.txt`, ~4.662 rule)
+  - `Mạnh` (`heavy.txt` + `extra.txt`, ~36.659 rule)
+- **Chặn cửa sổ bật lên (popup) kiểu Cốc Cốc:** chặn popup khác tên miền và link chuyển hướng quảng cáo, giữ nguyên link cùng tên miền; hiện thanh thông báo *Đã chặn N cửa sổ bật lên · Mở lại* tự ẩn sau 2 giây.
+- **Tối ưu hiệu năng & tab:** LRU pool giữ tối đa 3 `WKWebView` sống trong RAM, chặn tự phát media ở tab nền (`.all`), quản lý tab 3 tầng (`Tên miền → Tab mẹ → Tab con`) kèm thu gọn/mở rộng và Smart Back (`↩`) cho tab con quay về tab mẹ.
+- **Trang chủ Native (`minicc://home`):** thanh tìm kiếm mặc định Google (tùy chọn DuckDuckGo), tìm kiếm bằng ảnh nhanh (Yandex Images / Bing Visual), dấu trang truy cập nhanh.
+- **Hỗ trợ extension JS qua `miniCCBridge`:** nhập file `.js` trực tiếp trong Cài đặt, lưu API key (OpenRouter / Google AI Studio) cục bộ bằng iOS Keychain.
+- **Liên kết thư mục chỉ đọc** bằng Security-Scoped Bookmark.
+
+## Cấu trúc thư mục
+
+- `MiniBrowserCC/` — mã nguồn SwiftUI & `WKWebView`
+- `MiniBrowserCC/Resources/` — các bộ lọc `WKContentRuleList` (`light.txt`, `medium.txt`, `heavy.txt`, `extra.txt`)
+- `project.yml` — cấu hình XcodeGen
+- `.github/workflows/build.yml` — workflow build unsigned `.ipa` trên GitHub Actions
+
+## Build & cài đặt
+
+1. Push thay đổi lên nhánh `main` để GitHub Actions tự build.
+2. Vào tab **Actions** → chọn lần chạy mới nhất → tải file artifact `.ipa`.
+3. Cài vào LiveContainer / SideStore trên iPhone.
+
+## Lưu ý bảo mật
+
+Không commit API key, mật khẩu, PIN hay dữ liệu cá nhân vào repository.
