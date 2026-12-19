@@ -8,6 +8,7 @@ final class AdBlockManager {
     /// Cache trên RAM để đổi/mở tab mới dùng ngay (0ms), không đọc lại & compile lại file JSON lớn.
     private var memoryCache: [String: WKContentRuleList] = [:]
     private let cacheVersion = "v023"
+    private var applyTokens: [ObjectIdentifier: Int] = [:]
 
     func fileNames(for mode: AdBlockMode) -> [String] {
         switch mode {
@@ -20,9 +21,13 @@ final class AdBlockManager {
 
     func apply(mode: AdBlockMode, to controller: WKUserContentController, completion: @escaping () -> Void) {
         DispatchQueue.main.async {
-            controller.removeAllContentRuleLists()
+            let key = ObjectIdentifier(controller)
+            let token = (self.applyTokens[key] ?? 0) + 1
+            self.applyTokens[key] = token
+
             let files = self.fileNames(for: mode)
             guard !files.isEmpty else {
+                controller.removeAllContentRuleLists()
                 completion()
                 return
             }
@@ -77,6 +82,8 @@ final class AdBlockManager {
             }
 
             group.notify(queue: .main) {
+                guard self.applyTokens[key] == token else { return }
+                controller.removeAllContentRuleLists()
                 let ordered = loaded.sorted { $0.0 < $1.0 }.map { $0.1 }
                 for ruleList in ordered {
                     controller.add(ruleList)

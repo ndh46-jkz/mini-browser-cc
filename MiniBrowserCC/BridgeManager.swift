@@ -138,6 +138,9 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == Self.handlerName,
+              message.frameInfo.isMainFrame,
+              let senderHost = message.frameInfo.request.url?.host?.lowercased(),
+              senderHost.contains("xamvn"),
               let body = message.body as? [String: Any],
               let reqID = body["id"] as? String,
               let action = body["action"] as? String else {

@@ -23,12 +23,15 @@ enum SearchEngine: String, CaseIterable, Codable, Identifiable {
     }
 
     func searchURL(for query: String) -> String {
-        let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
         switch self {
         case .google:
-            return "https://www.google.com/search?q=\(encoded)"
+            var comps = URLComponents(string: "https://www.google.com/search")
+            comps?.queryItems = [URLQueryItem(name: "q", value: query)]
+            return comps?.string ?? "https://www.google.com/"
         case .duckduckgo:
-            return "https://duckduckgo.com/?q=\(encoded)"
+            var comps = URLComponents(string: "https://duckduckgo.com/")
+            comps?.queryItems = [URLQueryItem(name: "q", value: query)]
+            return comps?.string ?? "https://duckduckgo.com/"
         }
     }
 }

@@ -16,6 +16,11 @@ final class WebViewPool: ObservableObject {
     private var bridges: [UUID: BridgeManager] = [:]
     private var coordinators: [UUID: TabWebCoordinator] = [:]
     private var lruOrder: [UUID] = []
+    private var appliedModes: [UUID: AdBlockMode] = [:]
+
+    func setAppliedMode(tabID: UUID, mode: AdBlockMode) {
+        appliedModes[tabID] = mode
+    }
 
     func webView(for tab: BrowserTab,
                  adBlockMode: AdBlockMode,
@@ -45,6 +50,12 @@ final class WebViewPool: ObservableObject {
                 )
             }
             controller.attachIfNeeded(webView: existing, tabID: tab.id, mode: adBlockMode)
+            if appliedModes[tab.id] != adBlockMode {
+                appliedModes[tab.id] = adBlockMode
+                AdBlockManager.shared.apply(mode: adBlockMode, to: existing.configuration.userContentController) { [weak existing] in
+                    existing?.reload()
+                }
+            }
             return existing
         }
 
@@ -94,6 +105,7 @@ final class WebViewPool: ObservableObject {
         coordinators[tab.id] = coord
 
         evictIfNeeded(excluding: tab.id)
+        appliedModes[tab.id] = adBlockMode
         controller.attachIfNeeded(webView: wv, tabID: tab.id, mode: adBlockMode)
 
         AdBlockManager.shared.apply(mode: adBlockMode, to: config.userContentController) {
@@ -134,6 +146,7 @@ final class WebViewPool: ObservableObject {
         }
         bridges.removeValue(forKey: tabID)
         coordinators.removeValue(forKey: tabID)
+        appliedModes.removeValue(forKey: tabID)
     }
 
     private func touch(_ id: UUID) {
@@ -278,6 +291,10 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         self.onBlockPopup = onBlockPopup
     }
 
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        webView.reload()
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         let finalURL = webView.url?.absoluteString ?? tab.urlString
         let title = (webView.title?.isEmpty == false) ? (webView.title ?? finalURL) : finalURL
@@ -419,6 +436,7 @@ struct WebViewHost: UIViewRepresentable {
                 onBlockPopup: onBlockPopup
             )
             if controller.currentMode != adBlockMode {
+                pool.setAppliedMode(tabID: tab.id, mode: adBlockMode)
                 controller.applyAdBlock(mode: adBlockMode)
             }
         }

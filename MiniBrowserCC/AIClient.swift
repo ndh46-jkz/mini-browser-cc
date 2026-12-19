@@ -101,15 +101,18 @@ final class AIClient {
     }
 
     private func callGoogleAIStudio(_ req: AIRequestPayload, apiKey: String, completion: @escaping (Result<AIResponsePayload, Error>) -> Void) {
-        let model = req.model.isEmpty ? "gemini-2.5-flash" : req.model
-        let encodedKey = apiKey.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? apiKey
-        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(encodedKey)") else {
+        let rawModel = req.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowedModelChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+        let model = rawModel.isEmpty ? "gemini-2.5-flash" : rawModel
+        guard model.unicodeScalars.allSatisfy({ allowedModelChars.contains($0) }),
+              let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent") else {
             completion(.failure(AIClientError.invalidURL))
             return
         }
         var request = URLRequest(url: url, timeoutInterval: 85)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
 
         var body: [String: Any] = [
             "contents": [
