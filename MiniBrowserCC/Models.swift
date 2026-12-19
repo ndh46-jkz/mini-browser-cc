@@ -410,6 +410,24 @@ final class BrowserStore: ObservableObject {
                     prevTabID: UUID? = nil) -> BrowserTab {
         let resolved = URLNormalizer.coerceInputToURL(urlString, engine: searchEngine)
         if resolved.lowercased() != URLNormalizer.homeURL, let existing = bestExistingTab(matching: resolved) {
+            // Nếu mở làm tab con trong nhánh `targetRootID` và tab trùng đang đứng lẻ (chưa thuộc hệ thống),
+            // kéo thẳng tab đó về làm tab con của nhánh hiện tại (giữ nguyên groupTag, lịch sử, WKWebView).
+            if let targetRootID = groupRootID,
+               existing.id != targetRootID,
+               existing.groupRootID == nil,
+               childTabs(of: existing.id).isEmpty,
+               tabs.contains(where: { $0.id == targetRootID }),
+               let idx = tabs.firstIndex(where: { $0.id == existing.id }) {
+                tabs[idx].groupRootID = targetRootID
+                saveState()
+                let adopted = tabs[idx]
+                if activate {
+                    activeTabID = adopted.id
+                } else {
+                    showOpenedToast(tabID: adopted.id, label: "Đã gom tab có sẵn vào nhánh")
+                }
+                return adopted
+            }
             if activate {
                 activeTabID = existing.id
             }
