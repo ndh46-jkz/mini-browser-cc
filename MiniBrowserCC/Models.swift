@@ -546,6 +546,9 @@ final class BrowserStore: ObservableObject {
         guard let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale) else {
             return nil
         }
+        if isStale {
+            _ = saveBasecoreFolderBookmark(url: url)
+        }
         return url
     }
 
