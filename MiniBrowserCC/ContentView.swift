@@ -229,7 +229,42 @@ struct ContentView: View {
             }
 
             // Toast nổi 2 giây trên cao — không bị tắt bởi chạm chỗ khác, chạm bút chì mới mở nhập lý do
-            if let toast = store.activeCheckedToast {
+            if let dup = store.activeDuplicateToast {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.body.weight(.bold))
+                        .foregroundColor(.white)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(dup.message)
+                            .font(.caption.bold())
+                            .foregroundColor(.white)
+                            .lineLimit(2)
+                        Text(dup.title)
+                            .font(.caption2)
+                            .foregroundColor(.white.opacity(0.9))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        store.dismissDuplicateToast()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.bold())
+                            .foregroundColor(.white.opacity(0.9))
+                            .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color.orange.opacity(0.96))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .shadow(color: .black.opacity(0.28), radius: 12, y: 5)
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(55)
+            } else if let toast = store.activeCheckedToast {
                 HStack(spacing: 10) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundColor(.green)
@@ -369,6 +404,20 @@ struct ContentView: View {
         guard var tab = store.activeTab else { return }
         URLTextField.dismissKeyboard()
         let target = URLNormalizer.coerceInputToURL(raw, engine: store.searchEngine)
+        if target.lowercased() != URLNormalizer.homeURL,
+           let existing = store.bestExistingTab(matching: target, excluding: tab.id) {
+            let currentHasChildren = !store.childTabs(of: tab.id).isEmpty
+            let currentHasGroup = (tab.groupTag?.isEmpty == false)
+            if tab.isHomeFromHold == true && !currentHasChildren && !currentHasGroup {
+                let holdID = tab.id
+                store.activeTabID = existing.id
+                store.closeTab(holdID)
+            } else {
+                store.activeTabID = existing.id
+            }
+            store.showDuplicateToast(for: existing)
+            return
+        }
         tab.urlString = target
         tab.title = target == URLNormalizer.homeURL ? "Trang chủ" : "Đang tải…"
         tab.isHomeFromHold = nil
@@ -681,6 +730,8 @@ struct TabsSheet: View {
     @State private var selectedChip: String = ""
     @State private var collapsedParents: Set<UUID> = []
     @State private var groupTargetTab: BrowserTab?
+    @State private var confirmCloseParent: BrowserTab?
+    @State private var didInitExpand = false
 
     private struct TabCluster: Identifiable {
         let root: BrowserTab
@@ -754,10 +805,11 @@ struct TabsSheet: View {
             List {
                 if store.duplicateTabCount > 0 {
                     Button {
-                        store.removeDuplicateTabs()
+                        _ = store.removeDuplicateTabs()
                     } label: {
-                        Label("Dọn \(store.duplicateTabCount) tab trùng", systemImage: "sparkles")
+                        Label("Dọn \(store.duplicateTabCount) tab trùng (ưu tiên giữ trong hệ thống)", systemImage: "sparkles")
                             .foregroundColor(.orange)
+                            .font(.subheadline.weight(.semibold))
                     }
                 }
 
@@ -786,7 +838,7 @@ struct TabsSheet: View {
                         .padding(.vertical, 20)
                 } else {
                     ForEach(sortedClusters) { cluster in
-                        let isExpanded = cluster.hasActive || !collapsedParents.contains(cluster.root.id)
+                        let isExpanded = !collapsedParents.contains(cluster.root.id)
                         Section {
                             tabRow(cluster.root, isChild: false, childCount: cluster.children.count, isExpanded: isExpanded)
                             if isExpanded {
@@ -799,7 +851,48 @@ struct TabsSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .listSectionSpacing(6)
             .searchable(text: $searchText, prompt: "Tìm tab…")
+            .onAppear {
+                if !didInitExpand {
+                    didInitExpand = true
+                    if let rootID = activeRootID {
+                        collapsedParents.remove(rootID)
+                    }
+                }
+            }
+            .confirmationDialog(
+                "Đóng tab mẹ này?",
+                isPresented: Binding(
+                    get: { confirmCloseParent != nil },
+                    set: { if !$0 { confirmCloseParent = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let parent = confirmCloseParent {
+                    let count = store.childTabs(of: parent.id).count
+                    Button("Đóng cả nhánh (\(count + 1))", role: .destructive) {
+                        store.closeGroup(rootID: parent.id, markChecked: false)
+                        confirmCloseParent = nil
+                    }
+                    Button("Đóng & đánh dấu cả nhánh Đã check") {
+                        store.closeGroup(rootID: parent.id, markChecked: true)
+                        confirmCloseParent = nil
+                    }
+                    Button("Chỉ đóng tab mẹ (đôn tab con lên)") {
+                        store.closeTab(parent.id)
+                        confirmCloseParent = nil
+                    }
+                    Button("Hủy", role: .cancel) {
+                        confirmCloseParent = nil
+                    }
+                }
+            } message: {
+                if let parent = confirmCloseParent {
+                    let count = store.childTabs(of: parent.id).count
+                    Text("Tab mẹ đang chứa \(count) tab con. Chọn cách đóng để tránh xóa nhầm.")
+                }
+            }
             .navigationTitle("Tab (\(store.tabs.count))")
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
@@ -924,25 +1017,53 @@ struct TabsSheet: View {
                     }
                 } label: {
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.caption2.bold())
+                        .font(.caption.bold())
                         .foregroundColor(.secondary)
-                        .frame(width: 22, height: 28)
+                        .frame(width: 30, height: 34)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
             }
 
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                store.closeTab(tab.id)
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundColor(.secondary.opacity(0.75))
-                    .font(.title3)
-                    .frame(width: 28, height: 30)
-                    .contentShape(Rectangle())
+            if !isChild {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    if childCount > 0 {
+                        confirmCloseParent = tab
+                    } else {
+                        store.closeTab(tab.id)
+                    }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundColor(.secondary.opacity(0.75))
+                        .font(.title3)
+                        .frame(width: 28, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
             }
-            .buttonStyle(.borderless)
+        }
+        .listRowInsets(EdgeInsets(top: 7, leading: 12, bottom: 7, trailing: 10))
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if isChild {
+                Button(role: .destructive) {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    store.closeTab(tab.id)
+                } label: {
+                    Label("Đóng", systemImage: "xmark.circle.fill")
+                }
+            }
+        }
+        .swipeActions(edge: .leading, allowsFullSwipe: false) {
+            if isChild && !tab.isHome {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    store.closeAndMarkCheckedImmediate(tab)
+                } label: {
+                    Label("Đã check", systemImage: "checkmark.circle.fill")
+                }
+                .tint(.green)
+            }
         }
         .contextMenu {
             Button("Thêm vào nhóm thẻ", systemImage: "folder.badge.plus") {
