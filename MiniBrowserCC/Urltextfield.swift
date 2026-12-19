@@ -1,0 +1,148 @@
+import SwiftUI
+import UIKit
+
+/// Wrapper quanh UITextField để:
+/// 1. Chạm vào thanh URL tự động bôi đen toàn bộ văn bản (ổn định trên iOS 18).
+/// 2. Dùng bàn phím `.webSearch` có sẵn phím dấu cách (spacebar) và dấu chấm.
+/// 3. Hỗ trợ focus tự động từ bên ngoài (ví dụ khi giữ nút Tabs mở tab mới).
+struct URLTextField: UIViewRepresentable {
+    var placeholder: String
+    @Binding var text: String
+    @Binding var requestFocus: Bool
+    var textAlignment: NSTextAlignment = .left
+    var onSubmit: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> UITextField {
+        let tf = UITextField()
+        tf.placeholder = placeholder
+        tf.text = text
+        tf.textAlignment = textAlignment
+        tf.font = UIFont.systemFont(ofSize: 14)
+        tf.autocapitalizationType = .none
+        tf.autocorrectionType = .no
+        tf.keyboardType = .webSearch
+        tf.returnKeyType = .go
+        tf.clearButtonMode = .whileEditing
+        tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tf.delegate = context.coordinator
+        tf.addTarget(context.coordinator, action: #selector(Coordinator.textChanged(_:)), for: .editingChanged)
+        return tf
+    }
+
+    func updateUIView(_ uiView: UITextField, context: Context) {
+        context.coordinator.parent = self
+        if uiView.placeholder != placeholder {
+            uiView.placeholder = placeholder
+        }
+        if !uiView.isFirstResponder && uiView.text != text {
+            uiView.text = text
+        }
+        if requestFocus {
+            DispatchQueue.main.async {
+                self.requestFocus = false
+                uiView.becomeFirstResponder()
+                uiView.selectAll(nil)
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var parent: URLTextField
+
+        init(_ parent: URLTextField) {
+            self.parent = parent
+        }
+
+        @objc func textChanged(_ sender: UITextField) {
+            parent.text = sender.text ?? ""
+        }
+
+        func textFieldDidBeginEditing(_ textField: UITextField) {
+            DispatchQueue.main.async {
+                textField.selectAll(nil)
+            }
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            parent.text = textField.text ?? ""
+            textField.resignFirstResponder()
+            parent.onSubmit()
+            return true
+        }
+    }
+}
+
+/// Nút UIKit kết hợp Tap + Long-Press ổn định tuyệt đối trên iOS 18.
+/// Tắt safeAreaRegions trên UIHostingController để nút KHÔNG bị nhô lên khi mở bàn phím.
+struct TapAndLongPressButton<Content: View>: UIViewRepresentable {
+    var minimumDuration: TimeInterval = 0.38
+    var onTap: () -> Void
+    var onLongPress: () -> Void
+    @ViewBuilder var content: () -> Content
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onTap: onTap, onLongPress: onLongPress)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView()
+        container.backgroundColor = .clear
+        container.clipsToBounds = false
+
+        let host = UIHostingController(rootView: content())
+        host.view.backgroundColor = .clear
+        host.view.isUserInteractionEnabled = false
+        if #available(iOS 16.4, *) {
+            host.safeAreaRegions = []
+        }
+        host.view.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(host.view)
+        NSLayoutConstraint.activate([
+            host.view.topAnchor.constraint(equalTo: container.topAnchor),
+            host.view.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            host.view.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            host.view.trailingAnchor.constraint(equalTo: container.trailingAnchor)
+        ])
+        context.coordinator.host = host
+
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap))
+        let longPress = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleLongPress(_:)))
+        longPress.minimumPressDuration = minimumDuration
+        tap.require(toFail: longPress)
+
+        container.addGestureRecognizer(tap)
+        container.addGestureRecognizer(longPress)
+        return container
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onTap = onTap
+        context.coordinator.onLongPress = onLongPress
+        context.coordinator.host?.rootView = content()
+    }
+
+    final class Coordinator: NSObject {
+        var onTap: () -> Void
+        var onLongPress: () -> Void
+        var host: UIHostingController<Content>?
+
+        init(onTap: @escaping () -> Void, onLongPress: @escaping () -> Void) {
+            self.onTap = onTap
+            self.onLongPress = onLongPress
+        }
+
+        @objc func handleTap() {
+            onTap()
+        }
+
+        @objc func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
+            if recognizer.state == .began {
+                onLongPress()
+            }
+        }
+    }
+}
