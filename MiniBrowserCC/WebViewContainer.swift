@@ -303,7 +303,9 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
             let nextForward = webView.canGoForward
             if ctrl.canGoBack != nextBack { ctrl.canGoBack = nextBack }
             if ctrl.canGoForward != nextForward { ctrl.canGoForward = nextForward }
-            ctrl.scanMedia()
+            if bridge?.store?.showMediaFloatingButton == true {
+                ctrl.scanMedia()
+            }
         }
         onPageChange(tab.id, finalURL, title)
 
