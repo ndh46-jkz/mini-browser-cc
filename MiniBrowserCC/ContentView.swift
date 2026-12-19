@@ -851,7 +851,7 @@ struct TabsSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .listSectionSpacing(6)
+            .compactSectionSpacing()
             .searchable(text: $searchText, prompt: "Tìm tab…")
             .onAppear {
                 if !didInitExpand {
@@ -1393,6 +1393,17 @@ struct SettingsSheet: View {
                     basecoreStatusMsg = "Lỗi chọn thư mục: \(err.localizedDescription)"
                 }
             }
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func compactSectionSpacing() -> some View {
+        if #available(iOS 17.0, *) {
+            self.listSectionSpacing(6)
+        } else {
+            self
         }
     }
 }
