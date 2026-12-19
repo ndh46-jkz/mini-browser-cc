@@ -98,6 +98,7 @@ final class WebViewPool: ObservableObject {
         )
         wv.navigationDelegate = coord
         wv.uiDelegate = coord
+        coord.attachObservers(to: wv)
         bridge.webView = wv
 
         entries[tab.id] = wv
@@ -137,6 +138,7 @@ final class WebViewPool: ObservableObject {
 
     func remove(tabID: UUID) {
         lruOrder.removeAll { $0 == tabID }
+        coordinators[tabID]?.invalidateObservers()
         if let wv = entries.removeValue(forKey: tabID) {
             wv.stopLoading()
             wv.configuration.userContentController.removeScriptMessageHandler(forName: BridgeManager.handlerName)
@@ -258,6 +260,58 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
     var onOpenOutside: (String, Bool) -> Void
     var onShareFile: (URL) -> Void
     var onBlockPopup: (String) -> Void
+    private var observations: [NSKeyValueObservation] = []
+
+    deinit {
+        invalidateObservers()
+    }
+
+    func invalidateObservers() {
+        observations.forEach { $0.invalidate() }
+        observations.removeAll()
+    }
+
+    /// Theo dõi trực tiếp `url`, `title`, `canGoBack`, `canGoForward` bằng KVO để bắt kịp redirect & SPA.
+    func attachObservers(to webView: WKWebView) {
+        invalidateObservers()
+        observations = [
+            webView.observe(\.url, options: [.new]) { [weak self, weak webView] _, _ in
+                guard let self = self, let wv = webView else { return }
+                self.syncLiveMetadata(from: wv)
+            },
+            webView.observe(\.title, options: [.new]) { [weak self, weak webView] _, _ in
+                guard let self = self, let wv = webView else { return }
+                self.syncLiveMetadata(from: wv)
+            },
+            webView.observe(\.canGoBack, options: [.new]) { [weak self, weak webView] _, _ in
+                guard let self = self, let wv = webView else { return }
+                DispatchQueue.main.async {
+                    if let ctrl = self.controller, ctrl.activeTabID == self.tab.id, ctrl.canGoBack != wv.canGoBack {
+                        ctrl.canGoBack = wv.canGoBack
+                    }
+                }
+            },
+            webView.observe(\.canGoForward, options: [.new]) { [weak self, weak webView] _, _ in
+                guard let self = self, let wv = webView else { return }
+                DispatchQueue.main.async {
+                    if let ctrl = self.controller, ctrl.activeTabID == self.tab.id, ctrl.canGoForward != wv.canGoForward {
+                        ctrl.canGoForward = wv.canGoForward
+                    }
+                }
+            }
+        ]
+    }
+
+    private func syncLiveMetadata(from webView: WKWebView) {
+        guard let url = webView.url else { return }
+        let urlStr = url.absoluteString
+        guard !urlStr.isEmpty, urlStr != "about:blank" else { return }
+        let nextTitle = (webView.title?.isEmpty == false) ? (webView.title ?? urlStr) : (tab.title.isEmpty ? urlStr : tab.title)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.onPageChange(self.tab.id, urlStr, nextTitle)
+        }
+    }
 
     init(tab: BrowserTab,
          bridge: BridgeManager,

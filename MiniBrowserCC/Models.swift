@@ -79,6 +79,12 @@ struct BrowserTab: Identifiable, Codable, Equatable {
     var createdAt: Date = Date()
     /// `nil` = Tab mẹ (top-level). Khác `nil` = Tab con thuộc về `groupRootID`.
     var groupRootID: UUID? = nil
+    /// `true` khi mở tab Trang chủ trống do nhấn giữ nút vuông Tabs (bấm Back sẽ tự đóng & quay lại).
+    var isHomeFromHold: Bool? = nil
+    /// Tab trước đó khi nhấn giữ nút Tabs mở trang chủ trống.
+    var prevTabID: UUID? = nil
+    /// Tên nhóm thẻ tùy chỉnh do người dùng gắn (nil = chưa thuộc nhóm nào).
+    var groupTag: String? = nil
 
     var isHome: Bool {
         urlString.lowercased() == URLNormalizer.homeURL
@@ -177,6 +183,7 @@ final class BrowserStore: ObservableObject {
     @Published var activeTabID: UUID?
     @Published var checkedEntries: [CheckedEntry] = []
     @Published var bookmarks: [BookmarkItem] = []
+    @Published var customGroups: [String] = []
     @Published var adBlockMode: AdBlockMode = .light {
         didSet { saveState() }
     }
@@ -240,6 +247,54 @@ final class BrowserStore: ObservableObject {
         tab.groupRootID ?? tab.id
     }
 
+    /// Danh sách nhóm thẻ tùy chỉnh hiện có (gồm nhóm đã tạo + nhóm đang gắn trên tab).
+    var availableGroups: [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for g in customGroups {
+            let trimmed = g.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && seen.insert(trimmed.lowercased()).inserted {
+                result.append(trimmed)
+            }
+        }
+        for tab in tabs {
+            if let g = tab.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !g.isEmpty,
+               seen.insert(g.lowercased()).inserted {
+                result.append(g)
+            }
+        }
+        return result
+    }
+
+    /// Các nhóm thẻ đang thực sự có ít nhất 1 tab mở.
+    var activeTabGroups: [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for tab in tabs {
+            if let g = tab.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !g.isEmpty,
+               seen.insert(g.lowercased()).inserted {
+                result.append(g)
+            }
+        }
+        return result
+    }
+
+    func assignGroup(_ name: String?, to tabID: UUID) {
+        guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            tabs[idx].groupTag = nil
+        } else {
+            tabs[idx].groupTag = trimmed
+            if !customGroups.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                customGroups.append(trimmed)
+            }
+        }
+        saveState()
+    }
+
     var duplicateTabCount: Int {
         var seen = Set<String>()
         var dupes = 0
@@ -270,10 +325,21 @@ final class BrowserStore: ObservableObject {
     }
 
     @discardableResult
-    func openNewTab(urlString: String = URLNormalizer.homeURL, title: String = "Trang chủ", activate: Bool = true, groupRootID: UUID? = nil) -> BrowserTab {
+    func openNewTab(urlString: String = URLNormalizer.homeURL,
+                    title: String = "Trang chủ",
+                    activate: Bool = true,
+                    groupRootID: UUID? = nil,
+                    isHomeFromHold: Bool = false,
+                    prevTabID: UUID? = nil) -> BrowserTab {
         let resolved = URLNormalizer.coerceInputToURL(urlString, engine: searchEngine)
         let tabTitle = resolved == URLNormalizer.homeURL ? "Trang chủ" : title
-        let tab = BrowserTab(urlString: resolved, title: tabTitle, groupRootID: groupRootID)
+        let tab = BrowserTab(
+            urlString: resolved,
+            title: tabTitle,
+            groupRootID: groupRootID,
+            isHomeFromHold: isHomeFromHold ? true : nil,
+            prevTabID: prevTabID
+        )
         tabs.insert(tab, at: 0)
         if activate {
             activeTabID = tab.id
@@ -438,6 +504,11 @@ final class BrowserStore: ObservableObject {
         return checkedEntries.first(where: { $0.normalizedURL == key })
     }
 
+    func containsBookmark(urlString: String) -> Bool {
+        let key = URLNormalizer.normalize(urlString)
+        return bookmarks.contains { URLNormalizer.normalize($0.urlString) == key }
+    }
+
     func addBookmark(title: String, urlString: String) {
         let coerced = URLNormalizer.coerceInputToURL(urlString, engine: searchEngine)
         guard coerced != URLNormalizer.homeURL else { return }
@@ -560,6 +631,7 @@ final class BrowserStore: ObservableObject {
         var searchEngine: SearchEngine?
         var bookmarks: [BookmarkItem]?
         var showMediaFloatingButton: Bool?
+        var customGroups: [String]?
     }
 
     /// Ghi JSON nền có debounce để đóng/sửa tab không bị khựng trên luồng chính.
@@ -571,7 +643,8 @@ final class BrowserStore: ObservableObject {
             adBlockMode: adBlockMode,
             searchEngine: searchEngine,
             bookmarks: bookmarks,
-            showMediaFloatingButton: showMediaFloatingButton
+            showMediaFloatingButton: showMediaFloatingButton,
+            customGroups: customGroups
         )
         let targetURL = stateURL
         pendingSaveWork?.cancel()
@@ -594,5 +667,6 @@ final class BrowserStore: ObservableObject {
         searchEngine = snap.searchEngine ?? .google
         bookmarks = snap.bookmarks ?? []
         showMediaFloatingButton = snap.showMediaFloatingButton ?? false
+        customGroups = snap.customGroups ?? []
     }
 }

@@ -32,15 +32,47 @@ struct ContentView: View {
     @State private var shareFileURL: URL?
     @State private var blockedPopupURLs: [String] = []
     @State private var popupDismissWorkItem: DispatchWorkItem?
-    
+    @State private var groupPickerTabID: UUID?
+    @State private var quickNotice: String?
+    @State private var quickNoticeWorkItem: DispatchWorkItem?
+
     private var activeTabIsHome: Bool {
         store.activeTab?.isHome ?? true
     }
 
-    /// True khi đang ở trang đầu tiên của 1 Tab con -> nút Back chuyển thành Smart Back (đóng tab con & về Tab mẹ).
+    private var isSmartHomeFromHold: Bool {
+        guard let tab = store.activeTab, tab.isHome else { return false }
+        return tab.isHomeFromHold == true && tab.prevTabID != nil
+    }
+
+    /// True khi đang ở tab Trang chủ mở do nhấn giữ nút Tabs, hoặc ở trang đầu tiên của 1 Tab con.
     private var isSmartBackActive: Bool {
-        guard let tab = store.activeTab, !tab.isHome else { return false }
+        guard let tab = store.activeTab else { return false }
+        if isSmartHomeFromHold { return true }
+        guard !tab.isHome else { return false }
         return tab.groupRootID != nil && !webController.canGoBack
+    }
+
+    /// Ưu tiên URL thật trực tiếp từ WKWebView để menu thanh URL không dùng nhầm link cũ.
+    private func currentLiveURL() -> String {
+        if !activeTabIsHome, let live = webController.webView?.url?.absoluteString, !live.isEmpty, live != "about:blank" {
+            return live
+        }
+        return store.activeTab?.urlString ?? URLNormalizer.homeURL
+    }
+
+    private func showQuickNotice(_ message: String) {
+        quickNoticeWorkItem?.cancel()
+        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+            quickNotice = message
+        }
+        let work = DispatchWorkItem {
+            withAnimation(.easeOut(duration: 0.2)) {
+                quickNotice = nil
+            }
+        }
+        quickNoticeWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: work)
     }
 
     private var activeChecked: CheckedEntry? {
@@ -252,6 +284,22 @@ struct ContentView: View {
                 .padding(.top, 10)
                 .transition(.move(edge: .top).combined(with: .opacity))
                 .zIndex(49)
+            } else if let notice = quickNotice {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundColor(.green)
+                    Text(notice)
+                        .font(.subheadline.weight(.medium))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(.ultraThickMaterial)
+                .clipShape(Capsule())
+                .shadow(color: .black.opacity(0.16), radius: 12, y: 5)
+                .padding(.horizontal, 24)
+                .padding(.top, 10)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(48)
             }
         }
         .onAppear {
@@ -261,9 +309,20 @@ struct ContentView: View {
             }
         }
         .onChange(of: store.activeTabID) { _ in
+            URLTextField.dismissKeyboard()
             addressText = store.activeTab?.urlString ?? URLNormalizer.homeURL
             webController.detectedMediaURLs = []
             clearBlockedPopups()
+        }
+        .sheet(isPresented: Binding(
+            get: { groupPickerTabID != nil },
+            set: { if !$0 { groupPickerTabID = nil } }
+        )) {
+            if let tabID = groupPickerTabID, let tab = store.tabs.first(where: { $0.id == tabID }) {
+                GroupPickerSheet(store: store, tab: tab) { message in
+                    showQuickNotice(message)
+                }
+            }
         }
         .sheet(isPresented: $showTabs) {
             TabsSheet(store: store)
@@ -308,9 +367,12 @@ struct ContentView: View {
 
     private func navigateActiveTab(to raw: String) {
         guard var tab = store.activeTab else { return }
+        URLTextField.dismissKeyboard()
         let target = URLNormalizer.coerceInputToURL(raw, engine: store.searchEngine)
         tab.urlString = target
         tab.title = target == URLNormalizer.homeURL ? "Trang chủ" : "Đang tải…"
+        tab.isHomeFromHold = nil
+        tab.prevTabID = nil
         store.activeTab = tab
         addressText = target
         clearBlockedPopups()
@@ -335,7 +397,19 @@ struct ContentView: View {
     }
 
     private func handleBackTap() {
-        guard let tab = store.activeTab, !tab.isHome else { return }
+        URLTextField.dismissKeyboard()
+        guard let tab = store.activeTab else { return }
+        if tab.isHome {
+            if tab.isHomeFromHold == true, let prevID = tab.prevTabID {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                let holdID = tab.id
+                if store.tabs.contains(where: { $0.id == prevID }) {
+                    store.activeTabID = prevID
+                }
+                store.closeTab(holdID)
+            }
+            return
+        }
         if webController.canGoBack {
             webController.goBack()
         } else if let parentID = tab.groupRootID {
@@ -394,10 +468,32 @@ struct ContentView: View {
                 }
                 if !activeTabIsHome {
                     Button("Copy link sạch", systemImage: "link") {
-                        UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(addressText)
+                        let live = currentLiveURL()
+                        UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(live)
+                        showQuickNotice("Đã copy link sạch")
                     }
-                    Button("Về trang chủ", systemImage: "house") {
-                        navigateActiveTab(to: URLNormalizer.homeURL)
+                    Button("Thêm vào nhóm thẻ", systemImage: "folder.badge.plus") {
+                        if let tab = store.activeTab {
+                            groupPickerTabID = tab.id
+                        }
+                    }
+                    Button("Thêm vào dấu trang nhanh", systemImage: "star") {
+                        let live = currentLiveURL()
+                        if store.containsBookmark(urlString: live) {
+                            showQuickNotice("Đã có trong dấu trang nhanh")
+                        } else {
+                            let title = store.activeTab?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            let fallback = store.activeTab?.domain ?? live
+                            store.addBookmark(title: (title.isEmpty || title == "Đang tải…") ? fallback : title, urlString: live)
+                            showQuickNotice("Đã thêm vào dấu trang nhanh")
+                        }
+                    }
+                    Button("Đóng & Đã check", systemImage: "checkmark.circle") {
+                        if var tab = store.activeTab {
+                            let live = currentLiveURL()
+                            tab.urlString = live
+                            store.closeAndMarkCheckedImmediate(tab)
+                        }
                     }
                 }
             }
@@ -406,12 +502,20 @@ struct ContentView: View {
             TapAndLongPressButton(
                 minimumDuration: 0.38,
                 onTap: {
+                    URLTextField.dismissKeyboard()
                     showTabs = true
                 },
                 onLongPress: {
-                    guard !activeTabIsHome else { return }
+                    guard !activeTabIsHome, let current = store.activeTab else { return }
+                    URLTextField.dismissKeyboard()
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    store.openNewTab(urlString: URLNormalizer.homeURL, title: "Trang chủ", activate: true)
+                    store.openNewTab(
+                        urlString: URLNormalizer.homeURL,
+                        title: "Trang chủ",
+                        activate: true,
+                        isHomeFromHold: true,
+                        prevTabID: current.id
+                    )
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
                         focusHomeSearch = true
                     }
@@ -475,30 +579,173 @@ struct BackHistorySheet: View {
     }
 }
 
-/// Trình quản lý Tab 3 tầng: Tên miền -> Tab mẹ -> Tab con.
-/// - Tên miền của tab đang mở luôn tự đưa lên đầu danh sách.
-/// - Mỗi tên miền có nút thu gọn / bung ra ngay cạnh tên.
+enum TabFilterSection: String, CaseIterable, Identifiable {
+    case all = "Tất cả"
+    case group = "Nhóm thẻ"
+    case domain = "Domain"
+    var id: String { rawValue }
+}
+
+/// Bảng chọn nhóm thẻ tùy chỉnh (dùng chung cho nhấn giữ thanh URL & nhấn giữ thẻ tab).
+struct GroupPickerSheet: View {
+    @ObservedObject var store: BrowserStore
+    let tab: BrowserTab
+    var onDone: ((String) -> Void)? = nil
+    @Environment(\.dismiss) var dismiss
+    @State private var newGroupName = ""
+
+    private var currentGroup: String? {
+        store.tabs.first(where: { $0.id == tab.id })?.groupTag
+    }
+
+    var body: some View {
+        NavigationView {
+            List {
+                Section("Tạo nhóm mới") {
+                    HStack(spacing: 8) {
+                        TextField("Nhập tên nhóm…", text: $newGroupName)
+                            .submitLabel(.done)
+                            .onSubmit { saveNewGroup() }
+                        Button("Thêm") {
+                            saveNewGroup()
+                        }
+                        .disabled(newGroupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+
+                if !store.availableGroups.isEmpty {
+                    Section("Nhóm có sẵn") {
+                        ForEach(store.availableGroups, id: \.self) { group in
+                            Button {
+                                store.assignGroup(group, to: tab.id)
+                                onDone?("Đã thêm vào \"\(group)\"")
+                                dismiss()
+                            } label: {
+                                HStack {
+                                    Text(group)
+                                        .foregroundColor(.primary)
+                                    Spacer()
+                                    if currentGroup?.caseInsensitiveCompare(group) == .orderedSame {
+                                        Image(systemName: "checkmark")
+                                            .foregroundColor(.blue)
+                                            .font(.subheadline.bold())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let existing = currentGroup, !existing.isEmpty {
+                    Section {
+                        Button("Bỏ khỏi nhóm \"\(existing)\"", role: .destructive) {
+                            store.assignGroup(nil, to: tab.id)
+                            onDone?("Đã bỏ khỏi nhóm")
+                            dismiss()
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Thêm vào nhóm thẻ")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Đóng") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func saveNewGroup() {
+        let trimmed = newGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        store.assignGroup(trimmed, to: tab.id)
+        onDone?("Đã thêm vào \"\(trimmed)\"")
+        dismiss()
+    }
+}
+
+/// Trình quản lý Tab v0.2.4:
+/// - Giữ giao diện `.insetGrouped` gốc của iOS.
+/// - Mặc định sắp theo thời gian mới mở (`createdAt`) lên đầu; tab con luôn đi cùng tab mẹ.
+/// - Nhóm chứa tab đang mở tự bung ra, kéo lên đầu và đánh dấu bằng chấm xanh (không hiện chữ "Đang mở").
+/// - Thanh lọc gom 2 mục lớn: Nhóm thẻ | Domain (kèm Tất cả).
+/// - Không có `#id`, không có trái tim Yêu thích, không có nút `⋯` trên thẻ tab (chỉ nhấn giữ).
+/// - Tên nhóm nằm ở cuối bên phải (trước mũi tên gập / nút `×`); tiêu đề & URL dài tự cắt `…` cách một khoảng.
 struct TabsSheet: View {
     @ObservedObject var store: BrowserStore
     @Environment(\.dismiss) var dismiss
     @State private var searchText = ""
-    @State private var collapsedDomains: Set<String> = []
+    @State private var filterSection: TabFilterSection = .all
+    @State private var selectedChip: String = ""
+    @State private var collapsedParents: Set<UUID> = []
+    @State private var groupTargetTab: BrowserTab?
 
-    private var activeDomain: String {
-        guard let current = store.activeTab else { return "" }
-        let rootID = store.groupRootID(for: current)
-        if let root = store.tabs.first(where: { $0.id == rootID }) {
-            return root.domain
-        }
-        return current.domain
+    private struct TabCluster: Identifiable {
+        let root: BrowserTab
+        let children: [BrowserTab]
+        let latestAt: Date
+        let hasActive: Bool
+        var id: UUID { root.id }
     }
 
-    private var sortedDomainGroups: [(domain: String, roots: [BrowserTab])] {
-        let currentDomain = activeDomain
-        return store.parentTabsGroupedByDomain.sorted { lhs, rhs in
-            if lhs.domain == currentDomain && rhs.domain != currentDomain { return true }
-            if rhs.domain == currentDomain && lhs.domain != currentDomain { return false }
-            return lhs.domain < rhs.domain
+    private var activeRootID: UUID? {
+        guard let active = store.activeTab else { return nil }
+        return store.groupRootID(for: active)
+    }
+
+    private var openDomains: [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for tab in store.tabs where !tab.isHome {
+            let d = tab.domain
+            if seen.insert(d).inserted {
+                result.append(d)
+            }
+        }
+        return result.sorted()
+    }
+
+    private var chipOptions: [String] {
+        switch filterSection {
+        case .all: return []
+        case .group: return store.activeTabGroups
+        case .domain: return openDomains
+        }
+    }
+
+    private var sortedClusters: [TabCluster] {
+        let tabIDs = Set(store.tabs.map { $0.id })
+        let roots = store.tabs.filter { tab in
+            guard let rootID = tab.groupRootID else { return true }
+            return !tabIDs.contains(rootID)
+        }
+        let activeID = store.activeTabID
+        let currentRootID = activeRootID
+
+        var clusters = roots.map { root -> TabCluster in
+            let children = store.childTabs(of: root.id).sorted { $0.createdAt > $1.createdAt }
+            let latestAt = children.reduce(root.createdAt) { max($0, $1.createdAt) }
+            let hasActive = (root.id == currentRootID) || (root.id == activeID) || children.contains(where: { $0.id == activeID })
+            return TabCluster(root: root, children: children, latestAt: latestAt, hasActive: hasActive)
+        }
+
+        if filterSection == .group, !selectedChip.isEmpty {
+            clusters = clusters.filter { cluster in
+                let rootMatch = cluster.root.groupTag?.caseInsensitiveCompare(selectedChip) == .orderedSame
+                let childMatch = cluster.children.contains { $0.groupTag?.caseInsensitiveCompare(selectedChip) == .orderedSame }
+                return rootMatch || childMatch
+            }
+        } else if filterSection == .domain, !selectedChip.isEmpty {
+            clusters = clusters.filter { cluster in
+                cluster.root.domain == selectedChip || cluster.children.contains { $0.domain == selectedChip }
+            }
+        }
+
+        return clusters.sorted { lhs, rhs in
+            if lhs.hasActive != rhs.hasActive { return lhs.hasActive }
+            return lhs.latestAt > rhs.latestAt
         }
     }
 
@@ -514,30 +761,37 @@ struct TabsSheet: View {
                     }
                 }
 
+                if searchText.isEmpty {
+                    filterHeaderSection
+                }
+
                 if !searchText.isEmpty {
-                    let matched = store.tabs.filter {
-                        $0.title.localizedCaseInsensitiveContains(searchText) ||
-                        $0.urlString.localizedCaseInsensitiveContains(searchText)
-                    }
+                    let matched = store.tabs
+                        .filter {
+                            $0.title.localizedCaseInsensitiveContains(searchText) ||
+                            $0.urlString.localizedCaseInsensitiveContains(searchText) ||
+                            ($0.groupTag?.localizedCaseInsensitiveContains(searchText) == true)
+                        }
+                        .sorted { $0.createdAt > $1.createdAt }
                     Section("Kết quả tìm kiếm (\(matched.count))") {
                         ForEach(matched) { tab in
-                            tabRow(tab, isChild: tab.groupRootID != nil)
+                            tabRow(tab, isChild: tab.groupRootID != nil, childCount: 0, isExpanded: false)
                         }
                     }
+                } else if sortedClusters.isEmpty {
+                    Text(filterSection == .group ? "Chưa có thẻ nào trong nhóm này." : "Không có thẻ nào khớp.")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 20)
                 } else {
-                    ForEach(sortedDomainGroups, id: \.domain) { group in
-                        let isCollapsed = collapsedDomains.contains(group.domain)
-                        let isCurrentDomain = (group.domain == activeDomain)
-                        let totalInDomain = group.roots.reduce(0) { $0 + 1 + store.childTabs(of: $1.id).count }
-
-                        Section(header: domainHeader(domain: group.domain, count: totalInDomain, isCollapsed: isCollapsed, isActive: isCurrentDomain)) {
-                            if !isCollapsed {
-                                ForEach(group.roots) { root in
-                                    tabRow(root, isChild: false)
-                                    let children = store.childTabs(of: root.id)
-                                    ForEach(children) { child in
-                                        tabRow(child, isChild: true)
-                                    }
+                    ForEach(sortedClusters) { cluster in
+                        let isExpanded = cluster.hasActive || !collapsedParents.contains(cluster.root.id)
+                        Section {
+                            tabRow(cluster.root, isChild: false, childCount: cluster.children.count, isExpanded: isExpanded)
+                            if isExpanded {
+                                ForEach(cluster.children) { child in
+                                    tabRow(child, isChild: true, childCount: 0, isExpanded: false)
                                 }
                             }
                         }
@@ -558,53 +812,60 @@ struct TabsSheet: View {
                     Button("Xong") { dismiss() }
                 }
             }
+            .sheet(item: $groupTargetTab) { tab in
+                GroupPickerSheet(store: store, tab: tab)
+            }
         }
     }
 
-    private func domainHeader(domain: String, count: Int, isCollapsed: Bool, isActive: Bool) -> some View {
-        Button {
-            withAnimation(.easeInOut(duration: 0.18)) {
-                if collapsedDomains.contains(domain) {
-                    collapsedDomains.remove(domain)
+    private var filterHeaderSection: some View {
+        Section {
+            Picker("Bộ lọc", selection: $filterSection) {
+                ForEach(TabFilterSection.allCases) { sec in
+                    Text(sec.rawValue).tag(sec)
+                }
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: filterSection) { newSection in
+                if newSection == .all {
+                    selectedChip = ""
                 } else {
-                    collapsedDomains.insert(domain)
+                    selectedChip = chipOptions.first ?? ""
                 }
             }
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                    .font(.caption2.bold())
-                    .foregroundColor(.secondary)
-                    .frame(width: 14)
-                Text(domain)
-                    .font(.caption.bold())
-                    .foregroundColor(isActive ? .blue : .secondary)
-                    .textCase(nil)
-                if isActive {
-                    Text("Đang mở")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(.blue)
-                        .padding(.horizontal, 6)
+
+            if filterSection != .all {
+                if chipOptions.isEmpty {
+                    Text(filterSection == .group ? "Nhấn giữ thẻ tab hoặc thanh URL để tạo nhóm thẻ đầu tiên." : "Chưa có tên miền nào đang mở.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(chipOptions, id: \.self) { option in
+                                let isSelected = (selectedChip == option)
+                                Button {
+                                    selectedChip = option
+                                } label: {
+                                    Text(option)
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(isSelected ? Color.blue : Color(.tertiarySystemFill))
+                                        .foregroundColor(isSelected ? .white : .primary)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                         .padding(.vertical, 2)
-                        .background(Color.blue.opacity(0.14))
-                        .clipShape(Capsule())
-                        .textCase(nil)
+                    }
                 }
-                Spacer()
-                Text("\(count)")
-                    .font(.caption2.bold())
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Color(.tertiarySystemFill))
-                    .clipShape(Capsule())
             }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
     }
 
-    private func tabRow(_ tab: BrowserTab, isChild: Bool) -> some View {
+    private func tabRow(_ tab: BrowserTab, isChild: Bool, childCount: Int, isExpanded: Bool) -> some View {
         let isActive = store.activeTabID == tab.id
         return HStack(spacing: 8) {
             if isChild {
@@ -613,6 +874,12 @@ struct TabsSheet: View {
                     .foregroundColor(.secondary)
                     .padding(.leading, 10)
             }
+            if isActive {
+                Circle()
+                    .fill(Color.blue)
+                    .frame(width: 7, height: 7)
+            }
+
             Button {
                 store.activeTabID = tab.id
                 dismiss()
@@ -622,15 +889,48 @@ struct TabsSheet: View {
                         .font(isActive ? .subheadline.bold() : .subheadline)
                         .foregroundColor(isActive ? .blue : .primary)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                     Text(tab.urlString)
                         .font(.caption2)
                         .foregroundColor(.secondary)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
+            if let group = tab.groupTag, !group.isEmpty {
+                Text(group)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.orange)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.orange.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .lineLimit(1)
+                    .frame(maxWidth: 100, alignment: .trailing)
+            }
+
+            if !isChild && childCount > 0 {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        if collapsedParents.contains(tab.id) {
+                            collapsedParents.remove(tab.id)
+                        } else {
+                            collapsedParents.insert(tab.id)
+                        }
+                    }
+                } label: {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.bold())
+                        .foregroundColor(.secondary)
+                        .frame(width: 22, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+            }
 
             Button {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -639,12 +939,15 @@ struct TabsSheet: View {
                 Image(systemName: "xmark.circle.fill")
                     .foregroundColor(.secondary.opacity(0.75))
                     .font(.title3)
-                    .frame(width: 30, height: 30)
+                    .frame(width: 28, height: 30)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
         }
         .contextMenu {
+            Button("Thêm vào nhóm thẻ", systemImage: "folder.badge.plus") {
+                groupTargetTab = tab
+            }
             if !tab.isHome {
                 Button("Đóng & Đã check", systemImage: "checkmark.circle") {
                     store.closeAndMarkCheckedImmediate(tab)

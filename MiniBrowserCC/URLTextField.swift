@@ -5,7 +5,15 @@ import UIKit
 /// 1. Chạm vào thanh URL tự động bôi đen toàn bộ văn bản (ổn định trên iOS 18).
 /// 2. Dùng bàn phím `.webSearch` có sẵn phím dấu cách (spacebar) và dấu chấm.
 /// 3. Hỗ trợ focus tự động từ bên ngoài (ví dụ khi giữ nút Tabs mở tab mới).
+extension Notification.Name {
+    static let miniCCDismissKeyboard = Notification.Name("local.minibrowser.cc.dismissKeyboard")
+}
+
 struct URLTextField: UIViewRepresentable {
+    static func dismissKeyboard() {
+        NotificationCenter.default.post(name: .miniCCDismissKeyboard, object: nil)
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
     var placeholder: String
     @Binding var text: String
     @Binding var requestFocus: Bool
@@ -30,6 +38,7 @@ struct URLTextField: UIViewRepresentable {
         tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tf.delegate = context.coordinator
         tf.addTarget(context.coordinator, action: #selector(Coordinator.textChanged(_:)), for: .editingChanged)
+        context.coordinator.observeDismiss(for: tf)
         return tf
     }
 
@@ -52,9 +61,37 @@ struct URLTextField: UIViewRepresentable {
 
     final class Coordinator: NSObject, UITextFieldDelegate {
         var parent: URLTextField
+        private weak var textField: UITextField?
+        private var dismissObserver: NSObjectProtocol?
 
         init(_ parent: URLTextField) {
             self.parent = parent
+        }
+
+        deinit {
+            if let obs = dismissObserver {
+                NotificationCenter.default.removeObserver(obs)
+            }
+        }
+
+        func observeDismiss(for tf: UITextField) {
+            self.textField = tf
+            if let obs = dismissObserver {
+                NotificationCenter.default.removeObserver(obs)
+            }
+            dismissObserver = NotificationCenter.default.addObserver(
+                forName: .miniCCDismissKeyboard,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self = self, let tf = self.textField else { return }
+                if tf.isFirstResponder {
+                    tf.resignFirstResponder()
+                }
+                if tf.text != self.parent.text {
+                    tf.text = self.parent.text
+                }
+            }
         }
 
         @objc func textChanged(_ sender: UITextField) {
@@ -64,6 +101,13 @@ struct URLTextField: UIViewRepresentable {
         func textFieldDidBeginEditing(_ textField: UITextField) {
             DispatchQueue.main.async {
                 textField.selectAll(nil)
+            }
+        }
+
+        /// Khi ẩn bàn phím mà không bấm Đi, luôn trả thanh URL về đúng link hiện tại (không F5 trang).
+        func textFieldDidEndEditing(_ textField: UITextField) {
+            if textField.text != parent.text {
+                textField.text = parent.text
             }
         }
 
