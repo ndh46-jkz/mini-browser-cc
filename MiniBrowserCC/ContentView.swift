@@ -31,7 +31,8 @@ struct ContentView: View {
 
     @State private var shareFileURL: URL?
     @State private var blockedPopupURLs: [String] = []
-
+    @State private var popupDismissWorkItem: DispatchWorkItem?
+    
     private var activeTabIsHome: Bool {
         store.activeTab?.isHome ?? true
     }
@@ -119,6 +120,7 @@ struct ContentView: View {
                                     if !blockedPopupURLs.contains(popupURL) {
                                         blockedPopupURLs.append(popupURL)
                                     }
+                                    schedulePopupToastDismiss()
                                 }
                             )
                             .id(tab.id)
@@ -137,7 +139,7 @@ struct ContentView: View {
                                     .foregroundColor(.primary)
                                 Button {
                                     let urlsToOpen = blockedPopupURLs
-                                    blockedPopupURLs = []
+                                    clearBlockedPopups()
                                     if let current = store.activeTab {
                                         for (idx, u) in urlsToOpen.enumerated() {
                                             store.openChildTab(urlString: u, from: current, activate: idx == urlsToOpen.count - 1)
@@ -151,7 +153,7 @@ struct ContentView: View {
                             }
                             Spacer(minLength: 4)
                             Button {
-                                blockedPopupURLs = []
+                                clearBlockedPopups()
                             } label: {
                                 Image(systemName: "xmark")
                                     .font(.caption.bold())
@@ -261,7 +263,7 @@ struct ContentView: View {
         .onChange(of: store.activeTabID) { _ in
             addressText = store.activeTab?.urlString ?? URLNormalizer.homeURL
             webController.detectedMediaURLs = []
-            blockedPopupURLs = []
+            clearBlockedPopups()
         }
         .sheet(isPresented: $showTabs) {
             TabsSheet(store: store)
@@ -311,10 +313,25 @@ struct ContentView: View {
         tab.title = target == URLNormalizer.homeURL ? "Trang chủ" : "Đang tải…"
         store.activeTab = tab
         addressText = target
-        blockedPopupURLs = []
+        clearBlockedPopups()
         if target != URLNormalizer.homeURL {
             webController.load(urlString: target, searchEngine: store.searchEngine)
         }
+    }
+
+    private func schedulePopupToastDismiss() {
+        popupDismissWorkItem?.cancel()
+        let work = DispatchWorkItem {
+            blockedPopupURLs = []
+        }
+        popupDismissWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
+    }
+
+    private func clearBlockedPopups() {
+        popupDismissWorkItem?.cancel()
+        popupDismissWorkItem = nil
+        blockedPopupURLs = []
     }
 
     private func handleBackTap() {
