@@ -4,6 +4,7 @@ import SwiftUI
 enum AdBlockMode: String, CaseIterable, Codable, Identifiable {
     case off = "Tắt"
     case light = "Nhẹ"
+    case medium = "Vừa"
     case heavy = "Mạnh"
     var id: String { rawValue }
 }

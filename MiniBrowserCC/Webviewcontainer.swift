@@ -25,7 +25,8 @@ final class WebViewPool: ObservableObject {
                  onPageChange: @escaping (UUID, String, String) -> Void,
                  onOpenInGroup: @escaping (BrowserTab, String, Bool) -> Void,
                  onOpenOutside: @escaping (String, Bool) -> Void,
-                 onShareFile: @escaping (URL) -> Void) -> WKWebView {
+                 onShareFile: @escaping (URL) -> Void,
+                 onBlockPopup: @escaping (String) -> Void) -> WKWebView {
         touch(tab.id)
 
         if let existing = entries[tab.id] {
@@ -39,7 +40,8 @@ final class WebViewPool: ObservableObject {
                     onPageChange: onPageChange,
                     onOpenInGroup: onOpenInGroup,
                     onOpenOutside: onOpenOutside,
-                    onShareFile: onShareFile
+                    onShareFile: onShareFile,
+                    onBlockPopup: onBlockPopup
                 )
             }
             controller.attachIfNeeded(webView: existing, tabID: tab.id, mode: adBlockMode)
@@ -49,7 +51,7 @@ final class WebViewPool: ObservableObject {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
-        config.mediaTypesRequiringUserActionForPlayback = []
+        config.mediaTypesRequiringUserActionForPlayback = .all
 
         let bridge = BridgeManager()
         bridge.store = store
@@ -80,7 +82,8 @@ final class WebViewPool: ObservableObject {
             onPageChange: onPageChange,
             onOpenInGroup: onOpenInGroup,
             onOpenOutside: onOpenOutside,
-            onShareFile: onShareFile
+            onShareFile: onShareFile,
+            onBlockPopup: onBlockPopup
         )
         wv.navigationDelegate = coord
         wv.uiDelegate = coord
@@ -106,14 +109,16 @@ final class WebViewPool: ObservableObject {
                                   onPageChange: @escaping (UUID, String, String) -> Void,
                                   onOpenInGroup: @escaping (BrowserTab, String, Bool) -> Void,
                                   onOpenOutside: @escaping (String, Bool) -> Void,
-                                  onShareFile: @escaping (URL) -> Void) {
+                                  onShareFile: @escaping (URL) -> Void,
+                                  onBlockPopup: @escaping (String) -> Void) {
         if let coord = coordinators[tab.id] {
             coord.updateCallbacks(
                 tab: tab,
                 onPageChange: onPageChange,
                 onOpenInGroup: onOpenInGroup,
                 onOpenOutside: onOpenOutside,
-                onShareFile: onShareFile
+                onShareFile: onShareFile,
+                onBlockPopup: onBlockPopup
             )
         }
     }
@@ -239,6 +244,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
     var onOpenInGroup: (BrowserTab, String, Bool) -> Void
     var onOpenOutside: (String, Bool) -> Void
     var onShareFile: (URL) -> Void
+    var onBlockPopup: (String) -> Void
 
     init(tab: BrowserTab,
          bridge: BridgeManager,
@@ -246,7 +252,8 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
          onPageChange: @escaping (UUID, String, String) -> Void,
          onOpenInGroup: @escaping (BrowserTab, String, Bool) -> Void,
          onOpenOutside: @escaping (String, Bool) -> Void,
-         onShareFile: @escaping (URL) -> Void) {
+         onShareFile: @escaping (URL) -> Void,
+         onBlockPopup: @escaping (String) -> Void) {
         self.tab = tab
         self.bridge = bridge
         self.controller = controller
@@ -254,18 +261,21 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         self.onOpenInGroup = onOpenInGroup
         self.onOpenOutside = onOpenOutside
         self.onShareFile = onShareFile
+        self.onBlockPopup = onBlockPopup
     }
 
     func updateCallbacks(tab: BrowserTab,
                          onPageChange: @escaping (UUID, String, String) -> Void,
                          onOpenInGroup: @escaping (BrowserTab, String, Bool) -> Void,
                          onOpenOutside: @escaping (String, Bool) -> Void,
-                         onShareFile: @escaping (URL) -> Void) {
+                         onShareFile: @escaping (URL) -> Void,
+                         onBlockPopup: @escaping (String) -> Void) {
         self.tab = tab
         self.onPageChange = onPageChange
         self.onOpenInGroup = onOpenInGroup
         self.onOpenOutside = onOpenOutside
         self.onShareFile = onShareFile
+        self.onBlockPopup = onBlockPopup
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -285,14 +295,56 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
     }
 
-    /// Bắt link target="_blank" / "Mở bài gốc" để bấm 1 chạm mở ngay thay vì bị nuốt.
+    private static func baseDomain(for url: URL) -> String {
+        guard let host = url.host?.lowercased() else { return "" }
+        let stripped = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        let parts = stripped.split(separator: ".")
+        guard parts.count >= 2 else { return stripped }
+        if parts.count >= 3 {
+            let lastTwo = "\(parts[parts.count - 2]).\(parts[parts.count - 1])"
+            let multiPartTLDs: Set<String> = ["com.vn", "net.vn", "org.vn", "edu.vn", "gov.vn", "co.uk", "com.au"]
+            if multiPartTLDs.contains(lastTwo) {
+                return parts.suffix(3).joined(separator: ".")
+            }
+        }
+        return parts.suffix(2).joined(separator: ".")
+    }
+
+    private static func looksLikePopupRedirect(_ url: URL) -> Bool {
+        let lower = url.absoluteString.lowercased()
+        let markers = [
+            "/sklnk/", "/opaanlp/", "popunder", "popads", "adclick", "clickid=",
+            "enter_from=pc_redirect", "s.shopee.vn", "shope.ee", "accesstrade", "admitad"
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
+    /// Chặn popup quảng cáo khác tên miền kiểu Cốc Cốc; giữ nguyên link cùng tên miền (vd: XamVN "Mở bài gốc").
     func webView(_ webView: WKWebView,
                  createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-            onOpenInGroup(tab, url.absoluteString, true)
+        guard navigationAction.targetFrame == nil, let url = navigationAction.request.url else {
+            return nil
         }
+
+        let mode = controller?.currentMode ?? .light
+        if mode != .off {
+            let sourceDomain = webView.url.map(Self.baseDomain(for:)) ?? ""
+            let targetDomain = Self.baseDomain(for: url)
+            let isCrossDomain = !sourceDomain.isEmpty && !targetDomain.isEmpty && sourceDomain != targetDomain
+            let isScriptOrRedirect = (navigationAction.navigationType != .linkActivated) || Self.looksLikePopupRedirect(url)
+
+            if (isCrossDomain && isScriptOrRedirect) || (url.host != nil && Self.looksLikePopupRedirect(url)) {
+                let blockedURL = url.absoluteString
+                DispatchQueue.main.async { [weak self] in
+                    self?.onBlockPopup(blockedURL)
+                }
+                return nil
+            }
+        }
+
+        onOpenInGroup(tab, url.absoluteString, true)
         return nil
     }
 
@@ -345,6 +397,7 @@ struct WebViewHost: UIViewRepresentable {
     var onOpenInGroup: (BrowserTab, String, Bool) -> Void
     var onOpenOutside: (String, Bool) -> Void
     var onShareFile: (URL) -> Void
+    var onBlockPopup: (String) -> Void
 
     func makeUIView(context: Context) -> UIView {
         let container = UIView()
@@ -362,7 +415,8 @@ struct WebViewHost: UIViewRepresentable {
                 onPageChange: onPageChange,
                 onOpenInGroup: onOpenInGroup,
                 onOpenOutside: onOpenOutside,
-                onShareFile: onShareFile
+                onShareFile: onShareFile,
+                onBlockPopup: onBlockPopup
             )
             if controller.currentMode != adBlockMode {
                 controller.applyAdBlock(mode: adBlockMode)
@@ -380,7 +434,8 @@ struct WebViewHost: UIViewRepresentable {
             onPageChange: onPageChange,
             onOpenInGroup: onOpenInGroup,
             onOpenOutside: onOpenOutside,
-            onShareFile: onShareFile
+            onShareFile: onShareFile,
+            onBlockPopup: onBlockPopup
         )
         if wv.superview !== container {
             container.subviews.forEach { $0.removeFromSuperview() }

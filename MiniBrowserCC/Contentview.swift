@@ -30,6 +30,7 @@ struct ContentView: View {
     @State private var draftNote: String = ""
 
     @State private var shareFileURL: URL?
+    @State private var blockedPopupURLs: [String] = []
 
     private var activeTabIsHome: Bool {
         store.activeTab?.isHome ?? true
@@ -113,10 +114,61 @@ struct ContentView: View {
                                 },
                                 onShareFile: { fileURL in
                                     shareFileURL = fileURL
+                                },
+                                onBlockPopup: { popupURL in
+                                    if !blockedPopupURLs.contains(popupURL) {
+                                        blockedPopupURLs.append(popupURL)
+                                    }
                                 }
                             )
                             .id(tab.id)
                         }
+                    }
+
+                    // Thanh thông báo chặn cửa sổ bật lên kiểu Cốc Cốc (Mở lại / Đóng)
+                    if !activeTabIsHome && !blockedPopupURLs.isEmpty {
+                        HStack(spacing: 10) {
+                            Image(systemName: "shield.slash.fill")
+                                .font(.body.weight(.semibold))
+                                .foregroundColor(.green)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Đã chặn \(blockedPopupURLs.count) cửa sổ bật lên")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.primary)
+                                Button {
+                                    let urlsToOpen = blockedPopupURLs
+                                    blockedPopupURLs = []
+                                    if let current = store.activeTab {
+                                        for (idx, u) in urlsToOpen.enumerated() {
+                                            store.openChildTab(urlString: u, from: current, activate: idx == urlsToOpen.count - 1)
+                                        }
+                                    }
+                                } label: {
+                                    Text("Mở lại")
+                                        .font(.caption.bold())
+                                        .foregroundColor(.green)
+                                }
+                            }
+                            Spacer(minLength: 4)
+                            Button {
+                                blockedPopupURLs = []
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.secondary)
+                                    .frame(width: 28, height: 28)
+                                    .contentShape(Rectangle())
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(.ultraThickMaterial)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 10)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
                     // Giữ tính năng Media (N) cho tương lai v0.3 nhưng mặc định TẮT trong Cài đặt
@@ -209,6 +261,7 @@ struct ContentView: View {
         .onChange(of: store.activeTabID) { _ in
             addressText = store.activeTab?.urlString ?? URLNormalizer.homeURL
             webController.detectedMediaURLs = []
+            blockedPopupURLs = []
         }
         .sheet(isPresented: $showTabs) {
             TabsSheet(store: store)
@@ -258,6 +311,7 @@ struct ContentView: View {
         tab.title = target == URLNormalizer.homeURL ? "Trang chủ" : "Đang tải…"
         store.activeTab = tab
         addressText = target
+        blockedPopupURLs = []
         if target != URLNormalizer.homeURL {
             webController.load(urlString: target, searchEngine: store.searchEngine)
         }
