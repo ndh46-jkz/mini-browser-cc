@@ -1,6 +1,7 @@
 import SwiftUI
 import WebKit
 import UIKit
+import UniformTypeIdentifiers
 
 struct ShareSheet: UIViewControllerRepresentable {
     let items: [Any]
@@ -13,6 +14,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ContentView: View {
     @EnvironmentObject var store: BrowserStore
     @StateObject private var webController = WebController()
+    @StateObject private var webPool = WebViewPool()
 
     @State private var addressText: String = ""
     @State private var focusHomeSearch = false
@@ -41,6 +43,7 @@ struct ContentView: View {
     var body: some View {
         ZStack(alignment: .top) {
             VStack(spacing: 0) {
+                // Giữ biểu ngữ banner xanh "Đã check" theo yêu cầu
                 if let checked = activeChecked {
                     HStack(spacing: 8) {
                         Image(systemName: "checkmark.circle.fill")
@@ -77,24 +80,28 @@ struct ContentView: View {
                             )
                             .id(tab.id)
                         } else {
-                            WebViewContainer(
-                                urlString: tab.urlString,
+                            WebViewHost(
+                                tab: tab,
                                 adBlockMode: store.adBlockMode,
                                 searchEngine: store.searchEngine,
                                 store: store,
                                 controller: webController,
-                                onPageChange: { newURL, newTitle in
-                                    guard var current = store.activeTab, current.id == tab.id else { return }
-                                    current.urlString = newURL
-                                    current.title = newTitle
-                                    store.activeTab = current
-                                    addressText = newURL
+                                pool: webPool,
+                                onPageChange: { changedID, newURL, newTitle in
+                                    if let idx = store.tabs.firstIndex(where: { $0.id == changedID }) {
+                                        store.tabs[idx].urlString = newURL
+                                        store.tabs[idx].title = newTitle
+                                        store.saveState()
+                                    }
+                                    if store.activeTabID == changedID {
+                                        addressText = newURL
+                                    }
                                 },
-                                onOpenInGroup: { urlStr in
-                                    store.openChildTab(urlString: urlStr, from: tab, activate: false)
+                                onOpenInGroup: { srcTab, urlStr, activate in
+                                    store.openChildTab(urlString: urlStr, from: srcTab, activate: activate)
                                 },
-                                onOpenOutside: { urlStr in
-                                    store.openNewTab(urlString: urlStr, title: "Đang tải…", activate: false, groupRootID: nil)
+                                onOpenOutside: { urlStr, activate in
+                                    store.openNewTab(urlString: urlStr, title: "Đang tải…", activate: activate, groupRootID: nil)
                                 },
                                 onShareFile: { fileURL in
                                     shareFileURL = fileURL
@@ -104,7 +111,8 @@ struct ContentView: View {
                         }
                     }
 
-                    if !activeTabIsHome && !webController.detectedMediaURLs.isEmpty {
+                    // Giữ tính năng Media (N) cho tương lai v0.3 nhưng mặc định TẮT trong Cài đặt
+                    if store.showMediaFloatingButton && !activeTabIsHome && !webController.detectedMediaURLs.isEmpty {
                         Button {
                             store.pendingMediaURLs.append(contentsOf: webController.detectedMediaURLs)
                             showBasecore = true
@@ -159,10 +167,36 @@ struct ContentView: View {
                 .padding(.top, 10)
                 .transition(.move(edge: .top).combined(with: .opacity))
                 .zIndex(50)
+            } else if let opened = store.activeOpenedToast {
+                HStack(spacing: 10) {
+                    Image(systemName: "plus.square.on.square")
+                        .foregroundColor(.blue)
+                    Text(opened.label)
+                        .font(.subheadline.weight(.medium))
+                    Spacer(minLength: 4)
+                    Button("Chuyển tới") {
+                        store.activeTabID = opened.tabID
+                        store.dismissOpenedToast()
+                    }
+                    .font(.subheadline.bold())
+                    .foregroundColor(.blue)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(.ultraThickMaterial)
+                .clipShape(Capsule())
+                .shadow(color: .black.opacity(0.16), radius: 12, y: 5)
+                .padding(.horizontal, 24)
+                .padding(.top, 10)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(49)
             }
         }
         .onAppear {
             addressText = store.activeTab?.urlString ?? URLNormalizer.homeURL
+            store.onTabClosed = { closedID in
+                webPool.remove(tabID: closedID)
+            }
         }
         .onChange(of: store.activeTabID) { _ in
             addressText = store.activeTab?.urlString ?? URLNormalizer.homeURL
@@ -223,24 +257,30 @@ struct ContentView: View {
 
     private var bottomBar: some View {
         HStack(spacing: 10) {
-            Image(systemName: "chevron.left")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundColor(activeTabIsHome ? .secondary : .primary)
-                .frame(width: 32, height: 34)
-                .contentShape(Rectangle())
-                .onTapGesture {
+            // Nút Quay lại dùng UIKit Tap+LongPress ổn định trên iOS 18
+            TapAndLongPressButton(
+                minimumDuration: 0.38,
+                onTap: {
                     if !activeTabIsHome {
                         webController.goBack()
                     }
-                }
-                .onLongPressGesture(minimumDuration: 0.4) {
+                },
+                onLongPress: {
                     guard !activeTabIsHome else { return }
                     let items = webController.backHistoryItems
                     if !items.isEmpty {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         backHistorySnapshot = items
                         showBackHistory = true
                     }
                 }
+            ) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(activeTabIsHome ? .secondary : .primary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(width: 34, height: 36)
 
             URLTextField(
                 placeholder: "Nhập URL hoặc tìm kiếm",
@@ -270,47 +310,44 @@ struct ContentView: View {
                 }
             }
 
-            // Nút Tabs vuông: bấm mở trình quản lý thẻ; giữ lâu mở tab mới trống + focus ô nhập (chặn khi đang ở Trang chủ)
-            ZStack(alignment: .topTrailing) {
-                Text("\(store.tabs.count)")
-                    .font(.caption.bold())
-                    .frame(width: 28, height: 28)
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary, lineWidth: 1.5))
-                if store.duplicateTabCount > 0 {
-                    Circle()
-                        .fill(Color.orange)
-                        .frame(width: 9, height: 9)
-                        .offset(x: 3, y: -3)
+            // Nút Tabs vuông dùng UIKit Tap+LongPress (vô hiệu hóa long-press khi đang ở Trang chủ)
+            TapAndLongPressButton(
+                minimumDuration: 0.38,
+                onTap: {
+                    showTabs = true
+                },
+                onLongPress: {
+                    guard !activeTabIsHome else { return }
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    store.openNewTab(urlString: URLNormalizer.homeURL, title: "Trang chủ", activate: true)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                        focusHomeSearch = true
+                    }
                 }
-            }
-            .frame(width: 32, height: 34)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                showTabs = true
-            }
-            .onLongPressGesture(minimumDuration: 0.4) {
-                // Vô hiệu hóa khi đang ở trang chủ để tránh mở trùng nhiều tab trang chủ
-                guard !activeTabIsHome else { return }
-                let impact = UIImpactFeedbackGenerator(style: .medium)
-                impact.impactOccurred()
-                store.openNewTab(urlString: URLNormalizer.homeURL, title: "Trang chủ", activate: true)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                    focusHomeSearch = true
+            ) {
+                ZStack(alignment: .topTrailing) {
+                    Text("\(store.tabs.count)")
+                        .font(.caption.bold())
+                        .frame(width: 28, height: 28)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary, lineWidth: 1.5))
+                    if store.duplicateTabCount > 0 {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 9, height: 9)
+                            .offset(x: 3, y: -3)
+                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .frame(width: 34, height: 36)
 
-            Button {
-                showBasecore = true
-            } label: {
-                Image(systemName: "square.grid.2x2")
-                    .frame(width: 28, height: 34)
-            }
-
+            // Đã bỏ nút lưới 2×2 lặp với thẻ VideoGrid Basecore ở Trang chủ
             Button {
                 showSettings = true
             } label: {
                 Image(systemName: "ellipsis.circle")
-                    .frame(width: 28, height: 34)
+                    .font(.system(size: 18))
+                    .frame(width: 32, height: 36)
             }
         }
         .padding(.horizontal, 10)
@@ -347,126 +384,55 @@ struct BackHistorySheet: View {
     }
 }
 
+/// Trình quản lý Tab 3 tầng: Tên miền -> Tab mẹ -> Tab con.
+/// Bấm X xóa mượt không đụng gesture; nhấn giữ cả dòng (contextMenu) để Đóng & Đã check / Tách khỏi tab tổng / Copy link sạch.
 struct TabsSheet: View {
     @ObservedObject var store: BrowserStore
     @Environment(\.dismiss) var dismiss
-    @State private var selectedRootID: UUID?
     @State private var searchText = ""
-
-    private var activeRoot: BrowserTab? {
-        if let id = selectedRootID, let tab = store.parentTabs.first(where: { $0.id == id }) {
-            return tab
-        }
-        if let current = store.activeTab {
-            let rootID = store.groupRootID(for: current)
-            if let root = store.parentTabs.first(where: { $0.id == rootID }) {
-                return root
-            }
-        }
-        return store.parentTabs.first
-    }
 
     var body: some View {
         NavigationView {
-            VStack(spacing: 0) {
-                // Hàng ngang Tab tổng (cấp 1)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(store.parentTabs) { root in
-                            let childCount = store.childTabs(of: root.id).count
-                            let isSelected = activeRoot?.id == root.id
-                            Button {
-                                selectedRootID = root.id
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Text(root.title.isEmpty ? root.domain : root.title)
-                                        .font(.caption.weight(.semibold))
-                                        .lineLimit(1)
-                                        .frame(maxWidth: 110, alignment: .leading)
-                                    if childCount > 0 {
-                                        Text("\(childCount + 1)")
-                                            .font(.caption2.bold())
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 1)
-                                            .background(isSelected ? Color.white.opacity(0.25) : Color.secondary.opacity(0.18))
-                                            .clipShape(Capsule())
-                                    }
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(isSelected ? Color.blue : Color(.secondarySystemBackground))
-                                .foregroundColor(isSelected ? .white : .primary)
-                                .clipShape(Capsule())
-                            }
-                            .contextMenu {
-                                Button("Copy toàn bộ URL của nhánh", systemImage: "doc.on.doc") {
-                                    UIPasteboard.general.string = store.exportGroupURLs(rootID: root.id)
-                                }
-                                Button("Đánh dấu cả nhánh Đã check", systemImage: "checkmark.circle") {
-                                    store.closeGroup(rootID: root.id, markChecked: true)
-                                }
-                                Button("Đóng cả nhánh", systemImage: "trash", role: .destructive) {
-                                    store.closeGroup(rootID: root.id, markChecked: false)
-                                }
-                            }
-                        }
+            List {
+                if store.duplicateTabCount > 0 {
+                    Button {
+                        store.removeDuplicateTabs()
+                    } label: {
+                        Label("Dọn \(store.duplicateTabCount) tab trùng", systemImage: "sparkles")
+                            .foregroundColor(.orange)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
                 }
-                .background(Color(.systemGroupedBackground))
 
-                List {
-                    if store.duplicateTabCount > 0 {
-                        Button {
-                            store.removeDuplicateTabs()
-                        } label: {
-                            Label("Dọn \(store.duplicateTabCount) tab trùng", systemImage: "sparkles")
-                                .foregroundColor(.orange)
+                if !searchText.isEmpty {
+                    let matched = store.tabs.filter {
+                        $0.title.localizedCaseInsensitiveContains(searchText) ||
+                        $0.urlString.localizedCaseInsensitiveContains(searchText)
+                    }
+                    Section("Kết quả tìm kiếm (\(matched.count))") {
+                        ForEach(matched) { tab in
+                            tabRow(tab, isChild: tab.groupRootID != nil)
                         }
                     }
-
-                    if !searchText.isEmpty {
-                        let matched = store.tabs.filter {
-                            $0.title.localizedCaseInsensitiveContains(searchText) ||
-                            $0.urlString.localizedCaseInsensitiveContains(searchText)
-                        }
-                        Section("Kết quả tìm kiếm (\(matched.count))") {
-                            ForEach(matched) { tab in
-                                tabRow(tab, isChild: tab.groupRootID != nil)
-                            }
-                        }
-                    } else if let root = activeRoot {
-                        Section("Tab tổng") {
-                            tabRow(root, isChild: false)
-                        }
-                        let children = store.childTabs(of: root.id)
-                        if !children.isEmpty {
-                            Section("Tab con (\(children.count))") {
+                } else {
+                    ForEach(store.parentTabsGroupedByDomain, id: \.domain) { group in
+                        Section(header: Text("\(group.domain) (\(group.roots.count))")) {
+                            ForEach(group.roots) { root in
+                                tabRow(root, isChild: false)
+                                let children = store.childTabs(of: root.id)
                                 ForEach(children) { child in
                                     tabRow(child, isChild: true)
                                 }
                             }
                         }
-                        Section {
-                            Button("Mở tab con mới trong nhánh này") {
-                                store.openNewTab(urlString: URLNormalizer.homeURL, title: "Trang chủ", activate: true, groupRootID: root.id)
-                                dismiss()
-                            }
-                            if !children.isEmpty {
-                                Button("Đóng cả nhánh", role: .destructive) {
-                                    store.closeGroup(rootID: root.id, markChecked: false)
-                                }
-                            }
-                        }
                     }
                 }
             }
+            .listStyle(.insetGrouped)
             .searchable(text: $searchText, prompt: "Tìm tab…")
             .navigationTitle("Tab (\(store.tabs.count))")
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Tab tổng mới") {
+                    Button("Tab mới") {
                         store.openNewTab(urlString: URLNormalizer.homeURL, title: "Trang chủ", activate: true, groupRootID: nil)
                         dismiss()
                     }
@@ -479,38 +445,78 @@ struct TabsSheet: View {
     }
 
     private func tabRow(_ tab: BrowserTab, isChild: Bool) -> some View {
-        HStack {
+        let isActive = store.activeTabID == tab.id
+        return HStack(spacing: 8) {
             if isChild {
                 Image(systemName: "arrow.turn.down.right")
                     .font(.caption)
                     .foregroundColor(.secondary)
+                    .padding(.leading, 10)
             }
             Button {
                 store.activeTabID = tab.id
                 dismiss()
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(tab.title).font(.subheadline).lineLimit(1)
-                    Text(tab.urlString).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                    Text(tab.title.isEmpty ? tab.domain : tab.title)
+                        .font(isActive ? .subheadline.bold() : .subheadline)
+                        .foregroundColor(isActive ? .blue : .primary)
+                        .lineLimit(1)
+                    Text(tab.urlString)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
-            Spacer()
-
-            // Bấm thường: đóng. Giữ lâu: đóng & đánh dấu Đã check NGAY + hiện toast bút chì 2s trên cao
-            Image(systemName: "xmark.circle.fill")
-                .foregroundColor(.secondary)
-                .font(.title3)
-                .onTapGesture {
-                    store.closeTab(tab.id)
-                }
-                .onLongPressGesture(minimumDuration: 0.35) {
-                    let impact = UIImpactFeedbackGenerator(style: .light)
-                    impact.impactOccurred()
+            // Nút X thuần Button -> phản hồi ngay, không bị khựng hay xóa nhầm 2 tab
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                store.closeTab(tab.id)
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundColor(.secondary.opacity(0.75))
+                    .font(.title3)
+                    .frame(width: 30, height: 30)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+        }
+        .contextMenu {
+            if !tab.isHome {
+                Button("Đóng & Đã check", systemImage: "checkmark.circle") {
                     store.closeAndMarkCheckedImmediate(tab)
                     dismiss()
                 }
+                Button("Copy link sạch", systemImage: "doc.on.doc") {
+                    UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(tab.urlString)
+                }
+            }
+            if isChild {
+                Button("Tách khỏi tab tổng", systemImage: "arrow.up.right.square") {
+                    store.detachChildTab(tab.id)
+                }
+            } else {
+                let childrenCount = store.childTabs(of: tab.id).count
+                Button("Mở tab con mới trong nhánh", systemImage: "plus.rectangle.on.rectangle") {
+                    store.openNewTab(urlString: URLNormalizer.homeURL, title: "Trang chủ", activate: true, groupRootID: tab.id)
+                    dismiss()
+                }
+                if childrenCount > 0 {
+                    Button("Copy toàn bộ URL của nhánh", systemImage: "doc.on.doc.fill") {
+                        UIPasteboard.general.string = store.exportGroupURLs(rootID: tab.id)
+                    }
+                    Button("Đánh dấu cả nhánh Đã check", systemImage: "checkmark.circle.fill") {
+                        store.closeGroup(rootID: tab.id, markChecked: true)
+                    }
+                    Button("Đóng cả nhánh (\(childrenCount + 1))", systemImage: "trash", role: .destructive) {
+                        store.closeGroup(rootID: tab.id, markChecked: false)
+                    }
+                }
+            }
         }
     }
 }
@@ -518,6 +524,15 @@ struct TabsSheet: View {
 struct BasecoreView: View {
     @ObservedObject var store: BrowserStore
     @Environment(\.dismiss) var dismiss
+
+    private var linkedIndexURL: URL? {
+        guard let folder = store.resolveBasecoreFolderURL() else { return nil }
+        let candidate = folder.appendingPathComponent("index.html")
+        let accessing = folder.startAccessingSecurityScopedResource()
+        let exists = FileManager.default.fileExists(atPath: candidate.path)
+        if accessing { folder.stopAccessingSecurityScopedResource() }
+        return exists ? folder : nil
+    }
 
     private var localIndexURL: URL? {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -528,7 +543,9 @@ struct BasecoreView: View {
     var body: some View {
         NavigationView {
             VStack {
-                if let url = localIndexURL {
+                if let folder = linkedIndexURL {
+                    ScopedLocalFileWebView(folderURL: folder, fileName: "index.html")
+                } else if let url = localIndexURL {
                     LocalFileWebView(fileURL: url)
                 } else {
                     VStack(spacing: 12) {
@@ -537,7 +554,7 @@ struct BasecoreView: View {
                             .foregroundColor(.secondary)
                         Text("Basecore (Chỉ đọc)")
                             .font(.headline)
-                        Text("Chép bản backup thư mục Basecore vào Tệp → Trên iPhone của tôi → LiveContainer → Data → Application → <MiniCC> → Documents → Basecore.\n\nMiniCC chỉ đọc ở v0.2 để tránh xung đột với Scriptable.")
+                        Text("Vào Cài đặt → Liên kết thư mục Basecore để trỏ thẳng vào vault-secure của Scriptable (không cần chép tay), hoặc chép bản backup vào Documents/Basecore.")
                             .font(.footnote)
                             .multilineTextAlignment(.center)
                             .foregroundColor(.secondary)
@@ -565,6 +582,37 @@ struct LocalFileWebView: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 }
 
+struct ScopedLocalFileWebView: UIViewRepresentable {
+    let folderURL: URL
+    let fileName: String
+
+    func makeCoordinator() -> Coordinator { Coordinator(folderURL: folderURL) }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let wv = WKWebView()
+        let started = folderURL.startAccessingSecurityScopedResource()
+        context.coordinator.didStartAccessing = started
+        let indexURL = folderURL.appendingPathComponent(fileName)
+        wv.loadFileURL(indexURL, allowingReadAccessTo: folderURL)
+        return wv
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        if coordinator.didStartAccessing {
+            coordinator.folderURL.stopAccessingSecurityScopedResource()
+            coordinator.didStartAccessing = false
+        }
+    }
+
+    final class Coordinator {
+        let folderURL: URL
+        var didStartAccessing = false
+        init(folderURL: URL) { self.folderURL = folderURL }
+    }
+}
+
 struct SettingsSheet: View {
     @ObservedObject var store: BrowserStore
     @Environment(\.dismiss) var dismiss
@@ -573,6 +621,13 @@ struct SettingsSheet: View {
     @State private var openRouterKey = ""
     @State private var aiStudioKey = ""
     @State private var aiStatusMsg = ""
+
+    @State private var showExtImporter = false
+    @State private var extStatusMsg = ""
+    @State private var installedExtInfo = BridgeManager.installedXamvnInfo() ?? "Chưa cài"
+
+    @State private var showBasecorePicker = false
+    @State private var basecoreStatusMsg = ""
 
     var body: some View {
         NavigationView {
@@ -598,6 +653,45 @@ struct SettingsSheet: View {
                     .pickerStyle(.segmented)
                 }
 
+                Section("Extension (XamVN)") {
+                    HStack {
+                        Text("Trạng thái")
+                        Spacer()
+                        Text(installedExtInfo)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Button("Nhập Extension (.js)") {
+                        showExtImporter = true
+                    }
+                    if !extStatusMsg.isEmpty {
+                        Text(extStatusMsg).font(.caption).foregroundColor(.green)
+                    }
+                }
+
+                Section("Basecore / Scriptable (Chỉ đọc)") {
+                    HStack {
+                        Text("Thư mục liên kết")
+                        Spacer()
+                        Text(store.basecoreBookmarkName ?? "Chưa liên kết")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Button("Liên kết thư mục Basecore (chỉ đọc)") {
+                        showBasecorePicker = true
+                    }
+                    if store.basecoreBookmarkName != nil {
+                        Button("Hủy liên kết thư mục", role: .destructive) {
+                            store.clearBasecoreFolderBookmark()
+                            basecoreStatusMsg = "Đã hủy liên kết (sẽ quay về Documents/Basecore nếu có)."
+                        }
+                    }
+                    Toggle("Hiện nút nổi Media (cho v0.3)", isOn: $store.showMediaFloatingButton)
+                    if !basecoreStatusMsg.isEmpty {
+                        Text(basecoreStatusMsg).font(.caption).foregroundColor(.green)
+                    }
+                }
+
                 Section("AI cho Extension (lưu iOS Keychain)") {
                     SecureField("OpenRouter API Key (sk-or-...)", text: $openRouterKey)
                         .textInputAutocapitalization(.never)
@@ -621,7 +715,7 @@ struct SettingsSheet: View {
 
                 Section("Danh sách Đã check (\(store.checkedEntries.count))") {
                     if store.checkedEntries.isEmpty {
-                        Text("Ấn giữ nút đóng tab để lưu nhanh vào đây (toast bút chì 2s trên cao).")
+                        Text("Nhấn giữ dòng tab trong trình quản lý Tab để Đóng & Đã check (toast bút chì 2s trên cao).")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                     } else {
@@ -676,6 +770,45 @@ struct SettingsSheet: View {
             .onAppear {
                 openRouterKey = KeychainStore.shared.getKey(for: .openrouter) ?? ""
                 aiStudioKey = KeychainStore.shared.getKey(for: .googleAIStudio) ?? ""
+                installedExtInfo = BridgeManager.installedXamvnInfo() ?? "Chưa cài"
+            }
+            .fileImporter(
+                isPresented: $showExtImporter,
+                allowedContentTypes: [.javaScript, .sourceCode, .plainText],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    if let url = urls.first {
+                        switch BridgeManager.importXamvnBundle(from: url) {
+                        case .success(let msg):
+                            extStatusMsg = msg
+                            installedExtInfo = BridgeManager.installedXamvnInfo() ?? "Đã cài"
+                        case .failure(let err):
+                            extStatusMsg = "Lỗi nhập file: \(err.localizedDescription)"
+                        }
+                    }
+                case .failure(let err):
+                    extStatusMsg = "Không mở được trình chọn file: \(err.localizedDescription)"
+                }
+            }
+            .fileImporter(
+                isPresented: $showBasecorePicker,
+                allowedContentTypes: [.folder],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    if let url = urls.first {
+                        if store.saveBasecoreFolderBookmark(url: url) {
+                            basecoreStatusMsg = "Đã liên kết chỉ đọc: \(url.lastPathComponent)."
+                        } else {
+                            basecoreStatusMsg = "Không lưu được quyền truy cập thư mục."
+                        }
+                    }
+                case .failure(let err):
+                    basecoreStatusMsg = "Lỗi chọn thư mục: \(err.localizedDescription)"
+                }
             }
         }
     }

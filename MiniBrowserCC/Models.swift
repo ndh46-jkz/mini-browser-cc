@@ -73,7 +73,7 @@ struct BrowserTab: Identifiable, Codable, Equatable {
     var urlString: String
     var title: String
     var createdAt: Date = Date()
-    /// `nil` = Tab tổng (top-level). Khác `nil` = Tab con thuộc về `groupRootID` (tối đa 2 cấp).
+    /// `nil` = Tab mẹ (top-level). Khác `nil` = Tab con thuộc về `groupRootID`.
     var groupRootID: UUID? = nil
 
     var isHome: Bool {
@@ -110,6 +110,12 @@ struct CheckedToast: Identifiable, Equatable {
     let id: UUID = UUID()
     let entryID: UUID
     let displayURL: String
+}
+
+struct OpenedTabToast: Identifiable, Equatable {
+    let id: UUID = UUID()
+    let tabID: UUID
+    let label: String
 }
 
 enum URLNormalizer {
@@ -173,12 +179,25 @@ final class BrowserStore: ObservableObject {
     @Published var searchEngine: SearchEngine = .google {
         didSet { saveState() }
     }
+    /// Mặc định TẮT ở v0.2.1; giữ code scanMedia() để bật lại khi ccclb ghi được vào Basecore ở v0.3.
+    @Published var showMediaFloatingButton: Bool = false {
+        didSet { saveState() }
+    }
     @Published var pendingMediaURLs: [String] = []
     @Published var activeCheckedToast: CheckedToast?
+    @Published var activeOpenedToast: OpenedTabToast?
     @Published var extensionBadgeText: String = ""
     @Published var extensionBadgeVisible: Bool = false
+    @Published var basecoreBookmarkName: String?
+
+    /// Thông báo đóng tab để WebViewPool giải phóng WKWebView khỏi RAM ngay.
+    var onTabClosed: ((UUID) -> Void)?
 
     private var toastDismissWorkItem: DispatchWorkItem?
+    private var openToastDismissWorkItem: DispatchWorkItem?
+    private let saveQueue = DispatchQueue(label: "local.minibrowser.cc.save", qos: .utility)
+    private var pendingSaveWork: DispatchWorkItem?
+    private let basecoreBookmarkKey = "minicc_basecore_folder_bookmark"
 
     private var stateURL: URL {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -194,17 +213,25 @@ final class BrowserStore: ObservableObject {
         }
     }
 
-    /// Các Tab tổng (cấp 1, `groupRootID == nil`).
+    /// Các Tab mẹ (cấp 2, `groupRootID == nil`).
     var parentTabs: [BrowserTab] {
         tabs.filter { $0.groupRootID == nil }
     }
 
-    /// Các Tab con thuộc 1 Tab tổng cụ thể (cấp 2).
+    /// Chia 3 tầng: Tên miền -> Tab mẹ -> Tab con.
+    var parentTabsGroupedByDomain: [(domain: String, roots: [BrowserTab])] {
+        let grouped = Dictionary(grouping: parentTabs, by: { $0.domain })
+        return grouped.keys.sorted().map { key in
+            (domain: key, roots: grouped[key] ?? [])
+        }
+    }
+
+    /// Các Tab con thuộc 1 Tab mẹ cụ thể (cấp 3).
     func childTabs(of rootID: UUID) -> [BrowserTab] {
         tabs.filter { $0.groupRootID == rootID }
     }
 
-    /// Root ID của tab đang mở (chính nó nếu là Tab tổng).
+    /// Root ID của tab đang mở (chính nó nếu là Tab mẹ).
     func groupRootID(for tab: BrowserTab) -> UUID {
         tab.groupRootID ?? tab.id
     }
@@ -220,6 +247,7 @@ final class BrowserStore: ObservableObject {
 
     init() {
         loadState()
+        basecoreBookmarkName = resolveBasecoreFolderURL()?.lastPathComponent
         if bookmarks.isEmpty {
             bookmarks = [
                 BookmarkItem(title: "YouTube", urlString: "https://m.youtube.com"),
@@ -237,26 +265,40 @@ final class BrowserStore: ObservableObject {
         }
     }
 
-    func openNewTab(urlString: String = URLNormalizer.homeURL, title: String = "Trang chủ", activate: Bool = true, groupRootID: UUID? = nil) {
+    @discardableResult
+    func openNewTab(urlString: String = URLNormalizer.homeURL, title: String = "Trang chủ", activate: Bool = true, groupRootID: UUID? = nil) -> BrowserTab {
         let resolved = URLNormalizer.coerceInputToURL(urlString, engine: searchEngine)
         let tabTitle = resolved == URLNormalizer.homeURL ? "Trang chủ" : title
         let tab = BrowserTab(urlString: resolved, title: tabTitle, groupRootID: groupRootID)
         tabs.insert(tab, at: 0)
-        if activate { activeTabID = tab.id }
+        if activate {
+            activeTabID = tab.id
+        } else {
+            showOpenedToast(tabID: tab.id, label: groupRootID == nil ? "Đã mở tab ngoài" : "Đã mở tab trong nhóm")
+        }
         saveState()
+        return tab
     }
 
-    func openChildTab(urlString: String, from sourceTab: BrowserTab, activate: Bool = true) {
+    @discardableResult
+    func openChildTab(urlString: String, from sourceTab: BrowserTab, activate: Bool = true) -> BrowserTab {
         let rootID = groupRootID(for: sourceTab)
-        // Đảm bảo root vẫn tồn tại, tránh orphan tab
         let validRoot: UUID? = tabs.contains(where: { $0.id == rootID }) ? rootID : nil
-        openNewTab(urlString: urlString, title: "Đang tải…", activate: activate, groupRootID: validRoot)
+        return openNewTab(urlString: urlString, title: "Đang tải…", activate: activate, groupRootID: validRoot)
+    }
+
+    /// Tách 1 tab con ra thành Tab mẹ độc lập (`groupRootID = nil`).
+    func detachChildTab(_ tabID: UUID) {
+        guard let idx = tabs.firstIndex(where: { $0.id == tabID }), tabs[idx].groupRootID != nil else { return }
+        tabs[idx].groupRootID = nil
+        saveState()
     }
 
     func closeTab(_ id: UUID) {
         let children = tabs.filter { $0.groupRootID == id }
         tabs.removeAll { $0.id == id }
-        // Nếu đóng Tab tổng mà còn Tab con, đôn Tab con đầu tiên lên thành Tab tổng mới
+        onTabClosed?(id)
+        // Nếu đóng Tab mẹ mà còn Tab con, đôn Tab con đầu tiên lên làm Tab mẹ mới
         if let firstChild = children.first, let idx = tabs.firstIndex(where: { $0.id == firstChild.id }) {
             let newRootID = firstChild.id
             tabs[idx].groupRootID = nil
@@ -283,6 +325,9 @@ final class BrowserStore: ObservableObject {
             for tab in groupTabs where !tab.isHome {
                 upsertCheckedEntry(for: tab, note: nil)
             }
+        }
+        for tab in groupTabs {
+            onTabClosed?(tab.id)
         }
         tabs.removeAll { $0.id == rootID || $0.groupRootID == rootID }
         if let active = activeTabID, !tabs.contains(where: { $0.id == active }) {
@@ -362,6 +407,27 @@ final class BrowserStore: ObservableObject {
         }
     }
 
+    func showOpenedToast(tabID: UUID, label: String) {
+        openToastDismissWorkItem?.cancel()
+        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+            activeOpenedToast = OpenedTabToast(tabID: tabID, label: label)
+        }
+        let work = DispatchWorkItem { [weak self] in
+            withAnimation(.easeOut(duration: 0.2)) {
+                self?.activeOpenedToast = nil
+            }
+        }
+        openToastDismissWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4, execute: work)
+    }
+
+    func dismissOpenedToast() {
+        openToastDismissWorkItem?.cancel()
+        withAnimation(.easeOut(duration: 0.15)) {
+            activeOpenedToast = nil
+        }
+    }
+
     func checkedEntry(for urlString: String) -> CheckedEntry? {
         guard urlString.lowercased() != URLNormalizer.homeURL else { return nil }
         let key = URLNormalizer.normalize(urlString)
@@ -399,6 +465,8 @@ final class BrowserStore: ObservableObject {
             if !seen.contains(tab.normalizedKey) {
                 seen.insert(tab.normalizedKey)
                 kept.append(tab)
+            } else {
+                onTabClosed?(tab.id)
             }
         }
         tabs = kept
@@ -440,12 +508,41 @@ final class BrowserStore: ObservableObject {
     }
 
     func clearAllData() {
+        for tab in tabs { onTabClosed?(tab.id) }
         checkedEntries.removeAll()
         pendingMediaURLs.removeAll()
         let fresh = BrowserTab(urlString: URLNormalizer.homeURL, title: "Trang chủ")
         tabs = [fresh]
         activeTabID = fresh.id
         saveState()
+    }
+
+    // MARK: - Security-Scoped Bookmark cho thư mục Basecore / Scriptable (chỉ đọc)
+    func saveBasecoreFolderBookmark(url: URL) -> Bool {
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let data = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+            UserDefaults.standard.set(data, forKey: basecoreBookmarkKey)
+            basecoreBookmarkName = url.lastPathComponent
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func clearBasecoreFolderBookmark() {
+        UserDefaults.standard.removeObject(forKey: basecoreBookmarkKey)
+        basecoreBookmarkName = nil
+    }
+
+    func resolveBasecoreFolderURL() -> URL? {
+        guard let data = UserDefaults.standard.data(forKey: basecoreBookmarkKey) else { return nil }
+        var isStale = false
+        guard let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale) else {
+            return nil
+        }
+        return url
     }
 
     private struct Snapshot: Codable {
@@ -455,8 +552,10 @@ final class BrowserStore: ObservableObject {
         var adBlockMode: AdBlockMode
         var searchEngine: SearchEngine?
         var bookmarks: [BookmarkItem]?
+        var showMediaFloatingButton: Bool?
     }
 
+    /// Ghi JSON nền có debounce để đóng/sửa tab không bị khựng trên luồng chính.
     func saveState() {
         let snap = Snapshot(
             tabs: tabs,
@@ -464,11 +563,18 @@ final class BrowserStore: ObservableObject {
             checkedEntries: checkedEntries,
             adBlockMode: adBlockMode,
             searchEngine: searchEngine,
-            bookmarks: bookmarks
+            bookmarks: bookmarks,
+            showMediaFloatingButton: showMediaFloatingButton
         )
-        if let data = try? JSONEncoder().encode(snap) {
-            try? data.write(to: stateURL, options: .atomic)
+        let targetURL = stateURL
+        pendingSaveWork?.cancel()
+        let work = DispatchWorkItem {
+            if let data = try? JSONEncoder().encode(snap) {
+                try? data.write(to: targetURL, options: .atomic)
+            }
         }
+        pendingSaveWork = work
+        saveQueue.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
     private func loadState() {
@@ -480,5 +586,6 @@ final class BrowserStore: ObservableObject {
         adBlockMode = snap.adBlockMode
         searchEngine = snap.searchEngine ?? .google
         bookmarks = snap.bookmarks ?? []
+        showMediaFloatingButton = snap.showMediaFloatingButton ?? false
     }
 }
