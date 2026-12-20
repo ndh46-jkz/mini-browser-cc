@@ -4,6 +4,7 @@
 // - D5 (F-07): Expose `WebViewPool.liveTabIDs` so manual dedup preserves live WKWebView/PiP tabs.
 // - v0.2.8 (Auto-PiP & Fullscreen): Enable `isElementFullscreenEnabled`, inject toggleable `forMainFrameOnly: false` WKUserScript listening for `webkitpresentationmodechanged` -> `'fullscreen'` to switch to PiP when supported, and add `WebViewPool.syncAutoPiP(enabled:)`.
 // - v0.2.9 (PiP Handler, Diagnostics & Protection): Add `PiPMessageHandler` (`miniccPiP`, properly removed on close) so iframes & reloaded pages query live `autoPiPOnFullscreen` state without `removeAllUserScripts()`; track single `activePiPTabID` (cleared on `didCommit`, protected in `evictIfNeeded` and adblock reload); add `triggerPiP(for:)` targeting last video `WKFrameInfo`; activate `AVAudioSession(.playback)` only during PiP; honor `elementFullscreenEnabled` setting.
+// - v0.2.10 (PiP Polish & Zero-URL Dev Log): Add in-memory `PiPLogger` (120-entry ring buffer, zero URLs/hosts/titles); guard `AVAudioSession` with `isAudioSessionActive`; map fixed diagnostic codes in Swift; return `"ok"` from `__miniccTryPiP()`; verify PiP mode asynchronously after 600ms; faster retries (120/280/600ms); auto-resume playback when entering PiP from fullscreen if previously playing; throttle `frameReady` to once per frame + re-report on `play`.
 // - BUG-01: Add `hasLiveWebView(for:)` and `loadIfExists(tabID:urlString:)` so navigating from Home never hijacks another tab's WKWebView.
 // - v0.2.6 (Image Search): Track long-pressed `<img>` URL via lightweight JS and add 1-level "Tìm ảnh bằng…" submenu (Yandex Images / Bing Visual Search).
 
@@ -11,12 +12,65 @@ import SwiftUI
 import WebKit
 import AVFoundation
 
+/// v0.2.10: Bộ ghi log kỹ thuật cục bộ trong RAM (tối đa 120 dòng).
+/// Tuyệt đối KHÔNG ghi URL, tên miền hay tiêu đề web.
+final class PiPLogger: ObservableObject {
+    static let shared = PiPLogger()
+    private let maxEntries = 120
+    @Published private(set) var entries: [String] = []
+
+    private let formatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss.SSS"
+        return df
+    }()
+
+    private func shortTag(for tabID: UUID?) -> String {
+        guard let id = tabID else { return "app" }
+        return "tab#\(id.uuidString.suffix(4))"
+    }
+
+    func log(_ event: String, tabID: UUID? = nil, detail: String = "") {
+        let ts = formatter.string(from: Date())
+        let tag = shortTag(for: tabID)
+        let line = detail.isEmpty ? "[\(ts)] [\(tag)] \(event)" : "[\(ts)] [\(tag)] \(event) | \(detail)"
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.entries.append(line)
+            if self.entries.count > self.maxEntries {
+                self.entries.removeFirst(self.entries.count - self.maxEntries)
+            }
+        }
+    }
+
+    func clear() {
+        DispatchQueue.main.async { [weak self] in
+            self?.entries.removeAll()
+        }
+    }
+
+    func exportText() -> String {
+        let ios = UIDevice.current.systemVersion
+        let header = "MiniCC v0.2.10 | iOS \(ios) | \(entries.count) dòng (không chứa URL/tên miền)"
+        if entries.isEmpty { return header + "\n(chưa có sự kiện nào)" }
+        return header + "\n" + entries.joined(separator: "\n")
+    }
+}
+
 final class PiPMessageHandler: NSObject, WKScriptMessageHandler {
     static let handlerName = "miniccPiP"
     let tabID: UUID
     weak var pool: WebViewPool?
     weak var store: BrowserStore?
     weak var webView: WKWebView?
+
+    private static let diagMessages: [String: String] = [
+        "no_video": "Không tìm thấy video trong khung này",
+        "unsupported": "Web/video này không hỗ trợ PiP",
+        "ios_denied": "iOS từ chối bật PiP",
+        "pip_started": "Đã bật PiP",
+        "auto_pip_failed": "iOS không cho tự chuyển PiP từ toàn màn hình"
+    ]
 
     init(tabID: UUID, pool: WebViewPool, store: BrowserStore) {
         self.tabID = tabID
@@ -27,20 +81,40 @@ final class PiPMessageHandler: NSObject, WKScriptMessageHandler {
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let body = message.body as? [String: Any],
               let type = body["type"] as? String else { return }
+        let frameType = message.frameInfo.isMainFrame ? "main" : "iframe"
         switch type {
         case "queryState":
             let enabled = store?.autoPiPOnFullscreen ?? false
             let js = "window.__miniccAutoPiP = \(enabled ? "true" : "false");"
             message.webView?.evaluateJavaScript(js, in: message.frameInfo, in: .page, completionHandler: nil)
+            PiPLogger.shared.log("queryState", tabID: tabID, detail: "frame=\(frameType) auto=\(enabled)")
         case "frameReady":
             if let hasVideo = body["hasVideo"] as? Bool, hasVideo {
-                pool?.recordVideoFrame(message.frameInfo, for: tabID)
+                let reason = (body["reason"] as? String) ?? "scan"
+                let safeReason = (reason == "play" || reason == "scan") ? reason : "scan"
+                pool?.recordVideoFrame(message.frameInfo, for: tabID, reason: safeReason)
             }
         case "pipState":
             let active = (body["active"] as? Bool) ?? false
+            let mode = (body["mode"] as? String) ?? ""
+            let safeMode = ["inline", "fullscreen", "picture-in-picture"].contains(mode) ? mode : "unknown"
+            let paused = (body["paused"] as? Bool)
+            let detail = paused.map { "frame=\(frameType) mode=\(safeMode) paused=\($0)" } ?? "frame=\(frameType) mode=\(safeMode)"
+            PiPLogger.shared.log("pipState", tabID: tabID, detail: detail)
             pool?.setPiPActive(active, for: tabID)
+        case "log":
+            if let event = body["event"] as? String {
+                let allowed: Set<String> = ["play", "pause", "auto_retry", "auto_resume", "manual_try", "mode_change"]
+                if allowed.contains(event) {
+                    let info = (body["info"] as? String) ?? ""
+                    let sanitized = String(info.filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "=" || $0 == "-" || $0 == " " }.prefix(48))
+                    PiPLogger.shared.log(event, tabID: tabID, detail: "frame=\(frameType) \(sanitized)".trimmingCharacters(in: .whitespaces))
+                }
+            }
         case "diag":
-            if let msg = body["message"] as? String, !msg.isEmpty {
+            if let code = body["code"] as? String,
+               let msg = Self.diagMessages[code] {
+                PiPLogger.shared.log("diag", tabID: tabID, detail: "frame=\(frameType) code=\(code)")
                 pool?.emitDiagnostic(msg, for: tabID)
             }
         default:
@@ -68,6 +142,7 @@ final class WebViewPool: ObservableObject {
     private var appliedModes: [UUID: AdBlockMode] = [:]
     private var videoFrames: [UUID: WKFrameInfo] = [:]
     private var lastDiagAt: [UUID: Date] = [:]
+    private var isAudioSessionActive = false
     @Published private(set) var activePiPTabID: UUID? = nil
     var onPiPDiagnostic: ((String) -> Void)?
 
@@ -199,16 +274,20 @@ final class WebViewPool: ObservableObject {
             window.__miniccAutoPiPInstalled = true;
             window.__miniccAutoPiP = false;
             var lastDiagTs = 0;
+            var frameReported = false;
             function post(obj) {
                 try {
                     window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.miniccPiP && window.webkit.messageHandlers.miniccPiP.postMessage(obj);
                 } catch (_) {}
             }
-            function diag(msg) {
+            function diag(code) {
                 var now = Date.now();
-                if (now - lastDiagTs < 2000) return;
+                if (now - lastDiagTs < 1500) return;
                 lastDiagTs = now;
-                post({ type: 'diag', message: msg });
+                post({ type: 'diag', code: code });
+            }
+            function logEv(ev, info) {
+                post({ type: 'log', event: ev, info: info || '' });
             }
             function pickBestVideo() {
                 var vids = Array.prototype.slice.call(document.querySelectorAll('video'));
@@ -222,51 +301,92 @@ final class WebViewPool: ObservableObject {
                 return vids[0];
             }
             function attemptPiP(video, fromManual) {
-                if (!video) { if (fromManual) diag('Không tìm thấy video trong khung này'); return false; }
+                if (!video) { if (fromManual) diag('no_video'); return false; }
                 try {
                     if (typeof video.webkitSupportsPresentationMode !== 'function' ||
                         !video.webkitSupportsPresentationMode('picture-in-picture')) {
-                        if (fromManual) diag('Web/video này không hỗ trợ PiP');
+                        if (fromManual) diag('unsupported');
                         return false;
                     }
                     video.webkitSetPresentationMode('picture-in-picture');
-                    if (video.webkitPresentationMode === 'picture-in-picture') {
-                        if (fromManual) diag('Đã bật PiP');
-                        return true;
+                    if (fromManual) {
+                        logEv('manual_try', 'paused=' + (video.paused ? '1' : '0'));
+                        setTimeout(function() {
+                            try {
+                                if (video.webkitPresentationMode === 'picture-in-picture') {
+                                    diag('pip_started');
+                                } else {
+                                    diag('ios_denied');
+                                }
+                            } catch (_) {}
+                        }, 600);
                     }
-                    return false;
+                    return true;
                 } catch (e) {
-                    if (fromManual) diag('iOS từ chối bật PiP');
+                    if (fromManual) diag('ios_denied');
                     return false;
                 }
             }
             window.__miniccTryPiP = function() {
                 var v = pickBestVideo();
                 attemptPiP(v, true);
+                return "ok";
             };
             function bindVideo(video) {
                 if (!video || video.__miniccPiPBound) return;
                 video.__miniccPiPBound = true;
-                post({ type: 'frameReady', hasVideo: true });
+                video.__miniccWasPlaying = !video.paused && !video.ended;
+                video.__miniccLastMode = video.webkitPresentationMode || 'inline';
+                video.addEventListener('play', function() {
+                    video.__miniccWasPlaying = true;
+                    post({ type: 'frameReady', hasVideo: true, reason: 'play' });
+                    logEv('play', 'mode=' + (video.webkitPresentationMode || 'inline'));
+                }, { passive: true });
+                video.addEventListener('playing', function() {
+                    video.__miniccWasPlaying = true;
+                }, { passive: true });
+                video.addEventListener('pause', function() {
+                    if (video.webkitPresentationMode === 'inline') {
+                        video.__miniccWasPlaying = false;
+                    }
+                    logEv('pause', 'mode=' + (video.webkitPresentationMode || 'inline'));
+                }, { passive: true });
+                video.addEventListener('ended', function() {
+                    video.__miniccWasPlaying = false;
+                }, { passive: true });
                 video.addEventListener('webkitpresentationmodechanged', function() {
                     try {
-                        var mode = video.webkitPresentationMode;
-                        post({ type: 'pipState', active: mode === 'picture-in-picture' });
+                        var prevMode = video.__miniccLastMode || 'inline';
+                        var mode = video.webkitPresentationMode || 'inline';
+                        video.__miniccLastMode = mode;
+                        post({ type: 'pipState', active: mode === 'picture-in-picture', mode: mode, paused: !!video.paused });
+                        if (mode === 'picture-in-picture' && prevMode === 'fullscreen' && video.__miniccWasPlaying && video.paused && !video.ended) {
+                            logEv('auto_resume', 'from=fullscreen');
+                            try {
+                                var p = video.play();
+                                if (p && typeof p.catch === 'function') p.catch(function() {});
+                            } catch (_) {}
+                        }
                         if (mode === 'fullscreen' && window.__miniccAutoPiP) {
-                            if (attemptPiP(video, false)) return;
-                            setTimeout(function() {
-                                if (window.__miniccAutoPiP && video.webkitPresentationMode === 'fullscreen') {
-                                    if (!attemptPiP(video, false)) {
-                                        setTimeout(function() {
-                                            if (window.__miniccAutoPiP && video.webkitPresentationMode === 'fullscreen') {
-                                                if (!attemptPiP(video, false)) {
-                                                    diag('iOS không cho tự chuyển PiP từ toàn màn hình');
-                                                }
-                                            }
-                                        }, 500);
+                            var delays = [120, 280, 600];
+                            attemptPiP(video, false);
+                            var tryStep = function(idx) {
+                                if (idx >= delays.length) {
+                                    if (window.__miniccAutoPiP && video.webkitPresentationMode === 'fullscreen') {
+                                        diag('auto_pip_failed');
                                     }
+                                    return;
                                 }
-                            }, 400);
+                                setTimeout(function() {
+                                    try {
+                                        if (!window.__miniccAutoPiP || video.webkitPresentationMode !== 'fullscreen') return;
+                                        logEv('auto_retry', 'ms=' + delays[idx]);
+                                        attemptPiP(video, false);
+                                        tryStep(idx + 1);
+                                    } catch (_) {}
+                                }, delays[idx]);
+                            };
+                            tryStep(0);
                         }
                     } catch (_) {}
                 }, { passive: true });
@@ -274,7 +394,10 @@ final class WebViewPool: ObservableObject {
             function scan() {
                 try {
                     var list = document.querySelectorAll('video');
-                    if (list.length > 0) post({ type: 'frameReady', hasVideo: true });
+                    if (list.length > 0 && !frameReported) {
+                        frameReported = true;
+                        post({ type: 'frameReady', hasVideo: true, reason: 'scan' });
+                    }
                     list.forEach(bindVideo);
                 } catch (_) {}
             }
@@ -345,8 +468,9 @@ final class WebViewPool: ObservableObject {
         }
     }
 
-    /// v0.2.9: Đồng bộ tức thời công tắc Auto-PiP xuống mọi WKWebView đang sống (cả main frame lẫn frame video gần nhất).
+    /// v0.2.10: Đồng bộ tức thời công tắc Auto-PiP xuống mọi WKWebView đang sống (cả main frame lẫn frame video gần nhất).
     func syncAutoPiP(enabled: Bool) {
+        PiPLogger.shared.log("syncAutoPiP", detail: "enabled=\(enabled)")
         let js = "window.__miniccAutoPiP = \(enabled ? "true" : "false");"
         for (tabID, wv) in entries {
             wv.evaluateJavaScript(js, completionHandler: nil)
@@ -356,9 +480,14 @@ final class WebViewPool: ObservableObject {
         }
     }
 
-    func recordVideoFrame(_ frame: WKFrameInfo, for tabID: UUID) {
+    func recordVideoFrame(_ frame: WKFrameInfo, for tabID: UUID, reason: String = "scan") {
         DispatchQueue.main.async { [weak self] in
-            self?.videoFrames[tabID] = frame
+            guard let self = self else { return }
+            if reason == "play" || self.videoFrames[tabID] == nil {
+                self.videoFrames[tabID] = frame
+                let fType = frame.isMainFrame ? "main" : "iframe"
+                PiPLogger.shared.log("frameReady", tabID: tabID, detail: "frame=\(fType) reason=\(reason)")
+            }
         }
     }
 
@@ -395,16 +524,20 @@ final class WebViewPool: ObservableObject {
         }
     }
 
-    /// v0.2.9: Nút bật PiP 1 chạm từ app — ưu tiên nhắm vào frame chứa video gần nhất (kể cả iframe).
+    /// v0.2.10: Nút bật PiP 1 chạm từ app — ưu tiên nhắm vào frame chứa video đang phát gần nhất (kể cả iframe).
     func triggerPiP(for tabID: UUID) {
         guard let wv = entries[tabID] else {
+            PiPLogger.shared.log("trigger_no_wv", tabID: tabID)
             onPiPDiagnostic?("Tab này chưa tải trang web")
             return
         }
-        let js = "typeof window.__miniccTryPiP === 'function' ? window.__miniccTryPiP() : null;"
+        let hasFrame = (videoFrames[tabID] != nil)
+        PiPLogger.shared.log("triggerPiP", tabID: tabID, detail: "hasFrame=\(hasFrame)")
+        let js = "typeof window.__miniccTryPiP === 'function' ? window.__miniccTryPiP() : 'missing';"
         if let frame = videoFrames[tabID] {
             wv.evaluateJavaScript(js, in: frame, in: .page) { [weak self] result in
                 if case .failure = result {
+                    PiPLogger.shared.log("trigger_fallback_main", tabID: tabID)
                     wv.evaluateJavaScript(js, completionHandler: nil)
                     self?.emitDiagnostic("Đang thử bật PiP ở khung chính…", for: tabID)
                 }
@@ -415,12 +548,25 @@ final class WebViewPool: ObservableObject {
     }
 
     private func updateAudioSession(active: Bool) {
+        guard isAudioSessionActive != active else { return }
         let session = AVAudioSession.sharedInstance()
         if active {
-            try? session.setCategory(.playback, mode: .moviePlayback, options: [])
-            try? session.setActive(true, options: [])
+            do {
+                try session.setCategory(.playback, mode: .moviePlayback, options: [])
+                try session.setActive(true, options: [])
+                isAudioSessionActive = true
+                PiPLogger.shared.log("audio_on", tabID: activePiPTabID)
+            } catch {
+                PiPLogger.shared.log("audio_err", tabID: activePiPTabID, detail: "activate_fail")
+            }
         } else {
-            try? session.setActive(false, options: [.notifyOthersOnDeactivation])
+            do {
+                try session.setActive(false, options: [.notifyOthersOnDeactivation])
+                isAudioSessionActive = false
+                PiPLogger.shared.log("audio_off")
+            } catch {
+                PiPLogger.shared.log("audio_err", detail: "deactivate_fail")
+            }
         }
     }
 
