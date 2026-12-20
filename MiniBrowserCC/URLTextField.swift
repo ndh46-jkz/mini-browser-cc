@@ -18,6 +18,7 @@ struct URLTextField: UIViewRepresentable {
     @Binding var text: String
     @Binding var requestFocus: Bool
     var textAlignment: NSTextAlignment = .left
+    var onEditingChanged: ((Bool) -> Void)? = nil
     var onSubmit: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -99,6 +100,7 @@ struct URLTextField: UIViewRepresentable {
         }
 
         func textFieldDidBeginEditing(_ textField: UITextField) {
+            parent.onEditingChanged?(true)
             DispatchQueue.main.async {
                 textField.selectAll(nil)
             }
@@ -106,6 +108,7 @@ struct URLTextField: UIViewRepresentable {
 
         /// Khi ẩn bàn phím mà không bấm Đi, luôn trả thanh URL về đúng link hiện tại (không F5 trang).
         func textFieldDidEndEditing(_ textField: UITextField) {
+            parent.onEditingChanged?(false)
             if textField.text != parent.text {
                 textField.text = parent.text
             }
