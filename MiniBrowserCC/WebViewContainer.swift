@@ -7,6 +7,7 @@
 // - v0.2.10 (PiP Polish & Zero-URL Dev Log): Add in-memory `PiPLogger` (120-entry ring buffer, zero URLs/hosts/titles); guard `AVAudioSession` with `isAudioSessionActive`; map fixed diagnostic codes in Swift; return `"ok"` from `__miniccTryPiP()`; verify PiP mode asynchronously after 600ms; faster retries (120/280/600ms); auto-resume playback when entering PiP from fullscreen if previously playing; throttle `frameReady` to once per frame + re-report on `play`.
 // - v0.2.11 (PiP AudioSession A/B, Retry Window & Cleanup): Gate `AVAudioSession` activation behind `UserDefaults("pipAudioSessionEnabled")` (default `false` — avoids interrupting WebKit playback on PiP entry); shift Auto-PiP retries to 600/180/180/250/400ms and delay `auto_pip_failed` verification 600ms (log-only, no fullscreen toast); drop `queryState` log spam from iframes; remove `elementFullscreenEnabled` override.
 // - v0.2.12 (PiP Cleanup): Remove `AVAudioSession` / `updateAudioSession` / `isAudioSessionActive` after verified A/B test (WebKit manages PiP audio cleanly even when switching apps).
+// - v0.2.14 (PiP 2x Speed): Sync `pipSpeed2x` via `miniccPiP` `queryState`; apply `playbackRate = 2.0` on entering PiP and restore prior rate on exit.
 // - BUG-01: Add `hasLiveWebView(for:)` and `loadIfExists(tabID:urlString:)` so navigating from Home never hijacks another tab's WKWebView.
 // - v0.2.6 (Image Search): Track long-pressed `<img>` URL via lightweight JS and add 1-level "Tìm ảnh bằng…" submenu (Yandex Images / Bing Visual Search).
 
@@ -86,10 +87,11 @@ final class PiPMessageHandler: NSObject, WKScriptMessageHandler {
         switch type {
         case "queryState":
             let enabled = store?.autoPiPOnFullscreen ?? false
-            let js = "window.__miniccAutoPiP = \(enabled ? "true" : "false");"
+            let speed2x = store?.pipSpeed2x ?? false
+            let js = "window.__miniccAutoPiP = \(enabled ? "true" : "false"); window.__miniccPiPSpeed2x = \(speed2x ? "true" : "false");"
             message.webView?.evaluateJavaScript(js, in: message.frameInfo, in: .page, completionHandler: nil)
             if message.frameInfo.isMainFrame {
-                PiPLogger.shared.log("queryState", tabID: tabID, detail: "frame=main auto=\(enabled)")
+                PiPLogger.shared.log("queryState", tabID: tabID, detail: "frame=main auto=\(enabled) pip2x=\(speed2x)")
             }
         case "frameReady":
             if let hasVideo = body["hasVideo"] as? Bool, hasVideo {
@@ -276,6 +278,7 @@ final class WebViewPool: ObservableObject {
             if (window.__miniccAutoPiPInstalled) return;
             window.__miniccAutoPiPInstalled = true;
             window.__miniccAutoPiP = false;
+            window.__miniccPiPSpeed2x = false;
             var lastDiagTs = 0;
             var frameReported = false;
             function post(obj) {
@@ -363,6 +366,24 @@ final class WebViewPool: ObservableObject {
                         var mode = video.webkitPresentationMode || 'inline';
                         video.__miniccLastMode = mode;
                         post({ type: 'pipState', active: mode === 'picture-in-picture', mode: mode, paused: !!video.paused });
+                        if (mode === 'picture-in-picture' && window.__miniccPiPSpeed2x) {
+                            try {
+                                if (video.__miniccPrevRate === undefined) {
+                                    video.__miniccPrevRate = video.playbackRate;
+                                }
+                                video.defaultPlaybackRate = 2.0;
+                                video.playbackRate = 2.0;
+                                logEv('pip_rate', 'rate=2.0');
+                            } catch (_) {}
+                        } else if (prevMode === 'picture-in-picture' && mode !== 'picture-in-picture' && video.__miniccPrevRate !== undefined) {
+                            try {
+                                var prevRate = video.__miniccPrevRate;
+                                video.__miniccPrevRate = undefined;
+                                video.defaultPlaybackRate = prevRate;
+                                video.playbackRate = prevRate;
+                                logEv('pip_rate', 'restore=' + prevRate);
+                            } catch (_) {}
+                        }
                         if (mode === 'picture-in-picture' && prevMode === 'fullscreen' && video.__miniccWasPlaying && video.paused && !video.ended) {
                             logEv('auto_resume', 'from=fullscreen');
                             try {
