@@ -8,6 +8,7 @@
 // - BUG-01: Load via `webPool.loadIfExists(tabID:urlString:)` in `navigateActiveTab` so navigating from Home never overwrites the previous tab's WebView.
 // - v0.2.6 (TabsSheet): Default collapse all clusters except active parent; smooth staged tab close with non-timeout LIFO Undo bar, light haptic, and commit on dismiss/tab-switch/background.
 // - v0.2.7 (Settings & Tier-2): Collapse `Đã check` in Settings into a NavigationLink (`CheckedListView`); add default-OFF toggle for minimal closed-link warning (`trackClosedHistory`); show soft `SeenLinkToast` on navigate (Open Tab > Đã check > Closed).
+// - v0.2.8 (Banner, MRU & Auto-PiP): Enlarge the green `Đã check` banner & accent bar for visibility; add 2-phase Settings controls for post-close tab jump (`closeTabJumpMode`) and auto-PiP on native iOS fullscreen (`autoPiPOnFullscreen`).
 
 import SwiftUI
 import WebKit
@@ -94,26 +95,33 @@ struct ContentView: View {
     var body: some View {
         ZStack(alignment: .top) {
             VStack(spacing: 0) {
-                // Giữ biểu ngữ banner xanh "Đã check" theo yêu cầu
+                // Giữ biểu ngữ banner xanh "Đã check" nổi bật (v0.2.8: phóng to cho dễ thấy)
                 if let checked = activeChecked {
-                    HStack(spacing: 8) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundColor(.green)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Đã check")
-                                .font(.caption.bold())
-                            if !checked.note.isEmpty {
-                                Text(checked.note)
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(2)
+                    VStack(spacing: 0) {
+                        HStack(spacing: 12) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.title2.weight(.bold))
+                                .foregroundColor(.green)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("ĐÃ CHECK")
+                                    .font(.headline.weight(.bold))
+                                    .foregroundColor(.primary)
+                                if !checked.note.isEmpty {
+                                    Text(checked.note)
+                                        .font(.subheadline)
+                                        .foregroundColor(.primary.opacity(0.85))
+                                        .lineLimit(2)
+                                }
                             }
+                            Spacer()
                         }
-                        Spacer()
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .background(Color.green.opacity(0.22))
+                        Rectangle()
+                            .fill(Color.green)
+                            .frame(height: 3)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.green.opacity(0.12))
                 }
 
                 ZStack(alignment: .bottomTrailing) {
@@ -408,6 +416,9 @@ struct ContentView: View {
             addressText = store.activeTab?.urlString ?? URLNormalizer.homeURL
             webController.detectedMediaURLs = []
             clearBlockedPopups()
+        }
+        .onChange(of: store.autoPiPOnFullscreen) { enabled in
+            webPool.syncAutoPiP(enabled: enabled)
         }
         .sheet(isPresented: Binding(
             get: { groupPickerTabID != nil },
@@ -1463,6 +1474,25 @@ struct SettingsSheet: View {
                         Text(aiStatusMsg).font(.caption).foregroundColor(.green)
                     }
                     Text("API key chỉ giữ trong Keychain trên máy, không bao giờ truyền sang JS và không đưa lên GitHub.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+
+                Section("Hành vi tab & Video") {
+                    Picker("Đóng tab đang mở", selection: $store.closeTabJumpMode) {
+                        ForEach(CloseTabJumpMode.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text(store.closeTabJumpMode == .recent
+                         ? "Đóng tab đang mở (hoặc Đóng & Đã check) sẽ nhảy về tab bạn vừa xem gần đây nhất."
+                         : "Ưu tiên nhảy về tab mẹ của tab con đang đóng; nếu tab mẹ đã đóng sẽ quay về tab vừa xem gần đây.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+
+                    Toggle("Tự chuyển PiP khi vào toàn màn hình", isOn: $store.autoPiPOnFullscreen)
+                    Text("Mặc định tắt. Khi bật, video vào trình phát mặc định iOS sẽ thử tự chuyển sang PiP; nếu web hoặc iOS không hỗ trợ sẽ giữ nguyên toàn màn hình.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }
