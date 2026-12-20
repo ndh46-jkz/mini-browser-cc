@@ -12,6 +12,7 @@
 // - v0.2.9 (PiP Controls & Diagnostics): Wire `webPool.onPiPDiagnostic` toast, pass `activePiPTabID` into `TabsSheet`, add 1-tap PiP button in URL contextMenu & Settings, and add `elementFullscreenEnabled` toggle.
 // - v0.2.10 (Zero-URL PiP Dev Log): Add `PiPLogView` NavigationLink in SettingsSheet to inspect/copy/clear anonymous PiP diagnostic logs.
 // - v0.2.12 (PiP Cleanup): Remove temporary `pipAudioSessionEnabled` A/B toggle from SettingsSheet.
+// - v0.2.13 (Basecore Picker Fix, Safety & UI Polish): Fix double `.fileImporter` bug via `UIDocumentPickerViewController` sheet; guard `addressText` while typing; add confirmations for Clear All / Basecore unlink / empty API key wipe; allow Back from blank home child; distinguish adopted Smart Back icon; bookmark toggle; stack toasts; pass `liveTabIDs`/`activePiPTabID` into dedup; flush state on background.
 
 import SwiftUI
 import WebKit
@@ -31,7 +32,9 @@ struct ContentView: View {
     @StateObject private var webController = WebController()
     @StateObject private var webPool = WebViewPool()
 
+    @Environment(\.scenePhase) private var scenePhase
     @State private var addressText: String = ""
+    @State private var isURLEditing = false
     @State private var focusHomeSearch = false
     @State private var focusBottomURL = false
     @State private var showTabs = false
@@ -157,15 +160,15 @@ struct ContentView: View {
                                             store.saveState()
                                         }
                                     }
-                                    if store.activeTabID == changedID && addressText != newURL {
+                                    if store.activeTabID == changedID && !isURLEditing && addressText != newURL {
                                         addressText = newURL
                                     }
                                 },
                                 onOpenInGroup: { srcTab, urlStr, activate in
-                                    store.openChildTab(urlString: urlStr, from: srcTab, activate: activate)
+                                    store.openChildTab(urlString: urlStr, from: srcTab, activate: activate, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
                                 },
                                 onOpenOutside: { urlStr, activate in
-                                    store.openNewTab(urlString: urlStr, title: "Đang tải…", activate: activate, groupRootID: nil)
+                                    store.openNewTab(urlString: urlStr, title: "Đang tải…", activate: activate, groupRootID: nil, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
                                 },
                                 onOpenDuplicate: { srcTab, urlStr in
                                     store.openChildTab(urlString: urlStr, from: srcTab, activate: true, bypassDedup: true)
@@ -199,7 +202,7 @@ struct ContentView: View {
                                     clearBlockedPopups()
                                     if let current = store.activeTab {
                                         for (idx, u) in urlsToOpen.enumerated() {
-                                            store.openChildTab(urlString: u, from: current, activate: idx == urlsToOpen.count - 1)
+                                            store.openChildTab(urlString: u, from: current, activate: idx == urlsToOpen.count - 1, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
                                         }
                                     }
                                 } label: {
@@ -253,7 +256,8 @@ struct ContentView: View {
                 bottomBar
             }
 
-            // Toast nổi 2 giây trên cao — không bị tắt bởi chạm chỗ khác, chạm bút chì mới mở nhập lý do
+            // Toast nổi trên cao — xếp dọc để thông báo nhóm không che mất nút Ghi chú của "Đã check"
+            VStack(spacing: 8) {
             if let dup = store.activeDuplicateToast {
                 HStack(spacing: 10) {
                     Image(systemName: dup.isAdoption ? "folder.badge.plus" : "arrow.uturn.right.circle.fill")
@@ -300,7 +304,8 @@ struct ContentView: View {
                 .padding(.top, 10)
                 .transition(.move(edge: .top).combined(with: .opacity))
                 .zIndex(55)
-            } else if let toast = store.activeCheckedToast {
+            }
+            if let toast = store.activeCheckedToast {
                 HStack(spacing: 10) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundColor(.green)
@@ -314,12 +319,17 @@ struct ContentView: View {
                         editingCheckedEntryID = targetID
                         store.dismissCheckedToast()
                     } label: {
-                        Image(systemName: "pencil")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundColor(.blue)
-                            .frame(width: 30, height: 30)
-                            .background(Color.blue.opacity(0.14))
-                            .clipShape(Circle())
+                        HStack(spacing: 4) {
+                            Image(systemName: "pencil")
+                                .font(.caption.weight(.bold))
+                            Text("Ghi chú")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundColor(.blue)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.blue.opacity(0.14))
+                        .clipShape(Capsule())
                     }
                 }
                 .padding(.leading, 14)
@@ -332,7 +342,8 @@ struct ContentView: View {
                 .padding(.top, 10)
                 .transition(.move(edge: .top).combined(with: .opacity))
                 .zIndex(50)
-            } else if let opened = store.activeOpenedToast {
+            }
+            if let opened = store.activeOpenedToast {
                 HStack(spacing: 10) {
                     Image(systemName: "plus.square.on.square")
                         .foregroundColor(.blue)
@@ -407,6 +418,7 @@ struct ContentView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
                 .zIndex(48)
             }
+            }
         }
         .onAppear {
             addressText = store.activeTab?.urlString ?? URLNormalizer.homeURL
@@ -418,10 +430,17 @@ struct ContentView: View {
             }
         }
         .onChange(of: store.activeTabID) { _ in
-            URLTextField.dismissKeyboard()
-            addressText = store.activeTab?.urlString ?? URLNormalizer.homeURL
+            if !isURLEditing {
+                URLTextField.dismissKeyboard()
+                addressText = store.activeTab?.urlString ?? URLNormalizer.homeURL
+            }
             webController.detectedMediaURLs = []
             clearBlockedPopups()
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background {
+                store.flushSaveState()
+            }
         }
         .onChange(of: store.autoPiPOnFullscreen) { enabled in
             webPool.syncAutoPiP(enabled: enabled)
@@ -482,21 +501,22 @@ struct ContentView: View {
     }
 
     private func navigateActiveTab(to raw: String) {
-        guard var tab = store.activeTab else { return }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var tab = store.activeTab else { return }
         URLTextField.dismissKeyboard()
-        let target = URLNormalizer.coerceInputToURL(raw, engine: store.searchEngine)
+        let target = URLNormalizer.coerceInputToURL(trimmed, engine: store.searchEngine)
         if target.lowercased() != URLNormalizer.homeURL,
-           let existing = store.bestExistingTab(matching: target, excluding: tab.id) {
+           let existing = store.bestExistingTab(matching: target, excluding: tab.id, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID) {
             let currentHasChildren = !store.childTabs(of: tab.id).isEmpty
             let currentHasGroup = !(tab.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            // Nếu đang ở tab con trống (vd: mở từ "Mở tab con mới trong nhánh") và gõ/dán link trùng tab lẻ,
+            // Nếu đang ở tab con trống (vd: mở từ "Mở tab con mới") và gõ/dán link trùng tab lẻ,
             // kéo tab lẻ đó vào nhánh của tab mẹ rồi đóng tab trống này.
             if tab.isHome, let parentRootID = tab.groupRootID, !currentHasChildren, !currentHasGroup {
                 let blankID = tab.id
                 if let adopted = store.adoptStandaloneTab(existing, into: parentRootID) {
                     store.activeTabID = adopted.id
                     store.closeTab(blankID)
-                    store.showDuplicateToast(for: adopted, customMessage: "Đã đưa tab có sẵn vào nhóm này", isAdoption: true, canUndo: true)
+                    store.showDuplicateToast(for: adopted, customMessage: "Đã đưa vào nhóm", isAdoption: true, canUndo: true)
                     return
                 }
                 store.activeTabID = existing.id
@@ -557,6 +577,13 @@ struct ContentView: View {
                     store.activeTabID = prevID
                 }
                 store.closeTab(holdID)
+            } else if let parentID = tab.groupRootID, store.childTabs(of: tab.id).isEmpty {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                let childID = tab.id
+                if store.tabs.contains(where: { $0.id == parentID }) {
+                    store.activeTabID = parentID
+                }
+                store.closeTab(childID)
             }
             return
         }
@@ -596,7 +623,7 @@ struct ContentView: View {
                     }
                 }
             ) {
-                Image(systemName: isSmartBackActive ? "arrow.uturn.left" : "chevron.left")
+                Image(systemName: isSmartBackActive ? (store.activeTab?.wasAdopted == true ? "arrow.uturn.backward.circle" : "arrow.uturn.left") : "chevron.left")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(isSmartBackActive ? .blue : (activeTabIsHome ? .secondary : .primary))
                     .frame(width: 34, height: 34)
@@ -606,10 +633,13 @@ struct ContentView: View {
             .frame(width: 34, height: 36)
 
             URLTextField(
-                placeholder: "Nhập URL hoặc tìm kiếm",
+                placeholder: "URL / tìm kiếm",
                 text: $addressText,
                 requestFocus: $focusBottomURL,
-                textAlignment: .center
+                textAlignment: .center,
+                onEditingChanged: { editing in
+                    isURLEditing = editing
+                }
             ) {
                 navigateActiveTab(to: addressText)
             }
@@ -618,13 +648,13 @@ struct ContentView: View {
             .background(Color(.secondarySystemBackground))
             .cornerRadius(11)
             .contextMenu {
-                Button("Dán & mở ngay", systemImage: "doc.on.clipboard") {
+                Button("Dán & mở", systemImage: "doc.on.clipboard") {
                     if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
                         navigateActiveTab(to: pasted)
                     }
                 }
                 if !activeTabIsHome {
-                    Button("Bật PiP cho video đang mở", systemImage: "pip.enter") {
+                    Button("Bật PiP", systemImage: "pip.enter") {
                         if let activeID = store.activeTabID {
                             webPool.triggerPiP(for: activeID)
                         }
@@ -634,20 +664,26 @@ struct ContentView: View {
                         UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(live)
                         showQuickNotice("Đã copy link sạch")
                     }
-                    Button("Thêm vào nhóm thẻ", systemImage: "folder.badge.plus") {
+                    Button("Thêm vào nhóm", systemImage: "folder.badge.plus") {
                         if let tab = store.activeTab {
                             groupPickerTabID = tab.id
                         }
                     }
-                    Button("Thêm vào dấu trang nhanh", systemImage: "star") {
-                        let live = currentLiveURL()
-                        if store.containsBookmark(urlString: live) {
-                            showQuickNotice("Đã có trong dấu trang nhanh")
-                        } else {
+                    if store.containsBookmark(urlString: currentLiveURL()) {
+                        Button("Xóa dấu trang", systemImage: "star.slash") {
+                            let norm = URLNormalizer.normalize(currentLiveURL())
+                            if let item = store.bookmarks.first(where: { URLNormalizer.normalize($0.urlString) == norm }) {
+                                store.removeBookmark(item.id)
+                                showQuickNotice("Đã xóa khỏi dấu trang")
+                            }
+                        }
+                    } else {
+                        Button("Thêm dấu trang", systemImage: "star") {
+                            let live = currentLiveURL()
                             let title = store.activeTab?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                             let fallback = store.activeTab?.domain ?? live
                             store.addBookmark(title: (title.isEmpty || title == "Đang tải…") ? fallback : title, urlString: live)
-                            showQuickNotice("Đã thêm vào dấu trang nhanh")
+                            showQuickNotice("Đã thêm dấu trang")
                         }
                     }
                     Button("Đóng & Đã check", systemImage: "checkmark.circle") {
@@ -1277,12 +1313,12 @@ struct TabsSheet: View {
                 }
             }
             if isChild {
-                Button("Tách khỏi tab tổng", systemImage: "arrow.up.right.square") {
+                Button("Tách khỏi tab mẹ", systemImage: "arrow.up.right.square") {
                     store.detachChildTab(tab.id)
                 }
             } else {
                 let childrenCount = store.childTabs(of: tab.id).count
-                Button("Mở tab con mới trong nhánh", systemImage: "plus.rectangle.on.rectangle") {
+                Button("Mở tab con mới", systemImage: "plus.rectangle.on.rectangle") {
                     store.openNewTab(urlString: URLNormalizer.homeURL, title: "Trang chủ", activate: true, groupRootID: tab.id)
                     dismiss()
                 }
@@ -1404,12 +1440,19 @@ struct SettingsSheet: View {
     @State private var aiStudioKey = ""
     @State private var aiStatusMsg = ""
 
-    @State private var showExtImporter = false
     @State private var extStatusMsg = ""
     @State private var installedExtInfo = BridgeManager.installedXamvnInfo() ?? "Chưa cài"
 
-    @State private var showBasecorePicker = false
+    enum ActivePicker: Identifiable {
+        case extJS
+        case basecoreFolder
+        var id: Int { self == .extJS ? 1 : 2 }
+    }
+    @State private var activePicker: ActivePicker?
     @State private var basecoreStatusMsg = ""
+    @State private var showClearAllConfirm = false
+    @State private var showUnlinkBasecoreConfirm = false
+    @State private var showClearKeysConfirm = false
 
     var body: some View {
         NavigationView {
@@ -1444,7 +1487,7 @@ struct SettingsSheet: View {
                             .foregroundColor(.secondary)
                     }
                     Button("Nhập Extension (.js)") {
-                        showExtImporter = true
+                        activePicker = .extJS
                     }
                     if !extStatusMsg.isEmpty {
                         Text(extStatusMsg).font(.caption).foregroundColor(.green)
@@ -1460,12 +1503,11 @@ struct SettingsSheet: View {
                             .foregroundColor(.secondary)
                     }
                     Button("Liên kết thư mục Basecore (chỉ đọc)") {
-                        showBasecorePicker = true
+                        activePicker = .basecoreFolder
                     }
                     if store.basecoreBookmarkName != nil {
                         Button("Hủy liên kết thư mục", role: .destructive) {
-                            store.clearBasecoreFolderBookmark()
-                            basecoreStatusMsg = "Đã hủy liên kết (sẽ quay về Documents/Basecore nếu có)."
+                            showUnlinkBasecoreConfirm = true
                         }
                     }
                     Toggle("Hiện nút nổi Media (cho v0.3)", isOn: $store.showMediaFloatingButton)
@@ -1481,11 +1523,17 @@ struct SettingsSheet: View {
                     SecureField("Google AI Studio Key (AIza...)", text: $aiStudioKey)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled(true)
-                    Button("Lưu API key vào Keychain") {
-                        KeychainStore.shared.saveKey(openRouterKey, for: .openrouter)
-                        KeychainStore.shared.saveKey(aiStudioKey, for: .googleAIStudio)
-                        let active = KeychainStore.shared.activeProviders()
-                        aiStatusMsg = active.isEmpty ? "Đã xóa hết API key." : "Đã lưu cục bộ: \(active.joined(separator: ", "))."
+                    Button("Lưu API key") {
+                        let bothEmpty = openRouterKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                                        aiStudioKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        if bothEmpty && !KeychainStore.shared.activeProviders().isEmpty {
+                            showClearKeysConfirm = true
+                        } else {
+                            KeychainStore.shared.saveKey(openRouterKey, for: .openrouter)
+                            KeychainStore.shared.saveKey(aiStudioKey, for: .googleAIStudio)
+                            let active = KeychainStore.shared.activeProviders()
+                            aiStatusMsg = active.isEmpty ? "Đã xóa hết API key." : "Đã lưu cục bộ: \(active.joined(separator: ", "))."
+                        }
                     }
                     if !aiStatusMsg.isEmpty {
                         Text(aiStatusMsg).font(.caption).foregroundColor(.green)
@@ -1588,7 +1636,7 @@ struct SettingsSheet: View {
 
                 Section {
                     Button("Xóa toàn bộ tab & Đã check", role: .destructive) {
-                        store.clearAllData()
+                        showClearAllConfirm = true
                     }
                 }
             }
@@ -1603,14 +1651,12 @@ struct SettingsSheet: View {
                 aiStudioKey = KeychainStore.shared.getKey(for: .googleAIStudio) ?? ""
                 installedExtInfo = BridgeManager.installedXamvnInfo() ?? "Chưa cài"
             }
-            .fileImporter(
-                isPresented: $showExtImporter,
-                allowedContentTypes: [.javaScript, .sourceCode, .plainText],
-                allowsMultipleSelection: false
-            ) { result in
-                switch result {
-                case .success(let urls):
-                    if let url = urls.first {
+            .sheet(item: $activePicker) { picker in
+                DocumentPickerSheet(
+                    contentTypes: picker == .extJS ? [.javaScript, .sourceCode, .plainText] : [.folder]
+                ) { url in
+                    switch picker {
+                    case .extJS:
                         switch BridgeManager.importXamvnBundle(from: url) {
                         case .success(let msg):
                             extStatusMsg = msg
@@ -1618,28 +1664,44 @@ struct SettingsSheet: View {
                         case .failure(let err):
                             extStatusMsg = "Lỗi nhập file: \(err.localizedDescription)"
                         }
-                    }
-                case .failure(let err):
-                    extStatusMsg = "Không mở được trình chọn file: \(err.localizedDescription)"
-                }
-            }
-            .fileImporter(
-                isPresented: $showBasecorePicker,
-                allowedContentTypes: [.folder],
-                allowsMultipleSelection: false
-            ) { result in
-                switch result {
-                case .success(let urls):
-                    if let url = urls.first {
+                    case .basecoreFolder:
+                        let accessing = url.startAccessingSecurityScopedResource()
+                        let hasIndex = FileManager.default.fileExists(atPath: url.appendingPathComponent("index.html").path)
+                        if accessing { url.stopAccessingSecurityScopedResource() }
                         if store.saveBasecoreFolderBookmark(url: url) {
-                            basecoreStatusMsg = "Đã liên kết chỉ đọc: \(url.lastPathComponent)."
+                            basecoreStatusMsg = hasIndex
+                                ? "Đã liên kết chỉ đọc: \(url.lastPathComponent) (có index.html)."
+                                : "Đã liên kết: \(url.lastPathComponent) (chưa thấy index.html bên trong)."
                         } else {
                             basecoreStatusMsg = "Không lưu được quyền truy cập thư mục."
                         }
                     }
-                case .failure(let err):
-                    basecoreStatusMsg = "Lỗi chọn thư mục: \(err.localizedDescription)"
                 }
+            }
+            .confirmationDialog("Xóa toàn bộ dữ liệu?", isPresented: $showClearAllConfirm, titleVisibility: .visible) {
+                Button("Xóa toàn bộ", role: .destructive) {
+                    store.clearAllData()
+                }
+                Button("Hủy", role: .cancel) {}
+            } message: {
+                Text("Thao tác này xóa hết tab đang mở và danh sách Đã check.")
+            }
+            .confirmationDialog("Hủy liên kết thư mục Basecore?", isPresented: $showUnlinkBasecoreConfirm, titleVisibility: .visible) {
+                Button("Hủy liên kết", role: .destructive) {
+                    store.clearBasecoreFolderBookmark()
+                    basecoreStatusMsg = "Đã hủy liên kết (sẽ quay về Documents/Basecore nếu có)."
+                }
+                Button("Giữ lại", role: .cancel) {}
+            }
+            .confirmationDialog("Xóa toàn bộ API key đã lưu?", isPresented: $showClearKeysConfirm, titleVisibility: .visible) {
+                Button("Xóa hết key", role: .destructive) {
+                    KeychainStore.shared.saveKey("", for: .openrouter)
+                    KeychainStore.shared.saveKey("", for: .googleAIStudio)
+                    aiStatusMsg = "Đã xóa hết API key."
+                }
+                Button("Hủy", role: .cancel) {}
+            } message: {
+                Text("Cả 2 ô API key đang trống. Bấm Lưu sẽ xóa key trong Keychain.")
             }
         }
     }
@@ -1757,6 +1819,43 @@ extension View {
             self.listSectionSpacing(6)
         } else {
             self
+        }
+    }
+}
+
+
+/// UIKit document picker wrapper (tránh lỗi SwiftUI bỏ qua .fileImporter thứ 2 trên cùng Form).
+private struct DocumentPickerSheet: UIViewControllerRepresentable {
+    var contentTypes: [UTType]
+    var onPick: (URL) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: false)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let parent: DocumentPickerSheet
+        init(_ parent: DocumentPickerSheet) {
+            self.parent = parent
+        }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if let url = urls.first {
+                parent.onPick(url)
+            }
+            parent.dismiss()
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            parent.dismiss()
         }
     }
 }
