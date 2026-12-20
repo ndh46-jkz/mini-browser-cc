@@ -161,7 +161,8 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
             let model = (payload["model"] as? String) ?? ""
             let system = (payload["system"] as? String) ?? ""
             let prompt = (payload["prompt"] as? String) ?? ""
-            let maxTokens = (payload["maxTokens"] as? Int) ?? 2048
+            let rawMaxTokens = (payload["maxTokens"] as? Int) ?? 2048
+            let maxTokens = min(max(rawMaxTokens, 1), 8192)
 
             let req = AIRequestPayload(
                 provider: provider,
@@ -185,9 +186,21 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
 
         case "save_export":
             let rawName = (payload["filename"] as? String) ?? "export_\(Int(Date().timeIntervalSince1970)).md"
-            let safeName = rawName.replacingOccurrences(of: "/", with: "_")
+            var safeName = (rawName as NSString).lastPathComponent
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "\\", with: "_")
+                .replacingOccurrences(of: "..", with: "_")
+                .trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n"))
+            if safeName.isEmpty {
+                safeName = "export_\(Int(Date().timeIntervalSince1970)).md"
+            }
             let content = (payload["content"] as? String) ?? ""
-            let fileURL = exportsDir.appendingPathComponent(safeName)
+            let baseDir = exportsDir.standardizedFileURL.resolvingSymlinksInPath()
+            let fileURL = baseDir.appendingPathComponent(safeName).standardizedFileURL.resolvingSymlinksInPath()
+            guard fileURL.path.hasPrefix(baseDir.path + "/") else {
+                sendCallback(id: reqID, ok: false, error: "Tên file không hợp lệ.")
+                return
+            }
             do {
                 try content.write(to: fileURL, atomically: true, encoding: .utf8)
                 onShareFile?(fileURL)
