@@ -11,6 +11,7 @@
 // - v0.2.8 (Banner, MRU & Auto-PiP): Enlarge the green `Đã check` banner & accent bar for visibility; add 2-phase Settings controls for post-close tab jump (`closeTabJumpMode`) and auto-PiP on native iOS fullscreen (`autoPiPOnFullscreen`).
 // - v0.2.9 (PiP Controls & Diagnostics): Wire `webPool.onPiPDiagnostic` toast, pass `activePiPTabID` into `TabsSheet`, add 1-tap PiP button in URL contextMenu & Settings, and add `elementFullscreenEnabled` toggle.
 // - v0.2.10 (Zero-URL PiP Dev Log): Add `PiPLogView` NavigationLink in SettingsSheet to inspect/copy/clear anonymous PiP diagnostic logs.
+// - v0.2.12 (PiP Cleanup): Remove temporary `pipAudioSessionEnabled` A/B toggle from SettingsSheet.
 
 import SwiftUI
 import WebKit
@@ -1394,7 +1395,6 @@ struct ScopedLocalFileWebView: UIViewRepresentable {
 }
 
 struct SettingsSheet: View {
-    @AppStorage("pipAudioSessionEnabled") private var pipAudioSessionEnabled = false
     @ObservedObject var store: BrowserStore
     var onTriggerPiP: (() -> Void)? = nil
     @Environment(\.dismiss) var dismiss
@@ -1510,11 +1510,6 @@ struct SettingsSheet: View {
 
                     Toggle("Tự chuyển PiP khi vào toàn màn hình", isOn: $store.autoPiPOnFullscreen)
                     Text("Mặc định tắt. Hỗ trợ cả iframe; kết quả thử nghiệm được ghi vào nhật ký chẩn đoán PiP.")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-
-                    Toggle("Kích hoạt AVAudioSession khi vào PiP", isOn: $pipAudioSessionEnabled)
-                    Text("Mặc định tắt để tránh làm WebKit tự tạm dừng khi vào PiP. Chỉ bật để thử so sánh khi chuyển sang ứng dụng khác.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
 
