@@ -1394,6 +1394,7 @@ struct ScopedLocalFileWebView: UIViewRepresentable {
 }
 
 struct SettingsSheet: View {
+    @AppStorage("pipAudioSessionEnabled") private var pipAudioSessionEnabled = false
     @ObservedObject var store: BrowserStore
     var onTriggerPiP: (() -> Void)? = nil
     @Environment(\.dismiss) var dismiss
@@ -1508,12 +1509,12 @@ struct SettingsSheet: View {
                         .foregroundColor(.secondary)
 
                     Toggle("Tự chuyển PiP khi vào toàn màn hình", isOn: $store.autoPiPOnFullscreen)
-                    Text("Mặc định tắt. Đã sửa lỗi reset sau khi tải lại trang và hỗ trợ cả iframe; khi thất bại sẽ hiện thông báo ngắn chẩn đoán.")
+                    Text("Mặc định tắt. Hỗ trợ cả iframe; kết quả thử nghiệm được ghi vào nhật ký chẩn đoán PiP.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
 
-                    Toggle("Toàn màn hình kiểu web (Element Fullscreen)", isOn: $store.elementFullscreenEnabled)
-                    Text("Mặc định bật. Tắt nếu muốn YouTube/player tùy biến ưu tiên trình phát gốc iOS (áp dụng cho tab mở mới).")
+                    Toggle("Kích hoạt AVAudioSession khi vào PiP", isOn: $pipAudioSessionEnabled)
+                    Text("Mặc định tắt để tránh làm WebKit tự tạm dừng khi vào PiP. Chỉ bật để thử so sánh khi chuyển sang ứng dụng khác.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
 
