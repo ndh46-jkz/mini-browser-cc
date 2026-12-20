@@ -6,6 +6,7 @@
 // - D5 (F-07): Pass `webPool.liveTabIDs` into `store.removeDuplicateTabs(liveTabIDs:)`.
 // - Rule #1/#2: Proactive dedup on open/URL input; clear adoption copy; fixed independent groupTag.
 // - BUG-01: Load via `webPool.loadIfExists(tabID:urlString:)` in `navigateActiveTab` so navigating from Home never overwrites the previous tab's WebView.
+// - v0.2.6 (TabsSheet): Default collapse all clusters except active parent; smooth staged tab close with non-timeout LIFO Undo bar, light haptic, and commit on dismiss/tab-switch/background.
 
 import SwiftUI
 import WebKit
@@ -775,6 +776,7 @@ struct TabsSheet: View {
     @ObservedObject var store: BrowserStore
     var liveTabIDs: Set<UUID> = []
     @Environment(\.dismiss) var dismiss
+    @Environment(\.scenePhase) var scenePhase
     @State private var searchText = ""
     @State private var filterSection: TabFilterSection = .all
     @State private var selectedChip: String = ""
@@ -782,6 +784,43 @@ struct TabsSheet: View {
     @State private var groupTargetTab: BrowserTab?
     @State private var confirmCloseParent: BrowserTab?
     @State private var didInitExpand = false
+    /// Hàng đợi ẩn tạm tab (LIFO batch để Hoàn tác cả nhánh hoặc từng thẻ mà không bị khựng WKWebView giữa chừng)
+    @State private var pendingDeleteBatches: [[UUID]] = []
+
+    private var pendingDeletedIDs: Set<UUID> {
+        Set(pendingDeleteBatches.flatMap { $0 })
+    }
+
+    private func stageDelete(_ ids: [UUID]) {
+        let filtered = ids.filter { !pendingDeletedIDs.contains($0) }
+        guard !filtered.isEmpty else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        withAnimation(.easeOut(duration: 0.16)) {
+            pendingDeleteBatches.append(filtered)
+        }
+    }
+
+    private func undoLastDelete() {
+        guard !pendingDeleteBatches.isEmpty else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+            _ = pendingDeleteBatches.removeLast()
+        }
+    }
+
+    private func commitPendingDeletes() {
+        let allIDs = pendingDeleteBatches.flatMap { $0 }
+        guard !allIDs.isEmpty else { return }
+        pendingDeleteBatches.removeAll()
+        store.closeTabsBatch(allIDs)
+    }
+
+    private func visibleChildren(of parentID: UUID) -> [BrowserTab] {
+        let hidden = pendingDeletedIDs
+        return store.childTabs(of: parentID)
+            .filter { !hidden.contains($0.id) }
+            .sorted { $0.createdAt > $1.createdAt }
+    }
 
     private struct TabCluster: Identifiable {
         let root: BrowserTab
@@ -799,7 +838,8 @@ struct TabsSheet: View {
     private var openDomains: [String] {
         var result: [String] = []
         var seen = Set<String>()
-        for tab in store.tabs where !tab.isHome {
+        let hidden = pendingDeletedIDs
+        for tab in store.tabs where !tab.isHome && !hidden.contains(tab.id) {
             let d = tab.domain
             if seen.insert(d).inserted {
                 result.append(d)
@@ -817,8 +857,10 @@ struct TabsSheet: View {
     }
 
     private var sortedClusters: [TabCluster] {
-        let tabIDs = Set(store.tabs.map { $0.id })
-        let roots = store.tabs.filter { tab in
+        let hidden = pendingDeletedIDs
+        let visibleTabs = store.tabs.filter { !hidden.contains($0.id) }
+        let tabIDs = Set(visibleTabs.map { $0.id })
+        let roots = visibleTabs.filter { tab in
             guard let rootID = tab.groupRootID else { return true }
             return !tabIDs.contains(rootID)
         }
@@ -826,7 +868,7 @@ struct TabsSheet: View {
         let currentRootID = activeRootID
 
         var clusters = roots.map { root -> TabCluster in
-            let children = store.childTabs(of: root.id).sorted { $0.createdAt > $1.createdAt }
+            let children = visibleTabs.filter { $0.groupRootID == root.id }.sorted { $0.createdAt > $1.createdAt }
             let latestAt = children.reduce(root.createdAt) { max($0, $1.createdAt) }
             let hasActive = (root.id == currentRootID) || (root.id == activeID) || children.contains(where: { $0.id == activeID })
             return TabCluster(root: root, children: children, latestAt: latestAt, hasActive: hasActive)
@@ -855,6 +897,7 @@ struct TabsSheet: View {
             List {
                 if store.duplicateTabCount > 0 {
                     Button {
+                        commitPendingDeletes()
                         _ = store.removeDuplicateTabs(liveTabIDs: liveTabIDs)
                     } label: {
                         Label("Dọn \(store.duplicateTabCount) tab trùng (ưu tiên giữ PiP & trong hệ thống)", systemImage: "sparkles")
@@ -868,11 +911,14 @@ struct TabsSheet: View {
                 }
 
                 if !searchText.isEmpty {
+                    let hidden = pendingDeletedIDs
                     let matched = store.tabs
                         .filter {
-                            $0.title.localizedCaseInsensitiveContains(searchText) ||
-                            $0.urlString.localizedCaseInsensitiveContains(searchText) ||
-                            ($0.groupTag?.localizedCaseInsensitiveContains(searchText) == true)
+                            !hidden.contains($0.id) && (
+                                $0.title.localizedCaseInsensitiveContains(searchText) ||
+                                $0.urlString.localizedCaseInsensitiveContains(searchText) ||
+                                ($0.groupTag?.localizedCaseInsensitiveContains(searchText) == true)
+                            )
                         }
                         .sorted { $0.createdAt > $1.createdAt }
                     Section("Kết quả tìm kiếm (\(matched.count))") {
@@ -906,9 +952,41 @@ struct TabsSheet: View {
             .onAppear {
                 if !didInitExpand {
                     didInitExpand = true
-                    if let rootID = activeRootID {
-                        collapsedParents.remove(rootID)
+                    // Mặc định thu gọn tất cả cụm, CHỈ bung cụm tab mẹ đang mở
+                    collapsedParents = Set(sortedClusters.filter { !$0.hasActive }.map { $0.root.id })
+                }
+            }
+            .onDisappear {
+                commitPendingDeletes()
+            }
+            .onChange(of: scenePhase) { phase in
+                if phase == .background {
+                    commitPendingDeletes()
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                if !pendingDeleteBatches.isEmpty {
+                    HStack(spacing: 12) {
+                        Image(systemName: "trash.slash")
+                            .foregroundColor(.white.opacity(0.9))
+                        Text("Đã ẩn \(pendingDeletedIDs.count) thẻ")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.white)
+                        Spacer()
+                        Button("Hoàn tác") {
+                            undoLastDelete()
+                        }
+                        .font(.subheadline.bold())
+                        .foregroundColor(.yellow)
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .background(Color(white: 0.16).opacity(0.96))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .shadow(color: .black.opacity(0.25), radius: 10, y: 4)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
             .confirmationDialog(
@@ -920,17 +998,19 @@ struct TabsSheet: View {
                 titleVisibility: .visible
             ) {
                 if let parent = confirmCloseParent {
-                    let count = store.childTabs(of: parent.id).count
+                    let children = visibleChildren(of: parent.id)
+                    let count = children.count
                     Button("Đóng cả nhánh (\(count + 1))", role: .destructive) {
-                        store.closeGroup(rootID: parent.id, markChecked: false)
+                        stageDelete([parent.id] + children.map { $0.id })
                         confirmCloseParent = nil
                     }
                     Button("Đóng & đánh dấu cả nhánh Đã check") {
+                        commitPendingDeletes()
                         store.closeGroup(rootID: parent.id, markChecked: true)
                         confirmCloseParent = nil
                     }
                     Button("Chỉ đóng tab mẹ (đôn tab con lên)") {
-                        store.closeTab(parent.id)
+                        stageDelete([parent.id])
                         confirmCloseParent = nil
                     }
                     Button("Hủy", role: .cancel) {
@@ -939,20 +1019,24 @@ struct TabsSheet: View {
                 }
             } message: {
                 if let parent = confirmCloseParent {
-                    let count = store.childTabs(of: parent.id).count
+                    let count = visibleChildren(of: parent.id).count
                     Text("Tab mẹ đang chứa \(count) tab con. Chọn cách đóng để tránh xóa nhầm.")
                 }
             }
-            .navigationTitle("Tab (\(store.tabs.count))")
+            .navigationTitle("Tab (\(max(0, store.tabs.count - pendingDeletedIDs.count)))")
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("Tab mới") {
+                        commitPendingDeletes()
                         store.openNewTab(urlString: URLNormalizer.homeURL, title: "Trang chủ", activate: true, groupRootID: nil)
                         dismiss()
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Xong") { dismiss() }
+                    Button("Xong") {
+                        commitPendingDeletes()
+                        dismiss()
+                    }
                 }
             }
             .sheet(item: $groupTargetTab) { tab in
@@ -1024,6 +1108,7 @@ struct TabsSheet: View {
             }
 
             Button {
+                commitPendingDeletes()
                 store.activeTabID = tab.id
                 dismiss()
             } label: {
@@ -1077,11 +1162,11 @@ struct TabsSheet: View {
 
             if !isChild {
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     if childCount > 0 {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         confirmCloseParent = tab
                     } else {
-                        store.closeTab(tab.id)
+                        stageDelete([tab.id])
                     }
                 } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -1097,8 +1182,7 @@ struct TabsSheet: View {
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             if isChild {
                 Button(role: .destructive) {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    store.closeTab(tab.id)
+                    stageDelete([tab.id])
                 } label: {
                     Label("Đóng", systemImage: "xmark.circle.fill")
                 }

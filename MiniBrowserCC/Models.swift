@@ -9,6 +9,7 @@
 // - Rule #2 (Fixed groupTag): Keep each tab's `groupTag` independent on adopt/undo and manual dedup.
 // - Import rule: `importURLsFromText` always keeps the oldest existing tab (standalone or in system).
 // - BUG-02: Clear `wasAdopted = nil` when promoting the first child tab to root in `closeTab`.
+// - v0.2.6 (Batch Close): Add `closeTabsBatch(_:)` to commit pending tab deletions with a single `saveState()`.
 
 import Foundation
 import SwiftUI
@@ -593,6 +594,49 @@ final class BrowserStore: ObservableObject {
             }
         }
         if activeTabID == id {
+            activeTabID = tabs.first?.id
+        }
+        if tabs.isEmpty {
+            let fresh = BrowserTab(urlString: URLNormalizer.homeURL, title: "Trang chủ")
+            tabs = [fresh]
+            activeTabID = fresh.id
+        }
+        saveState()
+    }
+
+    /// Đóng hàng loạt tab trong 1 lần (dùng khi rời TabsSheet hoặc app xuống nền) — chỉ ghi file 1 lần.
+    func closeTabsBatch(_ ids: [UUID]) {
+        let idSet = Set(ids)
+        guard !idSet.isEmpty else { return }
+
+        // Gom con của các tab mẹ bị đóng (chỉ giữ con KHÔNG nằm trong idSet)
+        var survivingChildrenByParent: [UUID: [UUID]] = [:]
+        for tab in tabs where !idSet.contains(tab.id) {
+            if let pid = tab.groupRootID, idSet.contains(pid) {
+                survivingChildrenByParent[pid, default: []].append(tab.id)
+            }
+        }
+
+        // Xóa tất cả tab trong idSet và giải phóng WKWebView
+        tabs.removeAll { idSet.contains($0.id) }
+        for id in idSet {
+            onTabClosed?(id)
+        }
+
+        // Đôn con đầu tiên lên làm tab mẹ mới cho các nhánh mất mẹ
+        for (_, childIDs) in survivingChildrenByParent {
+            guard let firstID = childIDs.first,
+                  let firstIdx = tabs.firstIndex(where: { $0.id == firstID }) else { continue }
+            tabs[firstIdx].groupRootID = nil
+            tabs[firstIdx].wasAdopted = nil
+            for otherID in childIDs.dropFirst() {
+                if let cIdx = tabs.firstIndex(where: { $0.id == otherID }) {
+                    tabs[cIdx].groupRootID = firstID
+                }
+            }
+        }
+
+        if let active = activeTabID, !tabs.contains(where: { $0.id == active }) {
             activeTabID = tabs.first?.id
         }
         if tabs.isEmpty {

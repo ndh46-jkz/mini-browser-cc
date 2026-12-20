@@ -3,6 +3,7 @@
 // - D3: Add "Mở bản sao" action in link long-press context menu (bypassDedup).
 // - D5 (F-07): Expose `WebViewPool.liveTabIDs` so manual dedup preserves live WKWebView/PiP tabs.
 // - BUG-01: Add `hasLiveWebView(for:)` and `loadIfExists(tabID:urlString:)` so navigating from Home never hijacks another tab's WKWebView.
+// - v0.2.6 (Image Search): Track long-pressed `<img>` URL via lightweight JS and add 1-level "Tìm ảnh bằng…" submenu (Yandex Images / Bing Visual Search).
 
 import SwiftUI
 import WebKit
@@ -108,6 +109,39 @@ final class WebViewPool: ObservableObject {
             }
         }
         config.userContentController.add(bridge, name: BridgeManager.handlerName)
+        let imgTrackerJS = """
+        (function() {
+            if (window.__miniccImgTrackerInstalled) return;
+            window.__miniccImgTrackerInstalled = true;
+            window.__miniccLastImageURL = "";
+            function captureImage(ev) {
+                try {
+                    var el = ev.target;
+                    if (!el || !el.closest) { window.__miniccLastImageURL = ""; return; }
+                    var img = el.closest('img');
+                    if (!img) {
+                        var t = ev.touches && ev.touches[0];
+                        if (t) {
+                            var hit = document.elementFromPoint(t.clientX, t.clientY);
+                            img = hit && hit.closest ? hit.closest('img') : null;
+                        }
+                    }
+                    var src = img ? (img.currentSrc || img.src || "") : "";
+                    if (src && (src.indexOf("http://") === 0 || src.indexOf("https://") === 0)) {
+                        window.__miniccLastImageURL = src;
+                    } else {
+                        window.__miniccLastImageURL = "";
+                    }
+                } catch (_) {
+                    window.__miniccLastImageURL = "";
+                }
+            }
+            document.addEventListener('touchstart', captureImage, { passive: true, capture: true });
+            document.addEventListener('contextmenu', captureImage, { passive: true, capture: true });
+        })();
+        """
+        let imgTrackerScript = WKUserScript(source: imgTrackerJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
+        config.userContentController.addUserScript(imgTrackerScript)
 
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.allowsBackForwardNavigationGestures = true
@@ -454,46 +488,85 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         return nil
     }
 
-    /// Menu nhấn giữ link trong trang web: Mở trong nhóm (chuyển tới / nền), Mở tab ngoài (chuyển tới / nền), Copy link sạch.
+    private func makeImageSearchSubmenu(imageURLString: String, currentTab: BrowserTab) -> UIMenu {
+        let encoded = imageURLString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? imageURLString
+        let yandexURL = "https://yandex.com/images/search?rpt=imageview&url=\(encoded)"
+        let bingURL = "https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:\(encoded)"
+        let searchYandex = UIAction(title: "Yandex Images", image: UIImage(systemName: "magnifyingglass")) { [weak self] _ in
+            self?.onOpenInGroup(currentTab, yandexURL, true)
+        }
+        let searchBing = UIAction(title: "Bing Visual Search", image: UIImage(systemName: "magnifyingglass")) { [weak self] _ in
+            self?.onOpenInGroup(currentTab, bingURL, true)
+        }
+        let copyImg = UIAction(title: "Copy link ảnh", image: UIImage(systemName: "doc.on.doc")) { _ in
+            UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(imageURLString)
+        }
+        return UIMenu(
+            title: "Tìm ảnh bằng…",
+            image: UIImage(systemName: "photo"),
+            children: [searchYandex, searchBing, copyImg]
+        )
+    }
+
+    /// Menu nhấn giữ link/ảnh trong trang web (có submenu 1 lớp "Tìm ảnh bằng…" cho Yandex / Bing).
     func webView(_ webView: WKWebView,
                  contextMenuConfigurationForElement elementInfo: WKContextMenuElementInfo,
                  completionHandler: @escaping (UIContextMenuConfiguration?) -> Void) {
-        guard let linkURL = elementInfo.linkURL else {
-            completionHandler(nil)
-            return
-        }
-        let urlStr = linkURL.absoluteString
         let currentTab = self.tab
-        let config = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
-            let openGroupJump = UIAction(title: "Mở trong nhóm (chuyển tới)", image: UIImage(systemName: "arrow.right.square")) { _ in
-                self?.onOpenInGroup(currentTab, urlStr, true)
+        let linkURL = elementInfo.linkURL
+
+        webView.evaluateJavaScript("window.__miniccLastImageURL || ''") { [weak self] result, _ in
+            let rawImg = (result as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let validImageURL: String? = (rawImg.hasPrefix("http://") || rawImg.hasPrefix("https://")) ? rawImg : nil
+
+            // Ảnh đứng riêng (không bọc trong link) — chỉ thay menu nếu bắt được link ảnh http(s) hợp lệ
+            guard let linkURL = linkURL else {
+                guard let imgStr = validImageURL, let self = self else {
+                    completionHandler(nil)
+                    return
+                }
+                let config = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+                    guard let self = self else { return nil }
+                    let searchMenu = self.makeImageSearchSubmenu(imageURLString: imgStr, currentTab: currentTab)
+                    let openImg = UIAction(title: "Mở ảnh ở tab mới", image: UIImage(systemName: "arrow.up.right.square")) { [weak self] _ in
+                        self?.onOpenInGroup(currentTab, imgStr, true)
+                    }
+                    return UIMenu(title: URL(string: imgStr)?.host ?? "Ảnh", children: [searchMenu, openImg])
+                }
+                completionHandler(config)
+                return
             }
-            let openGroupBg = UIAction(title: "Mở trong nhóm (nền)", image: UIImage(systemName: "rectangle.stack.badge.plus")) { _ in
-                self?.onOpenInGroup(currentTab, urlStr, false)
+
+            let urlStr = linkURL.absoluteString
+            let config = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+                var items: [UIMenuElement] = [
+                    UIAction(title: "Mở trong nhóm (chuyển tới)", image: UIImage(systemName: "arrow.right.square")) { _ in
+                        self?.onOpenInGroup(currentTab, urlStr, true)
+                    },
+                    UIAction(title: "Mở trong nhóm (nền)", image: UIImage(systemName: "rectangle.stack.badge.plus")) { _ in
+                        self?.onOpenInGroup(currentTab, urlStr, false)
+                    },
+                    UIAction(title: "Mở tab ngoài (chuyển tới)", image: UIImage(systemName: "plus.square")) { _ in
+                        self?.onOpenOutside(urlStr, true)
+                    },
+                    UIAction(title: "Mở tab ngoài (nền)", image: UIImage(systemName: "plus.square.on.square")) { _ in
+                        self?.onOpenOutside(urlStr, false)
+                    },
+                    // D3: Cho phép mở bản sao bỏ qua luật chặn trùng khi người dùng chủ động muốn đối chiếu
+                    UIAction(title: "Mở bản sao", image: UIImage(systemName: "doc.on.doc.fill")) { _ in
+                        self?.onOpenDuplicate(currentTab, urlStr)
+                    },
+                    UIAction(title: "Copy link sạch", image: UIImage(systemName: "doc.on.doc")) { _ in
+                        UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(urlStr)
+                    }
+                ]
+                if let imgStr = validImageURL, let self = self {
+                    items.append(self.makeImageSearchSubmenu(imageURLString: imgStr, currentTab: currentTab))
+                }
+                return UIMenu(title: linkURL.host ?? urlStr, children: items)
             }
-            let openOutsideJump = UIAction(title: "Mở tab ngoài (chuyển tới)", image: UIImage(systemName: "plus.square")) { _ in
-                self?.onOpenOutside(urlStr, true)
-            }
-            let openOutsideBg = UIAction(title: "Mở tab ngoài (nền)", image: UIImage(systemName: "plus.square.on.square")) { _ in
-                self?.onOpenOutside(urlStr, false)
-            }
-            // D3: Cho phép mở bản sao bỏ qua luật chặn trùng khi người dùng chủ động muốn đối chiếu
-            let openDuplicate = UIAction(title: "Mở bản sao", image: UIImage(systemName: "doc.on.doc.fill")) { _ in
-                self?.onOpenDuplicate(currentTab, urlStr)
-            }
-            let copyClean = UIAction(title: "Copy link sạch", image: UIImage(systemName: "doc.on.doc")) { _ in
-                UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(urlStr)
-            }
-            return UIMenu(title: linkURL.host ?? urlStr, children: [
-                openGroupJump,
-                openGroupBg,
-                openOutsideJump,
-                openOutsideBg,
-                openDuplicate,
-                copyClean
-            ])
+            completionHandler(config)
         }
-        completionHandler(config)
     }
 }
 
