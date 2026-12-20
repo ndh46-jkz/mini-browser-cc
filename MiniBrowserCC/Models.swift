@@ -1,3 +1,15 @@
+// MiniCC v0.2.5 — Models.swift (patched on top of 45eb0c3)
+// Changelog:
+// - D1 (F-02): Add optional `wasAdopted: Bool?` on BrowserTab; set on adopt, clear on detach/undo.
+// - D2 (F-06.2): Add `URLNormalizer.isDedupExempt(_:)` for search result pages.
+// - D3: Add `bypassDedup: Bool` option on `openNewTab` / `openChildTab` for "Mở bản sao".
+// - D4 (F-11): Support `isAdoption` + `canUndo` on `DuplicateTabToast`, natural Vietnamese copy, `undoAdoption(tabID:)`.
+// - D5 (F-07): Optional `liveTabIDs: Set<UUID>` priority tier in `removeDuplicateTabs()` (keep live WKWebView/PiP first).
+// - D6 (F-12): Extra URL normalization (http==https, strip www., extra tracking params, `si` on YouTube only, `#hash` opt).
+// - Rule #2 (Fixed groupTag): Keep each tab's `groupTag` independent on adopt/undo and manual dedup.
+// - Import rule: `importURLsFromText` always keeps the oldest existing tab (standalone or in system).
+// - BUG-02: Clear `wasAdopted = nil` when promoting the first child tab to root in `closeTab`.
+
 import Foundation
 import SwiftUI
 
@@ -84,10 +96,14 @@ struct BrowserTab: Identifiable, Codable, Equatable {
     /// Tab trước đó khi nhấn giữ nút Tabs mở trang chủ trống.
     var prevTabID: UUID? = nil
     /// Tên nhóm thẻ tùy chỉnh do người dùng gắn (nil = chưa thuộc nhóm nào).
+    /// Luôn độc lập giữa tab mẹ và từng tab con; nhận nuôi hay đổi tag tab mẹ không ghi đè tab con.
     var groupTag: String? = nil
+    /// `true` khi tab này vốn là tab lẻ và được "nhận nuôi" vào 1 nhánh (D1 / F-02).
+    /// Smart Back ở trang 1 sẽ chỉ quay về tab mẹ chứ KHÔNG đóng tab.
+    var wasAdopted: Bool? = nil
 
     var isHome: Bool {
-        urlString.lowercased() == URLNormalizer.homeURL
+        urlString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == URLNormalizer.homeURL
     }
 
     var domain: String {
@@ -133,6 +149,8 @@ struct DuplicateTabToast: Identifiable, Equatable {
     let tabID: UUID
     let title: String
     let message: String
+    var isAdoption: Bool = false
+    var canUndo: Bool = false
 }
 
 enum URLNormalizer {
@@ -144,11 +162,27 @@ enum URLNormalizer {
         guard var components = URLComponents(string: trimmed) else {
             return trimmed.lowercased()
         }
+        // D6 (F-12): coi http == https và bỏ tiền tố www.
+        if let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+            components.scheme = "https"
+        }
+        let hostLower = components.host?.lowercased() ?? ""
+        if hostLower.hasPrefix("www.") {
+            components.host = String(hostLower.dropFirst(4))
+        }
+        // [XOÁ-OPT-HASH] Bỏ fragment (#hash) khi so trùng; xoá dòng dưới nếu muốn coi #post-12 và #post-99 là 2 trang khác nhau.
         components.fragment = nil
         if let items = components.queryItems {
+            let isYouTube = hostLower.contains("youtube.com") || hostLower == "youtu.be"
+            let extraTracking: Set<String> = [
+                "fbclid", "gclid", "igshid", "mc_cid", "mc_eid", "msclkid", "yclid"
+            ]
             let filtered = items.filter { item in
                 let k = item.name.lowercased()
-                return !k.hasPrefix("utm_") && k != "fbclid" && k != "gclid"
+                if k.hasPrefix("utm_") { return false }
+                if extraTracking.contains(k) { return false }
+                if isYouTube && k == "si" { return false }
+                return true
             }
             components.queryItems = filtered.isEmpty ? nil : filtered
         }
@@ -156,7 +190,32 @@ enum URLNormalizer {
         while result.hasSuffix("/") && result.count > 8 {
             result.removeLast()
         }
+        // BẮT BUỘC giữ nguyên .lowercased() toàn chuỗi theo thiết kế hiện tại
         return result.lowercased()
+    }
+
+    /// D2 (F-06.2): Ngoại lệ không chặn trùng cho các trang kết quả tìm kiếm.
+    static func isDedupExempt(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: trimmed),
+              let host = components.host?.lowercased() else {
+            return false
+        }
+        let path = components.path.lowercased()
+        let queryNames = Set((components.queryItems ?? []).map { $0.name.lowercased() })
+        if host.contains("google.") && path == "/search" && queryNames.contains("q") {
+            return true
+        }
+        if host.contains("duckduckgo.com") && queryNames.contains("q") {
+            return true
+        }
+        if host.contains("yandex.") && path.hasPrefix("/images/search") {
+            return true
+        }
+        if host.contains("bing.com") && (path == "/images/search" || path == "/search") {
+            return true
+        }
+        return false
     }
 
     static func cleanURLForCopy(_ raw: String) -> String {
@@ -307,7 +366,7 @@ final class BrowserStore: ObservableObject {
     var duplicateTabCount: Int {
         var seen = Set<String>()
         var dupes = 0
-        for tab in tabs where !tab.isHome {
+        for tab in tabs where !tab.isHome && !URLNormalizer.isDedupExempt(tab.urlString) {
             if seen.contains(tab.normalizedKey) { dupes += 1 } else { seen.insert(tab.normalizedKey) }
         }
         return dupes
@@ -338,7 +397,17 @@ final class BrowserStore: ObservableObject {
     /// 2) Có gắn nhóm thẻ tùy chỉnh (`groupTag`)
     /// 3) Có nhiều tab con hơn
     /// 4) Mở sớm hơn (`createdAt` nhỏ hơn)
-    private func isHigherPriority(_ a: BrowserTab, than b: BrowserTab, childCounts: [UUID: Int], allIDs: Set<UUID>) -> Bool {
+    private func isHigherPriority(_ a: BrowserTab,
+                                  than b: BrowserTab,
+                                  childCounts: [UUID: Int],
+                                  allIDs: Set<UUID>,
+                                  liveTabIDs: Set<UUID> = []) -> Bool {
+        // D5 (F-07): Ưu tiên tab đang có WKWebView sống trong pool (tránh giết PiP khi dọn trùng thủ công)
+        if !liveTabIDs.isEmpty {
+            let aLive = liveTabIDs.contains(a.id) ? 1 : 0
+            let bLive = liveTabIDs.contains(b.id) ? 1 : 0
+            if aLive != bLive { return aLive > bLive }
+        }
         let aChildren = childCounts[a.id] ?? 0
         let bChildren = childCounts[b.id] ?? 0
         let aIsChild = a.groupRootID.map { allIDs.contains($0) } ?? false
@@ -352,7 +421,8 @@ final class BrowserStore: ObservableObject {
         if aHasGroup != bHasGroup { return aHasGroup > bHasGroup }
 
         if aChildren != bChildren { return aChildren > bChildren }
-        return a.createdAt < b.createdAt
+        if a.createdAt != b.createdAt { return a.createdAt < b.createdAt }
+        return a.id.uuidString < b.id.uuidString
     }
 
     private func childCountMap() -> [UUID: Int] {
@@ -365,25 +435,37 @@ final class BrowserStore: ObservableObject {
         return counts
     }
 
-    func bestExistingTab(matching urlString: String, excluding excludedID: UUID? = nil) -> BrowserTab? {
+    func bestExistingTab(matching urlString: String,
+                         excluding excludedID: UUID? = nil,
+                         liveTabIDs: Set<UUID> = []) -> BrowserTab? {
         let resolved = URLNormalizer.coerceInputToURL(urlString, engine: searchEngine)
-        guard resolved.lowercased() != URLNormalizer.homeURL else { return nil }
+        guard resolved.lowercased() != URLNormalizer.homeURL,
+              !URLNormalizer.isDedupExempt(resolved) else { return nil }
         let key = URLNormalizer.normalize(resolved)
         let candidates = tabs.filter { !$0.isHome && $0.id != excludedID && $0.normalizedKey == key }
         guard !candidates.isEmpty else { return nil }
         let counts = childCountMap()
         let allIDs = Set(tabs.map { $0.id })
-        return candidates.min { isHigherPriority($0, than: $1, childCounts: counts, allIDs: allIDs) }
+        return candidates.min { isHigherPriority($0, than: $1, childCounts: counts, allIDs: allIDs, liveTabIDs: liveTabIDs) }
     }
 
-    func showDuplicateToast(for tab: BrowserTab, customMessage: String? = nil) {
+    func showDuplicateToast(for tab: BrowserTab,
+                            customMessage: String? = nil,
+                            isAdoption: Bool = false,
+                            canUndo: Bool = false) {
         let counts = childCountMap()
         let inSystem = (tab.groupRootID != nil) || ((counts[tab.id] ?? 0) > 0)
-        let msg = customMessage ?? (inSystem ? "Tab trùng — đã nhảy về tab trong hệ thống" : "Tab trùng — đã nhảy về tab đang mở")
+        let msg = customMessage ?? (inSystem ? "Tab này đã mở sẵn ở nhóm khác — đã chuyển tới" : "Tab này đã mở sẵn — đã chuyển tới")
         let displayTitle = tab.title.isEmpty ? tab.domain : tab.title
         dupToastDismissWorkItem?.cancel()
         withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-            activeDuplicateToast = DuplicateTabToast(tabID: tab.id, title: displayTitle, message: msg)
+            activeDuplicateToast = DuplicateTabToast(
+                tabID: tab.id,
+                title: displayTitle,
+                message: msg,
+                isAdoption: isAdoption,
+                canUndo: canUndo
+            )
         }
         let work = DispatchWorkItem { [weak self] in
             withAnimation(.easeOut(duration: 0.2)) {
@@ -391,7 +473,7 @@ final class BrowserStore: ObservableObject {
             }
         }
         dupToastDismissWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (canUndo ? 4.0 : 3.0), execute: work)
     }
 
     func dismissDuplicateToast() {
@@ -407,17 +489,20 @@ final class BrowserStore: ObservableObject {
                     activate: Bool = true,
                     groupRootID: UUID? = nil,
                     isHomeFromHold: Bool = false,
-                    prevTabID: UUID? = nil) -> BrowserTab {
+                    prevTabID: UUID? = nil,
+                    bypassDedup: Bool = false) -> BrowserTab {
         let resolved = URLNormalizer.coerceInputToURL(urlString, engine: searchEngine)
-        if resolved.lowercased() != URLNormalizer.homeURL, let existing = bestExistingTab(matching: resolved) {
+        if !bypassDedup,
+           resolved.lowercased() != URLNormalizer.homeURL,
+           let existing = bestExistingTab(matching: resolved) {
             // Nếu mở làm tab con trong nhánh `targetRootID` và tab trùng đang đứng lẻ (chưa thuộc hệ thống),
             // kéo thẳng tab đó về làm tab con của nhánh hiện tại (giữ nguyên groupTag, lịch sử, WKWebView).
             if let adopted = adoptStandaloneTab(existing, into: groupRootID) {
                 if activate {
                     activeTabID = adopted.id
-                    showDuplicateToast(for: adopted, customMessage: "Đã gom tab lẻ có sẵn vào nhánh hiện tại")
+                    showDuplicateToast(for: adopted, customMessage: "Đã đưa tab có sẵn vào nhóm này", isAdoption: true, canUndo: true)
                 } else {
-                    showOpenedToast(tabID: adopted.id, label: "Đã gom tab có sẵn vào nhánh")
+                    showOpenedToast(tabID: adopted.id, label: "Đã đưa tab có sẵn vào nhóm")
                 }
                 return adopted
             }
@@ -453,29 +538,43 @@ final class BrowserStore: ObservableObject {
               existing.id != targetRootID,
               existing.groupRootID == nil,
               childTabs(of: existing.id).isEmpty,
-              tabs.contains(where: { $0.id == targetRootID }),
+              let targetRoot = tabs.first(where: { $0.id == targetRootID }),
+              targetRoot.groupRootID == nil,
               let idx = tabs.firstIndex(where: { $0.id == existing.id }) else {
             return nil
         }
         tabs[idx].groupRootID = targetRootID
+        tabs[idx].wasAdopted = true
+        tabs[idx].isHomeFromHold = nil
+        tabs[idx].prevTabID = nil
         saveState()
         return tabs[idx]
     }
 
     @discardableResult
-    func openChildTab(urlString: String, from sourceTab: BrowserTab, activate: Bool = true) -> BrowserTab {
+    func openChildTab(urlString: String,
+                      from sourceTab: BrowserTab,
+                      activate: Bool = true,
+                      bypassDedup: Bool = false) -> BrowserTab {
         // Luôn tra lại bản mới nhất trong `tabs` để tránh `coord.tab` cũ (stale snapshot)
         let liveSource = tabs.first(where: { $0.id == sourceTab.id }) ?? sourceTab
         let rootID = groupRootID(for: liveSource)
         let validRoot: UUID? = tabs.contains(where: { $0.id == rootID }) ? rootID : nil
-        return openNewTab(urlString: urlString, title: "Đang tải…", activate: activate, groupRootID: validRoot)
+        return openNewTab(urlString: urlString, title: "Đang tải…", activate: activate, groupRootID: validRoot, bypassDedup: bypassDedup)
     }
 
-    /// Tách 1 tab con ra thành Tab mẹ độc lập (`groupRootID = nil`).
+    /// Tách 1 tab con ra thành Tab mẹ độc lập (`groupRootID = nil`), giữ nguyên `groupTag`.
     func detachChildTab(_ tabID: UUID) {
         guard let idx = tabs.firstIndex(where: { $0.id == tabID }), tabs[idx].groupRootID != nil else { return }
         tabs[idx].groupRootID = nil
+        tabs[idx].wasAdopted = nil
         saveState()
+    }
+
+    /// D4 (F-11): Hoàn tác nhận nuôi ngay từ toast xanh — đưa tab về đứng lẻ và giữ nguyên `groupTag`.
+    func undoAdoption(tabID: UUID) {
+        detachChildTab(tabID)
+        dismissDuplicateToast()
     }
 
     func closeTab(_ id: UUID) {
@@ -486,6 +585,7 @@ final class BrowserStore: ObservableObject {
         if let firstChild = children.first, let idx = tabs.firstIndex(where: { $0.id == firstChild.id }) {
             let newRootID = firstChild.id
             tabs[idx].groupRootID = nil
+            tabs[idx].wasAdopted = nil
             for child in children.dropFirst() {
                 if let cIdx = tabs.firstIndex(where: { $0.id == child.id }) {
                     tabs[cIdx].groupRootID = newRootID
@@ -644,26 +744,35 @@ final class BrowserStore: ObservableObject {
     }
 
     @discardableResult
-    func removeDuplicateTabs() -> Int {
+    func removeDuplicateTabs(liveTabIDs: Set<UUID> = []) -> Int {
         let allIDs = Set(tabs.map { $0.id })
         let counts = childCountMap()
 
-        // Gom các tab không phải Trang chủ theo URL chuẩn hóa
+        // Gom các tab không phải Trang chủ & không thuộc diện ngoại lệ tìm kiếm theo URL chuẩn hóa
         var groups: [String: [BrowserTab]] = [:]
-        for tab in tabs where !tab.isHome {
+        for tab in tabs where !tab.isHome && !URLNormalizer.isDedupExempt(tab.urlString) {
             groups[tab.normalizedKey, default: []].append(tab)
         }
 
-        var winnersByKey: [String: BrowserTab] = [:]
         var loserToWinner: [UUID: UUID] = [:]
+        var winnerInheritedTag: [UUID: String] = [:]
 
-        for (key, group) in groups {
+        for (_, group) in groups {
             guard group.count > 1 else { continue }
-            let sorted = group.sorted { isHigherPriority($0, than: $1, childCounts: counts, allIDs: allIDs) }
+            let sorted = group.sorted {
+                isHigherPriority($0, than: $1, childCounts: counts, allIDs: allIDs, liveTabIDs: liveTabIDs)
+            }
             guard let winner = sorted.first else { continue }
-            winnersByKey[key] = winner
+            // [XOÁ-OPT-TAG] Chỉ kế thừa tag khi tab thắng chưa có tag (không bao giờ ghi đè tag sẵn có của winner)
+            var inherited = winner.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             for loser in sorted.dropFirst() {
                 loserToWinner[loser.id] = winner.id
+                if inherited.isEmpty,
+                   let lt = loser.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !lt.isEmpty {
+                    inherited = lt
+                    winnerInheritedTag[winner.id] = lt
+                }
             }
         }
 
@@ -674,17 +783,33 @@ final class BrowserStore: ObservableObject {
             activeTabID = redirectID
         }
 
-        // Chuyển tab con của các tab mẹ bị loại sang bám vào nhánh của tab chiến thắng
-        var loserIDs = Set(loserToWinner.keys)
+        let loserIDs = Set(loserToWinner.keys)
+        let tabByID = Dictionary(uniqueKeysWithValues: tabs.map { ($0.id, $0) })
+
+        func resolveSurvivingRoot(_ startID: UUID, seen: inout Set<UUID>) -> UUID? {
+            guard seen.insert(startID).inserted else { return nil }
+            if let next = loserToWinner[startID] {
+                return resolveSurvivingRoot(next, seen: &seen)
+            }
+            guard let candidate = tabByID[startID], !loserIDs.contains(candidate.id) else { return nil }
+            if let parent = candidate.groupRootID {
+                return resolveSurvivingRoot(parent, seen: &seen) ?? candidate.id
+            }
+            return candidate.id
+        }
+
         var kept: [BrowserTab] = []
         for var tab in tabs {
             if loserIDs.contains(tab.id) {
                 onTabClosed?(tab.id)
                 continue
             }
-            if let parentID = tab.groupRootID, let winnerID = loserToWinner[parentID] {
-                let winnerRoot = tabs.first(where: { $0.id == winnerID })?.groupRootID ?? winnerID
-                tab.groupRootID = (winnerRoot == tab.id) ? nil : winnerRoot
+            if let tag = winnerInheritedTag[tab.id] {
+                tab.groupTag = tag
+            }
+            if let parentID = tab.groupRootID {
+                var seen = Set<UUID>([tab.id])
+                tab.groupRootID = resolveSurvivingRoot(parentID, seen: &seen)
             }
             kept.append(tab)
         }
@@ -708,7 +833,8 @@ final class BrowserStore: ObservableObject {
             if line.isEmpty || line.hasPrefix("#") { continue }
             guard line.hasPrefix("http://") || line.hasPrefix("https://") else { continue }
             let key = URLNormalizer.normalize(line)
-            if existingKeys.contains(key) || checkedKeys.contains(key) || seenBatch.contains(key) { continue }
+            // Chế độ dọn khi nhập: luôn giữ nguyên bản cũ nhất đã có (bất kể trong hệ thống hay tab lẻ)
+            if !URLNormalizer.isDedupExempt(line) && (existingKeys.contains(key) || checkedKeys.contains(key) || seenBatch.contains(key)) { continue }
             seenBatch.insert(key)
             tabs.append(BrowserTab(urlString: line, title: line))
             added += 1

@@ -1,3 +1,9 @@
+// MiniCC v0.2.5 — WebViewContainer.swift (patched on top of 45eb0c3)
+// Changelog:
+// - D3: Add "Mở bản sao" action in link long-press context menu (bypassDedup).
+// - D5 (F-07): Expose `WebViewPool.liveTabIDs` so manual dedup preserves live WKWebView/PiP tabs.
+// - BUG-01: Add `hasLiveWebView(for:)` and `loadIfExists(tabID:urlString:)` so navigating from Home never hijacks another tab's WKWebView.
+
 import SwiftUI
 import WebKit
 
@@ -18,6 +24,23 @@ final class WebViewPool: ObservableObject {
     private var lruOrder: [UUID] = []
     private var appliedModes: [UUID: AdBlockMode] = [:]
 
+    /// D5 (F-07): Danh sách tabID đang có WKWebView sống trong RAM (tránh tắt PiP khi dọn trùng thủ công).
+    var liveTabIDs: Set<UUID> {
+        Set(entries.keys)
+    }
+
+    /// BUG-01: Kiểm tra tab đã có WKWebView sống trong pool chưa.
+    func hasLiveWebView(for tabID: UUID) -> Bool {
+        entries[tabID] != nil
+    }
+
+    /// BUG-01: Load URL trực tiếp vào đúng WKWebView của tabID (tránh load nhầm vào tab cũ khi đi từ HomeView).
+    func loadIfExists(tabID: UUID, urlString: String) {
+        guard let wv = entries[tabID], let url = URL(string: urlString) else { return }
+        touch(tabID)
+        wv.load(URLRequest(url: url))
+    }
+
     func setAppliedMode(tabID: UUID, mode: AdBlockMode) {
         appliedModes[tabID] = mode
     }
@@ -30,6 +53,7 @@ final class WebViewPool: ObservableObject {
                  onPageChange: @escaping (UUID, String, String) -> Void,
                  onOpenInGroup: @escaping (BrowserTab, String, Bool) -> Void,
                  onOpenOutside: @escaping (String, Bool) -> Void,
+                 onOpenDuplicate: @escaping (BrowserTab, String) -> Void,
                  onShareFile: @escaping (URL) -> Void,
                  onBlockPopup: @escaping (String) -> Void) -> WKWebView {
         touch(tab.id)
@@ -45,6 +69,7 @@ final class WebViewPool: ObservableObject {
                     onPageChange: onPageChange,
                     onOpenInGroup: onOpenInGroup,
                     onOpenOutside: onOpenOutside,
+                onOpenDuplicate: onOpenDuplicate,
                     onShareFile: onShareFile,
                     onBlockPopup: onBlockPopup
                 )
@@ -93,6 +118,7 @@ final class WebViewPool: ObservableObject {
             onPageChange: onPageChange,
             onOpenInGroup: onOpenInGroup,
             onOpenOutside: onOpenOutside,
+                onOpenDuplicate: onOpenDuplicate,
             onShareFile: onShareFile,
             onBlockPopup: onBlockPopup
         )
@@ -122,6 +148,7 @@ final class WebViewPool: ObservableObject {
                                   onPageChange: @escaping (UUID, String, String) -> Void,
                                   onOpenInGroup: @escaping (BrowserTab, String, Bool) -> Void,
                                   onOpenOutside: @escaping (String, Bool) -> Void,
+                 onOpenDuplicate: @escaping (BrowserTab, String) -> Void,
                                   onShareFile: @escaping (URL) -> Void,
                                   onBlockPopup: @escaping (String) -> Void) {
         if let coord = coordinators[tab.id] {
@@ -130,6 +157,7 @@ final class WebViewPool: ObservableObject {
                 onPageChange: onPageChange,
                 onOpenInGroup: onOpenInGroup,
                 onOpenOutside: onOpenOutside,
+                onOpenDuplicate: onOpenDuplicate,
                 onShareFile: onShareFile,
                 onBlockPopup: onBlockPopup
             )
@@ -258,6 +286,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
     var onPageChange: (UUID, String, String) -> Void
     var onOpenInGroup: (BrowserTab, String, Bool) -> Void
     var onOpenOutside: (String, Bool) -> Void
+    var onOpenDuplicate: (BrowserTab, String) -> Void
     var onShareFile: (URL) -> Void
     var onBlockPopup: (String) -> Void
     private var observations: [NSKeyValueObservation] = []
@@ -319,6 +348,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
          onPageChange: @escaping (UUID, String, String) -> Void,
          onOpenInGroup: @escaping (BrowserTab, String, Bool) -> Void,
          onOpenOutside: @escaping (String, Bool) -> Void,
+                 onOpenDuplicate: @escaping (BrowserTab, String) -> Void,
          onShareFile: @escaping (URL) -> Void,
          onBlockPopup: @escaping (String) -> Void) {
         self.tab = tab
@@ -327,6 +357,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         self.onPageChange = onPageChange
         self.onOpenInGroup = onOpenInGroup
         self.onOpenOutside = onOpenOutside
+        self.onOpenDuplicate = onOpenDuplicate
         self.onShareFile = onShareFile
         self.onBlockPopup = onBlockPopup
     }
@@ -335,12 +366,14 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
                          onPageChange: @escaping (UUID, String, String) -> Void,
                          onOpenInGroup: @escaping (BrowserTab, String, Bool) -> Void,
                          onOpenOutside: @escaping (String, Bool) -> Void,
+                 onOpenDuplicate: @escaping (BrowserTab, String) -> Void,
                          onShareFile: @escaping (URL) -> Void,
                          onBlockPopup: @escaping (String) -> Void) {
         self.tab = tab
         self.onPageChange = onPageChange
         self.onOpenInGroup = onOpenInGroup
         self.onOpenOutside = onOpenOutside
+        self.onOpenDuplicate = onOpenDuplicate
         self.onShareFile = onShareFile
         self.onBlockPopup = onBlockPopup
     }
@@ -444,6 +477,10 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
             let openOutsideBg = UIAction(title: "Mở tab ngoài (nền)", image: UIImage(systemName: "plus.square.on.square")) { _ in
                 self?.onOpenOutside(urlStr, false)
             }
+            // D3: Cho phép mở bản sao bỏ qua luật chặn trùng khi người dùng chủ động muốn đối chiếu
+            let openDuplicate = UIAction(title: "Mở bản sao", image: UIImage(systemName: "doc.on.doc.fill")) { _ in
+                self?.onOpenDuplicate(currentTab, urlStr)
+            }
             let copyClean = UIAction(title: "Copy link sạch", image: UIImage(systemName: "doc.on.doc")) { _ in
                 UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(urlStr)
             }
@@ -452,6 +489,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
                 openGroupBg,
                 openOutsideJump,
                 openOutsideBg,
+                openDuplicate,
                 copyClean
             ])
         }
@@ -469,6 +507,7 @@ struct WebViewHost: UIViewRepresentable {
     var onPageChange: (UUID, String, String) -> Void
     var onOpenInGroup: (BrowserTab, String, Bool) -> Void
     var onOpenOutside: (String, Bool) -> Void
+    var onOpenDuplicate: (BrowserTab, String) -> Void
     var onShareFile: (URL) -> Void
     var onBlockPopup: (String) -> Void
 
@@ -488,6 +527,7 @@ struct WebViewHost: UIViewRepresentable {
                 onPageChange: onPageChange,
                 onOpenInGroup: onOpenInGroup,
                 onOpenOutside: onOpenOutside,
+                onOpenDuplicate: onOpenDuplicate,
                 onShareFile: onShareFile,
                 onBlockPopup: onBlockPopup
             )
@@ -508,6 +548,7 @@ struct WebViewHost: UIViewRepresentable {
             onPageChange: onPageChange,
             onOpenInGroup: onOpenInGroup,
             onOpenOutside: onOpenOutside,
+                onOpenDuplicate: onOpenDuplicate,
             onShareFile: onShareFile,
             onBlockPopup: onBlockPopup
         )

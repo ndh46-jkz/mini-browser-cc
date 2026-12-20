@@ -1,3 +1,12 @@
+// MiniCC v0.2.5 — ContentView.swift (patched on top of 45eb0c3)
+// Changelog:
+// - D1 (F-02): Smart Back at page 1 of an adopted tab (`wasAdopted == true`) jumps back to parent WITHOUT closing it.
+// - D3: Wire `onOpenDuplicate` from WebViewHost to `store.openChildTab(..., bypassDedup: true)`.
+// - D4 (F-11): Blue toast for adoption with "Hoàn tác" button; neutral dark gray toast for duplicate jump.
+// - D5 (F-07): Pass `webPool.liveTabIDs` into `store.removeDuplicateTabs(liveTabIDs:)`.
+// - Rule #1/#2: Proactive dedup on open/URL input; clear adoption copy; fixed independent groupTag.
+// - BUG-01: Load via `webPool.loadIfExists(tabID:urlString:)` in `navigateActiveTab` so navigating from Home never overwrites the previous tab's WebView.
+
 import SwiftUI
 import WebKit
 import UIKit
@@ -145,6 +154,9 @@ struct ContentView: View {
                                 onOpenOutside: { urlStr, activate in
                                     store.openNewTab(urlString: urlStr, title: "Đang tải…", activate: activate, groupRootID: nil)
                                 },
+                                onOpenDuplicate: { srcTab, urlStr in
+                                    store.openChildTab(urlString: urlStr, from: srcTab, activate: true, bypassDedup: true)
+                                },
                                 onShareFile: { fileURL in
                                     shareFileURL = fileURL
                                 },
@@ -231,7 +243,7 @@ struct ContentView: View {
             // Toast nổi 2 giây trên cao — không bị tắt bởi chạm chỗ khác, chạm bút chì mới mở nhập lý do
             if let dup = store.activeDuplicateToast {
                 HStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
+                    Image(systemName: dup.isAdoption ? "folder.badge.plus" : "arrow.uturn.right.circle.fill")
                         .font(.body.weight(.bold))
                         .foregroundColor(.white)
                     VStack(alignment: .leading, spacing: 1) {
@@ -241,23 +253,34 @@ struct ContentView: View {
                             .lineLimit(2)
                         Text(dup.title)
                             .font(.caption2)
-                            .foregroundColor(.white.opacity(0.9))
+                            .foregroundColor(.white.opacity(0.88))
                             .lineLimit(1)
                     }
                     Spacer(minLength: 4)
+                    if dup.canUndo {
+                        Button("Hoàn tác") {
+                            store.undoAdoption(tabID: dup.tabID)
+                        }
+                        .font(.caption.bold())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.22))
+                        .clipShape(Capsule())
+                    }
                     Button {
                         store.dismissDuplicateToast()
                     } label: {
                         Image(systemName: "xmark")
                             .font(.caption.bold())
                             .foregroundColor(.white.opacity(0.9))
-                            .frame(width: 26, height: 26)
+                            .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
                     }
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .background(Color.orange.opacity(0.96))
+                .background((dup.isAdoption ? Color.blue : Color(white: 0.22)).opacity(0.96))
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .shadow(color: .black.opacity(0.28), radius: 12, y: 5)
                 .padding(.horizontal, 16)
@@ -360,7 +383,7 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showTabs) {
-            TabsSheet(store: store)
+            TabsSheet(store: store, liveTabIDs: webPool.liveTabIDs)
         }
         .sheet(isPresented: $showSettings) {
             SettingsSheet(store: store)
@@ -407,7 +430,7 @@ struct ContentView: View {
         if target.lowercased() != URLNormalizer.homeURL,
            let existing = store.bestExistingTab(matching: target, excluding: tab.id) {
             let currentHasChildren = !store.childTabs(of: tab.id).isEmpty
-            let currentHasGroup = (tab.groupTag?.isEmpty == false)
+            let currentHasGroup = !(tab.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             // Nếu đang ở tab con trống (vd: mở từ "Mở tab con mới trong nhánh") và gõ/dán link trùng tab lẻ,
             // kéo tab lẻ đó vào nhánh của tab mẹ rồi đóng tab trống này.
             if tab.isHome, let parentRootID = tab.groupRootID, !currentHasChildren, !currentHasGroup {
@@ -415,7 +438,7 @@ struct ContentView: View {
                 if let adopted = store.adoptStandaloneTab(existing, into: parentRootID) {
                     store.activeTabID = adopted.id
                     store.closeTab(blankID)
-                    store.showDuplicateToast(for: adopted, customMessage: "Đã gom tab lẻ có sẵn vào nhánh hiện tại")
+                    store.showDuplicateToast(for: adopted, customMessage: "Đã đưa tab có sẵn vào nhóm này", isAdoption: true, canUndo: true)
                     return
                 }
                 store.activeTabID = existing.id
@@ -441,7 +464,11 @@ struct ContentView: View {
         addressText = target
         clearBlockedPopups()
         if target != URLNormalizer.homeURL {
-            webController.load(urlString: target, searchEngine: store.searchEngine)
+            // BUG-01: Chỉ load trực tiếp khi tab hiện tại đã có WKWebView sống.
+            // Nếu đi từ Trang chủ (HomeView), để WebViewHost tự mount & load từ tab.urlString.
+            if webPool.hasLiveWebView(for: tab.id) {
+                webPool.loadIfExists(tabID: tab.id, urlString: target)
+            }
         }
     }
 
@@ -477,13 +504,20 @@ struct ContentView: View {
         if webController.canGoBack {
             webController.goBack()
         } else if let parentID = tab.groupRootID {
-            // Smart Back: ở trang đầu của tab con -> đóng tab con và quay về đúng tab mẹ
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            let childID = tab.id
-            if store.tabs.contains(where: { $0.id == parentID }) {
-                store.activeTabID = parentID
+            if tab.wasAdopted == true {
+                // D1 (F-02): Tab được đưa vào từ tab lẻ -> chỉ quay về tab mẹ, KHÔNG đóng tab
+                if store.tabs.contains(where: { $0.id == parentID }) {
+                    store.activeTabID = parentID
+                }
+            } else {
+                // Smart Back: ở trang đầu của tab con mới -> đóng tab con và quay về đúng tab mẹ
+                let childID = tab.id
+                if store.tabs.contains(where: { $0.id == parentID }) {
+                    store.activeTabID = parentID
+                }
+                store.closeTab(childID)
             }
-            store.closeTab(childID)
         }
     }
 
@@ -739,6 +773,7 @@ struct GroupPickerSheet: View {
 /// - Tên nhóm nằm ở cuối bên phải (trước mũi tên gập / nút `×`); tiêu đề & URL dài tự cắt `…` cách một khoảng.
 struct TabsSheet: View {
     @ObservedObject var store: BrowserStore
+    var liveTabIDs: Set<UUID> = []
     @Environment(\.dismiss) var dismiss
     @State private var searchText = ""
     @State private var filterSection: TabFilterSection = .all
@@ -820,9 +855,9 @@ struct TabsSheet: View {
             List {
                 if store.duplicateTabCount > 0 {
                     Button {
-                        _ = store.removeDuplicateTabs()
+                        _ = store.removeDuplicateTabs(liveTabIDs: liveTabIDs)
                     } label: {
-                        Label("Dọn \(store.duplicateTabCount) tab trùng (ưu tiên giữ trong hệ thống)", systemImage: "sparkles")
+                        Label("Dọn \(store.duplicateTabCount) tab trùng (ưu tiên giữ PiP & trong hệ thống)", systemImage: "sparkles")
                             .foregroundColor(.orange)
                             .font(.subheadline.weight(.semibold))
                     }
