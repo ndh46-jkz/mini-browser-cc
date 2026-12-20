@@ -13,6 +13,7 @@
 // - v0.2.10 (Zero-URL PiP Dev Log): Add `PiPLogView` NavigationLink in SettingsSheet to inspect/copy/clear anonymous PiP diagnostic logs.
 // - v0.2.12 (PiP Cleanup): Remove temporary `pipAudioSessionEnabled` A/B toggle from SettingsSheet.
 // - v0.2.13 (Basecore Picker Fix, Safety & UI Polish): Fix double `.fileImporter` bug via `UIDocumentPickerViewController` sheet; guard `addressText` while typing; add confirmations for Clear All / Basecore unlink / empty API key wipe; allow Back from blank home child; distinguish adopted Smart Back icon; bookmark toggle; stack toasts; pass `liveTabIDs`/`activePiPTabID` into dedup; flush state on background.
+// - v0.2.14 (PiP 2x, Standalone Parent Swipe & Media Sheet): Add 2-phase 1x/2x PiP speed Picker; enable swipeActions on standalone parent tabs in TabsSheet; open MediaListSheet from floating Media (N) button.
 
 import SwiftUI
 import WebKit
@@ -40,6 +41,7 @@ struct ContentView: View {
     @State private var showTabs = false
     @State private var showSettings = false
     @State private var showBasecore = false
+    @State private var showMediaSheet = false
     @State private var showBackHistory = false
     @State private var backHistorySnapshot: [HistoryEntry] = []
 
@@ -236,8 +238,7 @@ struct ContentView: View {
                     // Giữ tính năng Media (N) cho tương lai v0.3 nhưng mặc định TẮT trong Cài đặt
                     if store.showMediaFloatingButton && !activeTabIsHome && !webController.detectedMediaURLs.isEmpty {
                         Button {
-                            store.pendingMediaURLs.append(contentsOf: webController.detectedMediaURLs)
-                            showBasecore = true
+                            showMediaSheet = true
                         } label: {
                             Label("Media (\(webController.detectedMediaURLs.count))", systemImage: "film.stack")
                                 .font(.caption.bold())
@@ -467,6 +468,16 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showBasecore) {
             BasecoreView(store: store)
+        }
+        .sheet(isPresented: $showMediaSheet) {
+            MediaListSheet(
+                urls: webController.detectedMediaURLs,
+                onCopy: { msg in showQuickNotice(msg) },
+                onOpenBasecore: {
+                    store.pendingMediaURLs.append(contentsOf: webController.detectedMediaURLs)
+                    showBasecore = true
+                }
+            )
         }
         .sheet(isPresented: $showBackHistory) {
             BackHistorySheet(entries: backHistorySnapshot) { item in
@@ -1280,7 +1291,7 @@ struct TabsSheet: View {
         }
         .listRowInsets(EdgeInsets(top: 7, leading: 12, bottom: 7, trailing: 10))
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            if isChild {
+            if isChild || childCount == 0 {
                 Button(role: .destructive) {
                     stageDelete([tab.id])
                 } label: {
@@ -1289,7 +1300,7 @@ struct TabsSheet: View {
             }
         }
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
-            if isChild && !tab.isHome {
+            if (isChild || childCount == 0) && !tab.isHome {
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     store.closeAndMarkCheckedImmediate(tab)
@@ -1560,6 +1571,12 @@ struct SettingsSheet: View {
                     Text("Mặc định tắt. Hỗ trợ cả iframe; kết quả thử nghiệm được ghi vào nhật ký chẩn đoán PiP.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
+
+                    Picker("Tốc độ PiP", selection: $store.pipSpeed2x) {
+                        Text("1x").tag(false)
+                        Text("2x").tag(true)
+                    }
+                    .pickerStyle(.segmented)
 
                     if let trigger = onTriggerPiP {
                         Button("Thử bật PiP cho tab hiện tại") {
@@ -1856,6 +1873,79 @@ private struct DocumentPickerSheet: UIViewControllerRepresentable {
         }
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
             parent.dismiss()
+        }
+    }
+}
+
+
+private struct MediaListSheet: View {
+    let urls: [String]
+    var onCopy: (String) -> Void
+    var onOpenBasecore: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private func hostLabel(for urlString: String) -> String {
+        URL(string: urlString)?.host ?? "stream"
+    }
+
+    var body: some View {
+        NavigationView {
+            List {
+                if urls.isEmpty {
+                    Text("Chưa bắt được URL stream nào trên trang hiện tại.")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(Array(urls.enumerated()), id: \.offset) { _, urlString in
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(hostLabel(for: urlString))
+                                    .font(.caption.bold())
+                                    .foregroundColor(.blue)
+                                Text(urlString)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.primary)
+                                    .textSelection(.enabled)
+                                    .lineLimit(4)
+                            }
+                            Spacer(minLength: 4)
+                            Button {
+                                UIPasteboard.general.string = urlString
+                                onCopy("Đã copy link stream")
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.subheadline)
+                                    .frame(width: 30, height: 30)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Media (\(urls.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItemGroup(placement: .navigationBarLeading) {
+                    if !urls.isEmpty {
+                        Button("Copy hết") {
+                            UIPasteboard.general.string = urls.joined(separator: "\n")
+                            onCopy("Đã copy \(urls.count) link")
+                        }
+                    }
+                    Button("Basecore") {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                            onOpenBasecore()
+                        }
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Đóng") { dismiss() }
+                }
+            }
         }
     }
 }
