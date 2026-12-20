@@ -12,6 +12,7 @@
 // - v0.2.6 (Batch Close): Add `closeTabsBatch(_:)` to commit pending tab deletions with a single `saveState()`.
 // - v0.2.7 (Tier-2 Seen Warning): Optional `trackClosedHistory: Bool?` (default false); separate `Documents/seen_closed_hashes.json` (SHA-256 16-hex -> Date, capped 2000 / 90d TTL, stops recording when OFF). Always-on soft toast for `Đã check` with priority: Open Tab > Đã check > Closed.
 // - v0.2.8 (MRU Jump & 2-Phase Toggles): Add optional `lastAccessedAt: Date?` on `BrowserTab`, `CloseTabJumpMode` (`.recent` MRU vs `.parent`), and optional `autoPiPOnFullscreen: Bool?` (default false). Update `closeTab`/`closeTabsBatch`/`closeGroup` to use shared `nextActiveTabID(afterClosing:)`.
+// - v0.2.9 (PiP Protection, Diagnostics & D5 Order): Add optional `elementFullscreenEnabled: Bool?` (default true); promote `activePiPTabID` to top of D5 priority and demote `liveTabIDs` below inSystem/groupTag/childCount.
 
 import Foundation
 import SwiftUI
@@ -304,6 +305,10 @@ final class BrowserStore: ObservableObject {
     @Published var autoPiPOnFullscreen: Bool = false {
         didSet { saveState() }
     }
+    /// v0.2.9: Cho phép Element Fullscreen kiểu web (mặc định: bật; tắt để player như YouTube ưu tiên trình phát gốc iOS trên tab mới).
+    @Published var elementFullscreenEnabled: Bool = true {
+        didSet { saveState() }
+    }
     @Published var closedHistoryCount: Int = 0
     @Published var pendingMediaURLs: [String] = []
     @Published var activeCheckedToast: CheckedToast?
@@ -458,12 +463,13 @@ final class BrowserStore: ObservableObject {
                                   than b: BrowserTab,
                                   childCounts: [UUID: Int],
                                   allIDs: Set<UUID>,
-                                  liveTabIDs: Set<UUID> = []) -> Bool {
-        // D5 (F-07): Ưu tiên tab đang có WKWebView sống trong pool (tránh giết PiP khi dọn trùng thủ công)
-        if !liveTabIDs.isEmpty {
-            let aLive = liveTabIDs.contains(a.id) ? 1 : 0
-            let bLive = liveTabIDs.contains(b.id) ? 1 : 0
-            if aLive != bLive { return aLive > bLive }
+                                  liveTabIDs: Set<UUID> = [],
+                                  activePiPTabID: UUID? = nil) -> Bool {
+        // v0.2.9 (D5): Chỉ tab đang thực sự phát PiP mới đứng trên cùng
+        if let pipID = activePiPTabID {
+            let aPiP = (a.id == pipID) ? 1 : 0
+            let bPiP = (b.id == pipID) ? 1 : 0
+            if aPiP != bPiP { return aPiP > bPiP }
         }
         let aChildren = childCounts[a.id] ?? 0
         let bChildren = childCounts[b.id] ?? 0
@@ -478,6 +484,12 @@ final class BrowserStore: ObservableObject {
         if aHasGroup != bHasGroup { return aHasGroup > bHasGroup }
 
         if aChildren != bChildren { return aChildren > bChildren }
+        // Hạ liveTabIDs xuống dưới nằm trong nhóm / có nhãn / có con để 3 tab xem gần đây không thắng tab nhóm
+        if !liveTabIDs.isEmpty {
+            let aLive = liveTabIDs.contains(a.id) ? 1 : 0
+            let bLive = liveTabIDs.contains(b.id) ? 1 : 0
+            if aLive != bLive { return aLive > bLive }
+        }
         if a.createdAt != b.createdAt { return a.createdAt < b.createdAt }
         return a.id.uuidString < b.id.uuidString
     }
@@ -494,7 +506,8 @@ final class BrowserStore: ObservableObject {
 
     func bestExistingTab(matching urlString: String,
                          excluding excludedID: UUID? = nil,
-                         liveTabIDs: Set<UUID> = []) -> BrowserTab? {
+                         liveTabIDs: Set<UUID> = [],
+                         activePiPTabID: UUID? = nil) -> BrowserTab? {
         let resolved = URLNormalizer.coerceInputToURL(urlString, engine: searchEngine)
         guard resolved.lowercased() != URLNormalizer.homeURL,
               !URLNormalizer.isDedupExempt(resolved) else { return nil }
@@ -503,7 +516,7 @@ final class BrowserStore: ObservableObject {
         guard !candidates.isEmpty else { return nil }
         let counts = childCountMap()
         let allIDs = Set(tabs.map { $0.id })
-        return candidates.min { isHigherPriority($0, than: $1, childCounts: counts, allIDs: allIDs, liveTabIDs: liveTabIDs) }
+        return candidates.min { isHigherPriority($0, than: $1, childCounts: counts, allIDs: allIDs, liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID) }
     }
 
     func showDuplicateToast(for tab: BrowserTab,
@@ -991,7 +1004,7 @@ final class BrowserStore: ObservableObject {
     }
 
     @discardableResult
-    func removeDuplicateTabs(liveTabIDs: Set<UUID> = []) -> Int {
+    func removeDuplicateTabs(liveTabIDs: Set<UUID> = [], activePiPTabID: UUID? = nil) -> Int {
         let allIDs = Set(tabs.map { $0.id })
         let counts = childCountMap()
 
@@ -1007,7 +1020,7 @@ final class BrowserStore: ObservableObject {
         for (_, group) in groups {
             guard group.count > 1 else { continue }
             let sorted = group.sorted {
-                isHigherPriority($0, than: $1, childCounts: counts, allIDs: allIDs, liveTabIDs: liveTabIDs)
+                isHigherPriority($0, than: $1, childCounts: counts, allIDs: allIDs, liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID)
             }
             guard let winner = sorted.first else { continue }
             // [XOÁ-OPT-TAG] Chỉ kế thừa tag khi tab thắng chưa có tag (không bao giờ ghi đè tag sẵn có của winner)
@@ -1155,6 +1168,7 @@ final class BrowserStore: ObservableObject {
         var trackClosedHistory: Bool?
         var closeTabJumpMode: CloseTabJumpMode?
         var autoPiPOnFullscreen: Bool?
+        var elementFullscreenEnabled: Bool?
     }
 
     /// Ghi JSON nền có debounce để đóng/sửa tab không bị khựng trên luồng chính.
@@ -1170,7 +1184,8 @@ final class BrowserStore: ObservableObject {
             customGroups: customGroups,
             trackClosedHistory: trackClosedHistory,
             closeTabJumpMode: closeTabJumpMode,
-            autoPiPOnFullscreen: autoPiPOnFullscreen
+            autoPiPOnFullscreen: autoPiPOnFullscreen,
+            elementFullscreenEnabled: elementFullscreenEnabled
         )
         let targetURL = stateURL
         pendingSaveWork?.cancel()
@@ -1199,5 +1214,6 @@ final class BrowserStore: ObservableObject {
         trackClosedHistory = snap.trackClosedHistory ?? false
         closeTabJumpMode = snap.closeTabJumpMode ?? .recent
         autoPiPOnFullscreen = snap.autoPiPOnFullscreen ?? false
+        elementFullscreenEnabled = snap.elementFullscreenEnabled ?? true
     }
 }
