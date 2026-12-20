@@ -43,7 +43,10 @@ final class KeychainStore {
         var attrs = query
         attrs[kSecValueData as String] = data
         attrs[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        SecItemAdd(attrs as CFDictionary, nil)
+        let status = SecItemAdd(attrs as CFDictionary, nil)
+        if status != errSecSuccess {
+            print("[KeychainStore] SecItemAdd failed: \(status)")
+        }
     }
 
     func getKey(for provider: AIProvider) -> String? {
