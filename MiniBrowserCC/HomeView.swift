@@ -15,6 +15,12 @@ struct HomeView: View {
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 4)
 
+    private var hasAvailableBasecore: Bool {
+        if store.basecoreBookmarkName != nil { return true }
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return FileManager.default.fileExists(atPath: docs.appendingPathComponent("Basecore/index.html").path)
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
@@ -33,15 +39,29 @@ struct HomeView: View {
                             .font(.system(size: 18, weight: .bold))
                     }
                     Spacer()
-                    Text("● Chặn QC: \(store.adBlockMode.rawValue)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(store.adBlockMode == .off ? .secondary : .green)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            (store.adBlockMode == .off ? Color.secondary.opacity(0.12) : Color.green.opacity(0.12))
-                        )
-                        .clipShape(Capsule())
+                    Menu {
+                        ForEach(AdBlockMode.allCases) { mode in
+                            Button {
+                                store.adBlockMode = mode
+                            } label: {
+                                if store.adBlockMode == mode {
+                                    Label("Chặn QC: \(mode.rawValue)", systemImage: "checkmark")
+                                } else {
+                                    Text("Chặn QC: \(mode.rawValue)")
+                                }
+                            }
+                        }
+                    } label: {
+                        Text("● Chặn QC: \(store.adBlockMode.rawValue)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(store.adBlockMode == .off ? .secondary : .green)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                (store.adBlockMode == .off ? Color.secondary.opacity(0.12) : Color.green.opacity(0.12))
+                            )
+                            .clipShape(Capsule())
+                    }
                 }
 
                 // Modern Search Bar + Image Search Button
@@ -96,7 +116,7 @@ struct HomeView: View {
 
                     if showImagePicker {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("TÌM KIẾM HÌNH ẢNH")
+                            Text("MỞ TRANG TÌM ẢNH")
                                 .font(.system(size: 10, weight: .bold))
                                 .foregroundColor(.secondary)
                                 .padding(.horizontal, 10)
@@ -148,13 +168,6 @@ struct HomeView: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundColor(.secondary)
                         Spacer()
-                        Button("+ Thêm") {
-                            bmTitle = ""
-                            bmURL = ""
-                            editingBookmark = nil
-                            showAddBookmark = true
-                        }
-                        .font(.subheadline.weight(.medium))
                     }
 
                     LazyVGrid(columns: columns, spacing: 14) {
@@ -220,7 +233,8 @@ struct HomeView: View {
                     }
                 }
 
-                // Read-only Basecore Card
+                // Read-only Basecore Card (chỉ hiện khi đã liên kết thư mục hoặc có bản backup cục bộ)
+                if hasAvailableBasecore {
                 Button {
                     onOpenBasecore()
                 } label: {
@@ -254,6 +268,7 @@ struct HomeView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                }
             }
             .padding(.horizontal, 18)
             .padding(.top, 18)
