@@ -10,9 +10,11 @@
 // - Import rule: `importURLsFromText` always keeps the oldest existing tab (standalone or in system).
 // - BUG-02: Clear `wasAdopted = nil` when promoting the first child tab to root in `closeTab`.
 // - v0.2.6 (Batch Close): Add `closeTabsBatch(_:)` to commit pending tab deletions with a single `saveState()`.
+// - v0.2.7 (Tier-2 Seen Warning): Optional `trackClosedHistory: Bool?` (default false); separate `Documents/seen_closed_hashes.json` (SHA-256 16-hex -> Date, capped 2000 / 90d TTL, stops recording when OFF). Always-on soft toast for `Đã check` with priority: Open Tab > Đã check > Closed.
 
 import Foundation
 import SwiftUI
+import CryptoKit
 
 enum AdBlockMode: String, CaseIterable, Codable, Identifiable {
     case off = "Tắt"
@@ -154,6 +156,13 @@ struct DuplicateTabToast: Identifiable, Equatable {
     var canUndo: Bool = false
 }
 
+struct SeenLinkToast: Identifiable, Equatable {
+    let id: UUID = UUID()
+    let title: String
+    let subtitle: String
+    let isChecked: Bool
+}
+
 enum URLNormalizer {
     static let homeURL = "minicc://home"
 
@@ -261,10 +270,16 @@ final class BrowserStore: ObservableObject {
     @Published var showMediaFloatingButton: Bool = false {
         didSet { saveState() }
     }
+    /// v0.2.7: Mặc định TẮT khi còn đang xếp lại URL từ Cốc Cốc/Safari. Khi TẮT sẽ ngừng ghi luôn vào kho phụ `seen_closed_hashes.json`.
+    @Published var trackClosedHistory: Bool = false {
+        didSet { saveState() }
+    }
+    @Published var closedHistoryCount: Int = 0
     @Published var pendingMediaURLs: [String] = []
     @Published var activeCheckedToast: CheckedToast?
     @Published var activeOpenedToast: OpenedTabToast?
     @Published var activeDuplicateToast: DuplicateTabToast?
+    @Published var activeSeenToast: SeenLinkToast?
     @Published var extensionBadgeText: String = ""
     @Published var extensionBadgeVisible: Bool = false
     @Published var basecoreBookmarkName: String?
@@ -275,6 +290,10 @@ final class BrowserStore: ObservableObject {
     private var toastDismissWorkItem: DispatchWorkItem?
     private var openToastDismissWorkItem: DispatchWorkItem?
     private var dupToastDismissWorkItem: DispatchWorkItem?
+    private var seenToastDismissWorkItem: DispatchWorkItem?
+    private var closedHistory: [String: Date] = [:]
+    private let maxClosedHistoryCount = 2000
+    private let closedHistoryTTL: TimeInterval = 90 * 24 * 3600
     private let saveQueue = DispatchQueue(label: "local.minibrowser.cc.save", qos: .utility)
     private var pendingSaveWork: DispatchWorkItem?
     private let basecoreBookmarkKey = "minicc_basecore_folder_bookmark"
@@ -282,6 +301,11 @@ final class BrowserStore: ObservableObject {
     private var stateURL: URL {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         return dir.appendingPathComponent("minibrowser_state.json")
+    }
+
+    private var closedHistoryURL: URL {
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return dir.appendingPathComponent("seen_closed_hashes.json")
     }
 
     var activeTab: BrowserTab? {
@@ -375,6 +399,7 @@ final class BrowserStore: ObservableObject {
 
     init() {
         loadState()
+        loadClosedHistory()
         basecoreBookmarkName = resolveBasecoreFolderURL()?.lastPathComponent
         if bookmarks.isEmpty {
             bookmarks = [
@@ -579,8 +604,10 @@ final class BrowserStore: ObservableObject {
     }
 
     func closeTab(_ id: UUID) {
+        let closingTabs = tabs.filter { $0.id == id }
         let children = tabs.filter { $0.groupRootID == id }
         tabs.removeAll { $0.id == id }
+        recordClosedTabs(closingTabs)
         onTabClosed?(id)
         // Nếu đóng Tab mẹ mà còn Tab con, đôn Tab con đầu tiên lên làm Tab mẹ mới
         if let firstChild = children.first, let idx = tabs.firstIndex(where: { $0.id == firstChild.id }) {
@@ -618,7 +645,9 @@ final class BrowserStore: ObservableObject {
         }
 
         // Xóa tất cả tab trong idSet và giải phóng WKWebView
+        let closingTabs = tabs.filter { idSet.contains($0.id) }
         tabs.removeAll { idSet.contains($0.id) }
+        recordClosedTabs(closingTabs)
         for id in idSet {
             onTabClosed?(id)
         }
@@ -653,6 +682,8 @@ final class BrowserStore: ObservableObject {
             for tab in groupTabs where !tab.isHome {
                 upsertCheckedEntry(for: tab, note: nil)
             }
+        } else {
+            recordClosedTabs(groupTabs)
         }
         for tab in groupTabs {
             onTabClosed?(tab.id)
@@ -760,6 +791,135 @@ final class BrowserStore: ObservableObject {
         guard urlString.lowercased() != URLNormalizer.homeURL else { return nil }
         let key = URLNormalizer.normalize(urlString)
         return checkedEntries.first(where: { $0.normalizedURL == key })
+    }
+
+    // MARK: - v0.2.7 Cảnh báo link trùng tầng 2 (Đã check + Đã đóng tối giản)
+    private func isEligibleForSeenHistory(_ urlString: String) -> Bool {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.isEmpty || trimmed == URLNormalizer.homeURL || trimmed.hasPrefix("data:") || trimmed.hasPrefix("blob:") {
+            return false
+        }
+        return !URLNormalizer.isDedupExempt(urlString)
+    }
+
+    private func urlHash(_ urlString: String) -> String {
+        let key = URLNormalizer.normalize(urlString)
+        let digest = SHA256.hash(data: Data(key.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func pruneClosedHistoryLocked(_ dict: inout [String: Date], now: Date = Date()) {
+        let cutoff = now.addingTimeInterval(-closedHistoryTTL)
+        dict = dict.filter { $0.value >= cutoff }
+        if dict.count > maxClosedHistoryCount {
+            let sorted = dict.sorted { $0.value > $1.value }
+            dict = Dictionary(uniqueKeysWithValues: sorted.prefix(maxClosedHistoryCount).map { ($0.key, $0.value) })
+        }
+    }
+
+    private func loadClosedHistory() {
+        guard let data = try? Data(contentsOf: closedHistoryURL),
+              var decoded = try? JSONDecoder().decode([String: Date].self, from: data) else {
+            closedHistory = [:]
+            closedHistoryCount = 0
+            return
+        }
+        let before = decoded.count
+        pruneClosedHistoryLocked(&decoded)
+        closedHistory = decoded
+        closedHistoryCount = decoded.count
+        if decoded.count != before {
+            saveClosedHistory()
+        }
+    }
+
+    private func saveClosedHistory() {
+        let snapshot = closedHistory
+        let targetURL = closedHistoryURL
+        saveQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: targetURL, options: .atomic)
+            }
+        }
+    }
+
+    /// Chỉ ghi khi công tắc `trackClosedHistory` đang BẬT. Khi TẮT sẽ ngừng ghi hẳn để không dính link đang dọn/nhập.
+    func recordClosedTabs(_ closedTabs: [BrowserTab]) {
+        guard trackClosedHistory else { return }
+        let now = Date()
+        var changed = false
+        for tab in closedTabs where isEligibleForSeenHistory(tab.urlString) {
+            closedHistory[urlHash(tab.urlString)] = now
+            changed = true
+        }
+        guard changed else { return }
+        pruneClosedHistoryLocked(&closedHistory, now: now)
+        closedHistoryCount = closedHistory.count
+        saveClosedHistory()
+    }
+
+    func closedDate(for urlString: String) -> Date? {
+        guard trackClosedHistory, isEligibleForSeenHistory(urlString) else { return nil }
+        guard let date = closedHistory[urlHash(urlString)],
+              date >= Date().addingTimeInterval(-closedHistoryTTL) else { return nil }
+        return date
+    }
+
+    func clearClosedHistory() {
+        closedHistory.removeAll()
+        closedHistoryCount = 0
+        let targetURL = closedHistoryURL
+        saveQueue.async {
+            try? FileManager.default.removeItem(at: targetURL)
+        }
+    }
+
+    /// Thứ tự ưu tiên: Đang mở (tầng 1) > Đã check > Đã đóng (mỗi lần chỉ hiện 1 cảnh báo, không chồng toast).
+    func showSeenToastIfNeeded(for urlString: String) {
+        guard isEligibleForSeenHistory(urlString) else { return }
+        guard activeDuplicateToast == nil, activeCheckedToast == nil else { return }
+
+        let df = DateFormatter()
+        df.dateFormat = "dd/MM/yyyy"
+
+        if let entry = checkedEntry(for: urlString) {
+            let dateText = df.string(from: entry.checkedAt)
+            let subtitle = entry.note.isEmpty ? entry.displayURL : entry.note
+            presentSeenToast(SeenLinkToast(
+                title: "Đã check (\(dateText))",
+                subtitle: subtitle,
+                isChecked: true
+            ))
+        } else if let closedAt = closedDate(for: urlString) {
+            let dateText = df.string(from: closedAt)
+            let host = URL(string: urlString)?.host ?? urlString
+            presentSeenToast(SeenLinkToast(
+                title: "Đã từng đóng (\(dateText))",
+                subtitle: host,
+                isChecked: false
+            ))
+        }
+    }
+
+    private func presentSeenToast(_ toast: SeenLinkToast) {
+        seenToastDismissWorkItem?.cancel()
+        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+            activeSeenToast = toast
+        }
+        let work = DispatchWorkItem { [weak self] in
+            withAnimation(.easeOut(duration: 0.2)) {
+                self?.activeSeenToast = nil
+            }
+        }
+        seenToastDismissWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.6, execute: work)
+    }
+
+    func dismissSeenToast() {
+        seenToastDismissWorkItem?.cancel()
+        withAnimation(.easeOut(duration: 0.15)) {
+            activeSeenToast = nil
+        }
     }
 
     func containsBookmark(urlString: String) -> Bool {
@@ -901,6 +1061,7 @@ final class BrowserStore: ObservableObject {
     func clearAllData() {
         for tab in tabs { onTabClosed?(tab.id) }
         checkedEntries.removeAll()
+        clearClosedHistory()
         pendingMediaURLs.removeAll()
         let fresh = BrowserTab(urlString: URLNormalizer.homeURL, title: "Trang chủ")
         tabs = [fresh]
@@ -948,6 +1109,7 @@ final class BrowserStore: ObservableObject {
         var bookmarks: [BookmarkItem]?
         var showMediaFloatingButton: Bool?
         var customGroups: [String]?
+        var trackClosedHistory: Bool?
     }
 
     /// Ghi JSON nền có debounce để đóng/sửa tab không bị khựng trên luồng chính.
@@ -960,7 +1122,8 @@ final class BrowserStore: ObservableObject {
             searchEngine: searchEngine,
             bookmarks: bookmarks,
             showMediaFloatingButton: showMediaFloatingButton,
-            customGroups: customGroups
+            customGroups: customGroups,
+            trackClosedHistory: trackClosedHistory
         )
         let targetURL = stateURL
         pendingSaveWork?.cancel()
@@ -984,5 +1147,6 @@ final class BrowserStore: ObservableObject {
         bookmarks = snap.bookmarks ?? []
         showMediaFloatingButton = snap.showMediaFloatingButton ?? false
         customGroups = snap.customGroups ?? []
+        trackClosedHistory = snap.trackClosedHistory ?? false
     }
 }

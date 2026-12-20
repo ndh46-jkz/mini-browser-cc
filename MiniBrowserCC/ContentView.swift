@@ -7,6 +7,7 @@
 // - Rule #1/#2: Proactive dedup on open/URL input; clear adoption copy; fixed independent groupTag.
 // - BUG-01: Load via `webPool.loadIfExists(tabID:urlString:)` in `navigateActiveTab` so navigating from Home never overwrites the previous tab's WebView.
 // - v0.2.6 (TabsSheet): Default collapse all clusters except active parent; smooth staged tab close with non-timeout LIFO Undo bar, light haptic, and commit on dismiss/tab-switch/background.
+// - v0.2.7 (Settings & Tier-2): Collapse `Đã check` in Settings into a NavigationLink (`CheckedListView`); add default-OFF toggle for minimal closed-link warning (`trackClosedHistory`); show soft `SeenLinkToast` on navigate (Open Tab > Đã check > Closed).
 
 import SwiftUI
 import WebKit
@@ -343,6 +344,41 @@ struct ContentView: View {
                 .padding(.top, 10)
                 .transition(.move(edge: .top).combined(with: .opacity))
                 .zIndex(49)
+            } else if let seen = store.activeSeenToast {
+                HStack(spacing: 10) {
+                    Image(systemName: seen.isChecked ? "checkmark.circle.fill" : "clock.arrow.circlepath")
+                        .font(.body.weight(.semibold))
+                        .foregroundColor(.white)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(seen.title)
+                            .font(.caption.bold())
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                        Text(seen.subtitle)
+                            .font(.caption2)
+                            .foregroundColor(.white.opacity(0.88))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        store.dismissSeenToast()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.bold())
+                            .foregroundColor(.white.opacity(0.9))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background((seen.isChecked ? Color.green.opacity(0.9) : Color(white: 0.25).opacity(0.94)))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .shadow(color: .black.opacity(0.24), radius: 10, y: 4)
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(48)
             } else if let notice = quickNotice {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.circle.fill")
@@ -470,6 +506,7 @@ struct ContentView: View {
             if webPool.hasLiveWebView(for: tab.id) {
                 webPool.loadIfExists(tabID: tab.id, urlString: target)
             }
+            store.showSeenToastIfNeeded(for: target)
         }
     }
 
@@ -1430,23 +1467,38 @@ struct SettingsSheet: View {
                         .foregroundColor(.secondary)
                 }
 
-                Section("Danh sách Đã check (\(store.checkedEntries.count))") {
-                    if store.checkedEntries.isEmpty {
-                        Text("Nhấn giữ dòng tab trong trình quản lý Tab để Đóng & Đã check (toast bút chì 2s trên cao).")
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
-                    } else {
-                        ForEach(store.checkedEntries) { entry in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(entry.displayURL).font(.caption).lineLimit(1)
-                                if !entry.note.isEmpty {
-                                    Text(entry.note).font(.caption2).foregroundColor(.secondary)
-                                }
-                            }
+                Section("Đã check & cảnh báo trùng") {
+                    NavigationLink {
+                        CheckedListView(store: store)
+                    } label: {
+                        HStack {
+                            Label("Đã check", systemImage: "checkmark.circle.fill")
+                                .foregroundColor(.primary)
+                            Spacer()
+                            Text("\(store.checkedEntries.count)")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
                         }
-                        .onDelete { offsets in
-                            store.checkedEntries.remove(atOffsets: offsets)
-                            store.saveState()
+                    }
+
+                    Toggle("Nhắc link đã từng đóng", isOn: $store.trackClosedHistory)
+                    Text("Mặc định tắt trong lúc xếp lại URL từ Cốc Cốc/Safari. Khi tắt sẽ ngừng ghi luôn vào kho phụ; mục Đã check vẫn hoạt động bình thường.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+
+                    if store.trackClosedHistory || store.closedHistoryCount > 0 {
+                        HStack {
+                            Text("Kho phụ đã đóng")
+                            Spacer()
+                            Text("\(store.closedHistoryCount) link")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    if store.closedHistoryCount > 0 {
+                        Button("Xóa lịch sử đã đóng", role: .destructive) {
+                            store.clearClosedHistory()
+                            statusMsg = "Đã xóa lịch sử link đã đóng."
                         }
                     }
                 }
@@ -1531,7 +1583,64 @@ struct SettingsSheet: View {
     }
 }
 
-private extension View {
+private struct CheckedListView: View {
+    @ObservedObject var store: BrowserStore
+    @State private var copiedNotice = false
+
+    private var dateFormatter: DateFormatter {
+        let df = DateFormatter()
+        df.dateFormat = "dd/MM/yyyy"
+        return df
+    }
+
+    var body: some View {
+        List {
+            if store.checkedEntries.isEmpty {
+                Text("Chưa có link Đã check nào. Nhấn giữ dòng tab trong trình quản lý Tab để Đóng & Đã check (toast bút chì 2s trên cao).")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(store.checkedEntries) { entry in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(entry.displayURL)
+                            .font(.subheadline)
+                            .lineLimit(2)
+                        HStack(spacing: 6) {
+                            Text(dateFormatter.string(from: entry.checkedAt))
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                            if !entry.note.isEmpty {
+                                Text("· \(entry.note)")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(2)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .onDelete { offsets in
+                    store.checkedEntries.remove(atOffsets: offsets)
+                    store.saveState()
+                }
+            }
+        }
+        .navigationTitle("Đã check (\(store.checkedEntries.count))")
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
+                    UIPasteboard.general.string = store.exportCheckedAsText()
+                    copiedNotice = true
+                } label: {
+                    Image(systemName: copiedNotice ? "checkmark" : "doc.on.doc")
+                }
+                .disabled(store.checkedEntries.isEmpty)
+            }
+        }
+    }
+}
+
+extension View {
     @ViewBuilder
     func compactSectionSpacing() -> some View {
         if #available(iOS 17.0, *) {
