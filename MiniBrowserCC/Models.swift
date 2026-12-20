@@ -13,6 +13,7 @@
 // - v0.2.7 (Tier-2 Seen Warning): Optional `trackClosedHistory: Bool?` (default false); separate `Documents/seen_closed_hashes.json` (SHA-256 16-hex -> Date, capped 2000 / 90d TTL, stops recording when OFF). Always-on soft toast for `Đã check` with priority: Open Tab > Đã check > Closed.
 // - v0.2.8 (MRU Jump & 2-Phase Toggles): Add optional `lastAccessedAt: Date?` on `BrowserTab`, `CloseTabJumpMode` (`.recent` MRU vs `.parent`), and optional `autoPiPOnFullscreen: Bool?` (default false). Update `closeTab`/`closeTabsBatch`/`closeGroup` to use shared `nextActiveTabID(afterClosing:)`.
 // - v0.2.9 (PiP Protection, Diagnostics & D5 Order): Add optional `elementFullscreenEnabled: Bool?` (default true); promote `activePiPTabID` to top of D5 priority and demote `liveTabIDs` below inSystem/groupTag/childCount.
+// - v0.2.12 (Cleanup): Remove unused `elementFullscreenEnabled` field (existing saved JSON keys are safely ignored by JSONDecoder).
 
 import Foundation
 import SwiftUI
@@ -303,10 +304,6 @@ final class BrowserStore: ObservableObject {
     }
     /// v0.2.8: Công tắc 2 pha tự chuyển sang PiP khi vào trình phát mặc định iOS (mặc định: tắt).
     @Published var autoPiPOnFullscreen: Bool = false {
-        didSet { saveState() }
-    }
-    /// v0.2.9: Cho phép Element Fullscreen kiểu web (mặc định: bật; tắt để player như YouTube ưu tiên trình phát gốc iOS trên tab mới).
-    @Published var elementFullscreenEnabled: Bool = true {
         didSet { saveState() }
     }
     @Published var closedHistoryCount: Int = 0
@@ -1168,7 +1165,6 @@ final class BrowserStore: ObservableObject {
         var trackClosedHistory: Bool?
         var closeTabJumpMode: CloseTabJumpMode?
         var autoPiPOnFullscreen: Bool?
-        var elementFullscreenEnabled: Bool?
     }
 
     /// Ghi JSON nền có debounce để đóng/sửa tab không bị khựng trên luồng chính.
@@ -1184,8 +1180,7 @@ final class BrowserStore: ObservableObject {
             customGroups: customGroups,
             trackClosedHistory: trackClosedHistory,
             closeTabJumpMode: closeTabJumpMode,
-            autoPiPOnFullscreen: autoPiPOnFullscreen,
-            elementFullscreenEnabled: elementFullscreenEnabled
+            autoPiPOnFullscreen: autoPiPOnFullscreen
         )
         let targetURL = stateURL
         pendingSaveWork?.cancel()
@@ -1214,6 +1209,5 @@ final class BrowserStore: ObservableObject {
         trackClosedHistory = snap.trackClosedHistory ?? false
         closeTabJumpMode = snap.closeTabJumpMode ?? .recent
         autoPiPOnFullscreen = snap.autoPiPOnFullscreen ?? false
-        elementFullscreenEnabled = snap.elementFullscreenEnabled ?? true
     }
 }
