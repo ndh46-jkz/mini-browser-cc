@@ -14,6 +14,7 @@
 // - v0.2.8 (MRU Jump & 2-Phase Toggles): Add optional `lastAccessedAt: Date?` on `BrowserTab`, `CloseTabJumpMode` (`.recent` MRU vs `.parent`), and optional `autoPiPOnFullscreen: Bool?` (default false). Update `closeTab`/`closeTabsBatch`/`closeGroup` to use shared `nextActiveTabID(afterClosing:)`.
 // - v0.2.9 (PiP Protection, Diagnostics & D5 Order): Add optional `elementFullscreenEnabled: Bool?` (default true); promote `activePiPTabID` to top of D5 priority and demote `liveTabIDs` below inSystem/groupTag/childCount.
 // - v0.2.12 (Cleanup): Remove unused `elementFullscreenEnabled` field (existing saved JSON keys are safely ignored by JSONDecoder).
+// - v0.2.13 (Audit Polish & Safety): Forward `liveTabIDs`/`activePiPTabID` into `openNewTab`/`openChildTab`; add `flushSaveState()`; guard `homeURL` in `updateBookmark`; coerce URLs in `importURLsFromText`; unify group copy.
 
 import Foundation
 import SwiftUI
@@ -557,19 +558,21 @@ final class BrowserStore: ObservableObject {
                     groupRootID: UUID? = nil,
                     isHomeFromHold: Bool = false,
                     prevTabID: UUID? = nil,
-                    bypassDedup: Bool = false) -> BrowserTab {
+                    bypassDedup: Bool = false,
+                    liveTabIDs: Set<UUID> = [],
+                    activePiPTabID: UUID? = nil) -> BrowserTab {
         let resolved = URLNormalizer.coerceInputToURL(urlString, engine: searchEngine)
         if !bypassDedup,
            resolved.lowercased() != URLNormalizer.homeURL,
-           let existing = bestExistingTab(matching: resolved) {
-            // Nếu mở làm tab con trong nhánh `targetRootID` và tab trùng đang đứng lẻ (chưa thuộc hệ thống),
-            // kéo thẳng tab đó về làm tab con của nhánh hiện tại (giữ nguyên groupTag, lịch sử, WKWebView).
+           let existing = bestExistingTab(matching: resolved, liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID) {
+            // Nếu mở làm tab con trong nhóm `targetRootID` và tab trùng đang đứng lẻ (chưa thuộc hệ thống),
+            // kéo thẳng tab đó về làm tab con của nhóm hiện tại (giữ nguyên groupTag, lịch sử, WKWebView).
             if let adopted = adoptStandaloneTab(existing, into: groupRootID) {
                 if activate {
                     activeTabID = adopted.id
-                    showDuplicateToast(for: adopted, customMessage: "Đã đưa tab có sẵn vào nhóm này", isAdoption: true, canUndo: true)
+                    showDuplicateToast(for: adopted, customMessage: "Đã đưa vào nhóm", isAdoption: true, canUndo: true)
                 } else {
-                    showOpenedToast(tabID: adopted.id, label: "Đã đưa tab có sẵn vào nhóm")
+                    showOpenedToast(tabID: adopted.id, label: "Đã đưa vào nhóm (nền)")
                 }
                 return adopted
             }
@@ -622,12 +625,14 @@ final class BrowserStore: ObservableObject {
     func openChildTab(urlString: String,
                       from sourceTab: BrowserTab,
                       activate: Bool = true,
-                      bypassDedup: Bool = false) -> BrowserTab {
+                      bypassDedup: Bool = false,
+                      liveTabIDs: Set<UUID> = [],
+                      activePiPTabID: UUID? = nil) -> BrowserTab {
         // Luôn tra lại bản mới nhất trong `tabs` để tránh `coord.tab` cũ (stale snapshot)
         let liveSource = tabs.first(where: { $0.id == sourceTab.id }) ?? sourceTab
         let rootID = groupRootID(for: liveSource)
         let validRoot: UUID? = tabs.contains(where: { $0.id == rootID }) ? rootID : nil
-        return openNewTab(urlString: urlString, title: "Đang tải…", activate: activate, groupRootID: validRoot, bypassDedup: bypassDedup)
+        return openNewTab(urlString: urlString, title: "Đang tải…", activate: activate, groupRootID: validRoot, bypassDedup: bypassDedup, liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID)
     }
 
     /// Tách 1 tab con ra thành Tab mẹ độc lập (`groupRootID = nil`), giữ nguyên `groupTag`.
@@ -990,8 +995,10 @@ final class BrowserStore: ObservableObject {
 
     func updateBookmark(_ item: BookmarkItem, title: String, urlString: String) {
         guard let idx = bookmarks.firstIndex(where: { $0.id == item.id }) else { return }
+        let coerced = URLNormalizer.coerceInputToURL(urlString, engine: searchEngine)
+        guard coerced.lowercased() != URLNormalizer.homeURL else { return }
         bookmarks[idx].title = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        bookmarks[idx].urlString = URLNormalizer.coerceInputToURL(urlString, engine: searchEngine)
+        bookmarks[idx].urlString = coerced
         saveState()
     }
 
@@ -1093,7 +1100,8 @@ final class BrowserStore: ObservableObject {
             // Chế độ dọn khi nhập: luôn giữ nguyên bản cũ nhất đã có (bất kể trong hệ thống hay tab lẻ)
             if !URLNormalizer.isDedupExempt(line) && (existingKeys.contains(key) || checkedKeys.contains(key) || seenBatch.contains(key)) { continue }
             seenBatch.insert(key)
-            tabs.append(BrowserTab(urlString: line, title: line))
+            let coerced = URLNormalizer.coerceInputToURL(line, engine: searchEngine)
+            tabs.append(BrowserTab(urlString: coerced, title: coerced))
             added += 1
         }
         if activeTabID == nil { activeTabID = tabs.first?.id }
@@ -1191,6 +1199,32 @@ final class BrowserStore: ObservableObject {
         }
         pendingSaveWork = work
         saveQueue.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    /// Ghi ngay state đang chờ debounce (dùng khi app chuyển sang nền).
+    func flushSaveState() {
+        guard !isLoadingState else { return }
+        pendingSaveWork?.cancel()
+        pendingSaveWork = nil
+        let snapshot = Snapshot(
+            tabs: tabs,
+            activeTabID: activeTabID,
+            checkedEntries: checkedEntries,
+            adBlockMode: adBlockMode,
+            searchEngine: searchEngine,
+            bookmarks: bookmarks,
+            showMediaFloatingButton: showMediaFloatingButton,
+            customGroups: customGroups,
+            trackClosedHistory: trackClosedHistory,
+            closeTabJumpMode: closeTabJumpMode,
+            autoPiPOnFullscreen: autoPiPOnFullscreen
+        )
+        let targetURL = stateURL
+        saveQueue.sync {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: targetURL, options: .atomic)
+            }
+        }
     }
 
     private func loadState() {
