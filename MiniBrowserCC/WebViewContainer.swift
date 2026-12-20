@@ -2,6 +2,7 @@
 // Changelog:
 // - D3: Add "Mở bản sao" action in link long-press context menu (bypassDedup).
 // - D5 (F-07): Expose `WebViewPool.liveTabIDs` so manual dedup preserves live WKWebView/PiP tabs.
+// - v0.2.8 (Auto-PiP & Fullscreen): Enable `isElementFullscreenEnabled`, inject toggleable `forMainFrameOnly: false` WKUserScript listening for `webkitpresentationmodechanged` -> `'fullscreen'` to switch to PiP when supported, and add `WebViewPool.syncAutoPiP(enabled:)`.
 // - BUG-01: Add `hasLiveWebView(for:)` and `loadIfExists(tabID:urlString:)` so navigating from Home never hijacks another tab's WKWebView.
 // - v0.2.6 (Image Search): Track long-pressed `<img>` URL via lightweight JS and add 1-level "Tìm ảnh bằng…" submenu (Yandex Images / Bing Visual Search).
 
@@ -89,6 +90,7 @@ final class WebViewPool: ObservableObject {
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = .all
+        config.preferences.isElementFullscreenEnabled = true
 
         let bridge = BridgeManager()
         bridge.store = store
@@ -143,6 +145,48 @@ final class WebViewPool: ObservableObject {
         let imgTrackerScript = WKUserScript(source: imgTrackerJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
         config.userContentController.addUserScript(imgTrackerScript)
 
+        // v0.2.8: Tự chuyển sang PiP khi vào trình phát mặc định iOS (chỉ hoạt động khi công tắc bật)
+        let autoPiPInit = store.autoPiPOnFullscreen ? "true" : "false"
+        let autoPiPJS = """
+        (function() {
+            window.__miniccAutoPiP = \(autoPiPInit);
+            if (window.__miniccAutoPiPInstalled) return;
+            window.__miniccAutoPiPInstalled = true;
+            function attach(video) {
+                if (!video || video.__miniccPiPBound) return;
+                video.__miniccPiPBound = true;
+                video.addEventListener('webkitpresentationmodechanged', function() {
+                    if (!window.__miniccAutoPiP) return;
+                    try {
+                        if (video.webkitPresentationMode === 'fullscreen') {
+                            setTimeout(function() {
+                                try {
+                                    if (!window.__miniccAutoPiP) return;
+                                    if (video.webkitPresentationMode === 'fullscreen' &&
+                                        typeof video.webkitSupportsPresentationMode === 'function' &&
+                                        video.webkitSupportsPresentationMode('picture-in-picture')) {
+                                        video.webkitSetPresentationMode('picture-in-picture');
+                                    }
+                                } catch (_) {}
+                            }, 180);
+                        }
+                    } catch (_) {}
+                }, { passive: true });
+            }
+            function scan() {
+                try {
+                    document.querySelectorAll('video').forEach(attach);
+                } catch (_) {}
+            }
+            scan();
+            try {
+                new MutationObserver(scan).observe(document.documentElement || document, { childList: true, subtree: true });
+            } catch (_) {}
+        })();
+        """
+        let autoPiPScript = WKUserScript(source: autoPiPJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
+        config.userContentController.addUserScript(autoPiPScript)
+
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.allowsBackForwardNavigationGestures = true
         let coord = TabWebCoordinator(
@@ -195,6 +239,14 @@ final class WebViewPool: ObservableObject {
                 onShareFile: onShareFile,
                 onBlockPopup: onBlockPopup
             )
+        }
+    }
+
+    /// v0.2.8: Đồng bộ tức thời công tắc Auto-PiP xuống mọi WKWebView đang sống (không cần tải lại trang).
+    func syncAutoPiP(enabled: Bool) {
+        let js = "window.__miniccAutoPiP = \(enabled ? "true" : "false");"
+        for wv in entries.values {
+            wv.evaluateJavaScript(js, completionHandler: nil)
         }
     }
 
