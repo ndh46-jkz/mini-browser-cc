@@ -403,8 +403,8 @@ final class WebViewPool: ObservableObject {
         }
         let js = "typeof window.__miniccTryPiP === 'function' ? window.__miniccTryPiP() : null;"
         if let frame = videoFrames[tabID] {
-            wv.evaluateJavaScript(js, in: frame, in: .page) { [weak self] _, err in
-                if err != nil {
+            wv.evaluateJavaScript(js, in: frame, in: .page) { [weak self] result in
+                if case .failure = result {
                     wv.evaluateJavaScript(js, completionHandler: nil)
                     self?.emitDiagnostic("Đang thử bật PiP ở khung chính…", for: tabID)
                 }
