@@ -3,11 +3,51 @@
 // - D3: Add "Mở bản sao" action in link long-press context menu (bypassDedup).
 // - D5 (F-07): Expose `WebViewPool.liveTabIDs` so manual dedup preserves live WKWebView/PiP tabs.
 // - v0.2.8 (Auto-PiP & Fullscreen): Enable `isElementFullscreenEnabled`, inject toggleable `forMainFrameOnly: false` WKUserScript listening for `webkitpresentationmodechanged` -> `'fullscreen'` to switch to PiP when supported, and add `WebViewPool.syncAutoPiP(enabled:)`.
+// - v0.2.9 (PiP Handler, Diagnostics & Protection): Add `PiPMessageHandler` (`miniccPiP`, properly removed on close) so iframes & reloaded pages query live `autoPiPOnFullscreen` state without `removeAllUserScripts()`; track single `activePiPTabID` (cleared on `didCommit`, protected in `evictIfNeeded` and adblock reload); add `triggerPiP(for:)` targeting last video `WKFrameInfo`; activate `AVAudioSession(.playback)` only during PiP; honor `elementFullscreenEnabled` setting.
 // - BUG-01: Add `hasLiveWebView(for:)` and `loadIfExists(tabID:urlString:)` so navigating from Home never hijacks another tab's WKWebView.
 // - v0.2.6 (Image Search): Track long-pressed `<img>` URL via lightweight JS and add 1-level "Tìm ảnh bằng…" submenu (Yandex Images / Bing Visual Search).
 
 import SwiftUI
 import WebKit
+import AVFoundation
+
+final class PiPMessageHandler: NSObject, WKScriptMessageHandler {
+    static let handlerName = "miniccPiP"
+    let tabID: UUID
+    weak var pool: WebViewPool?
+    weak var store: BrowserStore?
+    weak var webView: WKWebView?
+
+    init(tabID: UUID, pool: WebViewPool, store: BrowserStore) {
+        self.tabID = tabID
+        self.pool = pool
+        self.store = store
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any],
+              let type = body["type"] as? String else { return }
+        switch type {
+        case "queryState":
+            let enabled = store?.autoPiPOnFullscreen ?? false
+            let js = "window.__miniccAutoPiP = \(enabled ? "true" : "false");"
+            message.webView?.evaluateJavaScript(js, in: message.frameInfo, in: .page, completionHandler: nil)
+        case "frameReady":
+            if let hasVideo = body["hasVideo"] as? Bool, hasVideo {
+                pool?.recordVideoFrame(message.frameInfo, for: tabID)
+            }
+        case "pipState":
+            let active = (body["active"] as? Bool) ?? false
+            pool?.setPiPActive(active, for: tabID)
+        case "diag":
+            if let msg = body["message"] as? String, !msg.isEmpty {
+                pool?.emitDiagnostic(msg, for: tabID)
+            }
+        default:
+            break
+        }
+    }
+}
 
 struct HistoryEntry: Identifiable {
     let id = UUID()
@@ -22,9 +62,14 @@ final class WebViewPool: ObservableObject {
 
     private var entries: [UUID: WKWebView] = [:]
     private var bridges: [UUID: BridgeManager] = [:]
+    private var pipHandlers: [UUID: PiPMessageHandler] = [:]
     private var coordinators: [UUID: TabWebCoordinator] = [:]
     private var lruOrder: [UUID] = []
     private var appliedModes: [UUID: AdBlockMode] = [:]
+    private var videoFrames: [UUID: WKFrameInfo] = [:]
+    private var lastDiagAt: [UUID: Date] = [:]
+    @Published private(set) var activePiPTabID: UUID? = nil
+    var onPiPDiagnostic: ((String) -> Void)?
 
     /// D5 (F-07): Danh sách tabID đang có WKWebView sống trong RAM (tránh tắt PiP khi dọn trùng thủ công).
     var liveTabIDs: Set<UUID> {
@@ -77,7 +122,7 @@ final class WebViewPool: ObservableObject {
                 )
             }
             controller.attachIfNeeded(webView: existing, tabID: tab.id, mode: adBlockMode)
-            if appliedModes[tab.id] != adBlockMode {
+            if appliedModes[tab.id] != adBlockMode && activePiPTabID != tab.id {
                 appliedModes[tab.id] = adBlockMode
                 AdBlockManager.shared.apply(mode: adBlockMode, to: existing.configuration.userContentController) { [weak existing] in
                     existing?.reload()
@@ -90,7 +135,7 @@ final class WebViewPool: ObservableObject {
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = .all
-        config.preferences.isElementFullscreenEnabled = true
+        config.preferences.isElementFullscreenEnabled = store.elementFullscreenEnabled
 
         let bridge = BridgeManager()
         bridge.store = store
@@ -145,39 +190,95 @@ final class WebViewPool: ObservableObject {
         let imgTrackerScript = WKUserScript(source: imgTrackerJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
         config.userContentController.addUserScript(imgTrackerScript)
 
-        // v0.2.8: Tự chuyển sang PiP khi vào trình phát mặc định iOS (chỉ hoạt động khi công tắc bật)
-        let autoPiPInit = store.autoPiPOnFullscreen ? "true" : "false"
+        // v0.2.9: Handler PiP riêng (không removeAllUserScripts để giữ imgTrackerScript; gỡ sạch ở remove(tabID:))
+        let pipHandler = PiPMessageHandler(tabID: tab.id, pool: self, store: store)
+        config.userContentController.add(pipHandler, name: PiPMessageHandler.handlerName)
         let autoPiPJS = """
         (function() {
-            window.__miniccAutoPiP = \(autoPiPInit);
             if (window.__miniccAutoPiPInstalled) return;
             window.__miniccAutoPiPInstalled = true;
-            function attach(video) {
+            window.__miniccAutoPiP = false;
+            var lastDiagTs = 0;
+            function post(obj) {
+                try {
+                    window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.miniccPiP && window.webkit.messageHandlers.miniccPiP.postMessage(obj);
+                } catch (_) {}
+            }
+            function diag(msg) {
+                var now = Date.now();
+                if (now - lastDiagTs < 2000) return;
+                lastDiagTs = now;
+                post({ type: 'diag', message: msg });
+            }
+            function pickBestVideo() {
+                var vids = Array.prototype.slice.call(document.querySelectorAll('video'));
+                if (!vids.length) return null;
+                var playing = vids.find(function(v) { return !v.paused && !v.ended; });
+                if (playing) return playing;
+                vids.sort(function(a, b) {
+                    var ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+                    return (rb.width * rb.height) - (ra.width * ra.height);
+                });
+                return vids[0];
+            }
+            function attemptPiP(video, fromManual) {
+                if (!video) { if (fromManual) diag('Không tìm thấy video trong khung này'); return false; }
+                try {
+                    if (typeof video.webkitSupportsPresentationMode !== 'function' ||
+                        !video.webkitSupportsPresentationMode('picture-in-picture')) {
+                        if (fromManual) diag('Web/video này không hỗ trợ PiP');
+                        return false;
+                    }
+                    video.webkitSetPresentationMode('picture-in-picture');
+                    if (video.webkitPresentationMode === 'picture-in-picture') {
+                        if (fromManual) diag('Đã bật PiP');
+                        return true;
+                    }
+                    return false;
+                } catch (e) {
+                    if (fromManual) diag('iOS từ chối bật PiP');
+                    return false;
+                }
+            }
+            window.__miniccTryPiP = function() {
+                var v = pickBestVideo();
+                attemptPiP(v, true);
+            };
+            function bindVideo(video) {
                 if (!video || video.__miniccPiPBound) return;
                 video.__miniccPiPBound = true;
+                post({ type: 'frameReady', hasVideo: true });
                 video.addEventListener('webkitpresentationmodechanged', function() {
-                    if (!window.__miniccAutoPiP) return;
                     try {
-                        if (video.webkitPresentationMode === 'fullscreen') {
+                        var mode = video.webkitPresentationMode;
+                        post({ type: 'pipState', active: mode === 'picture-in-picture' });
+                        if (mode === 'fullscreen' && window.__miniccAutoPiP) {
+                            if (attemptPiP(video, false)) return;
                             setTimeout(function() {
-                                try {
-                                    if (!window.__miniccAutoPiP) return;
-                                    if (video.webkitPresentationMode === 'fullscreen' &&
-                                        typeof video.webkitSupportsPresentationMode === 'function' &&
-                                        video.webkitSupportsPresentationMode('picture-in-picture')) {
-                                        video.webkitSetPresentationMode('picture-in-picture');
+                                if (window.__miniccAutoPiP && video.webkitPresentationMode === 'fullscreen') {
+                                    if (!attemptPiP(video, false)) {
+                                        setTimeout(function() {
+                                            if (window.__miniccAutoPiP && video.webkitPresentationMode === 'fullscreen') {
+                                                if (!attemptPiP(video, false)) {
+                                                    diag('iOS không cho tự chuyển PiP từ toàn màn hình');
+                                                }
+                                            }
+                                        }, 500);
                                     }
-                                } catch (_) {}
-                            }, 180);
+                                }
+                            }, 400);
                         }
                     } catch (_) {}
                 }, { passive: true });
             }
             function scan() {
                 try {
-                    document.querySelectorAll('video').forEach(attach);
+                    var list = document.querySelectorAll('video');
+                    if (list.length > 0) post({ type: 'frameReady', hasVideo: true });
+                    list.forEach(bindVideo);
                 } catch (_) {}
             }
+            post({ type: 'queryState' });
             scan();
             try {
                 new MutationObserver(scan).observe(document.documentElement || document, { childList: true, subtree: true });
@@ -205,8 +306,10 @@ final class WebViewPool: ObservableObject {
         coord.attachObservers(to: wv)
         bridge.webView = wv
 
+        pipHandler.webView = wv
         entries[tab.id] = wv
         bridges[tab.id] = bridge
+        pipHandlers[tab.id] = pipHandler
         coordinators[tab.id] = coord
 
         evictIfNeeded(excluding: tab.id)
@@ -242,11 +345,82 @@ final class WebViewPool: ObservableObject {
         }
     }
 
-    /// v0.2.8: Đồng bộ tức thời công tắc Auto-PiP xuống mọi WKWebView đang sống (không cần tải lại trang).
+    /// v0.2.9: Đồng bộ tức thời công tắc Auto-PiP xuống mọi WKWebView đang sống (cả main frame lẫn frame video gần nhất).
     func syncAutoPiP(enabled: Bool) {
         let js = "window.__miniccAutoPiP = \(enabled ? "true" : "false");"
-        for wv in entries.values {
+        for (tabID, wv) in entries {
             wv.evaluateJavaScript(js, completionHandler: nil)
+            if let frame = videoFrames[tabID] {
+                wv.evaluateJavaScript(js, in: frame, in: .page, completionHandler: nil)
+            }
+        }
+    }
+
+    func recordVideoFrame(_ frame: WKFrameInfo, for tabID: UUID) {
+        DispatchQueue.main.async { [weak self] in
+            self?.videoFrames[tabID] = frame
+        }
+    }
+
+    func clearNavigationState(for tabID: UUID) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.videoFrames.removeValue(forKey: tabID)
+            if self.activePiPTabID == tabID {
+                self.activePiPTabID = nil
+                self.updateAudioSession(active: false)
+            }
+        }
+    }
+
+    func setPiPActive(_ active: Bool, for tabID: UUID) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if active {
+                self.activePiPTabID = tabID
+                self.updateAudioSession(active: true)
+            } else if self.activePiPTabID == tabID {
+                self.activePiPTabID = nil
+                self.updateAudioSession(active: false)
+            }
+        }
+    }
+
+    func emitDiagnostic(_ message: String, for tabID: UUID) {
+        let now = Date()
+        if let last = lastDiagAt[tabID], now.timeIntervalSince(last) < 2.0 { return }
+        lastDiagAt[tabID] = now
+        DispatchQueue.main.async { [weak self] in
+            self?.onPiPDiagnostic?(message)
+        }
+    }
+
+    /// v0.2.9: Nút bật PiP 1 chạm từ app — ưu tiên nhắm vào frame chứa video gần nhất (kể cả iframe).
+    func triggerPiP(for tabID: UUID) {
+        guard let wv = entries[tabID] else {
+            onPiPDiagnostic?("Tab này chưa tải trang web")
+            return
+        }
+        let js = "typeof window.__miniccTryPiP === 'function' ? window.__miniccTryPiP() : null;"
+        if let frame = videoFrames[tabID] {
+            wv.evaluateJavaScript(js, in: frame, in: .page) { [weak self] _, err in
+                if err != nil {
+                    wv.evaluateJavaScript(js, completionHandler: nil)
+                    self?.emitDiagnostic("Đang thử bật PiP ở khung chính…", for: tabID)
+                }
+            }
+        } else {
+            wv.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    private func updateAudioSession(active: Bool) {
+        let session = AVAudioSession.sharedInstance()
+        if active {
+            try? session.setCategory(.playback, mode: .moviePlayback, options: [])
+            try? session.setActive(true, options: [])
+        } else {
+            try? session.setActive(false, options: [.notifyOthersOnDeactivation])
         }
     }
 
@@ -256,13 +430,21 @@ final class WebViewPool: ObservableObject {
         if let wv = entries.removeValue(forKey: tabID) {
             wv.stopLoading()
             wv.configuration.userContentController.removeScriptMessageHandler(forName: BridgeManager.handlerName)
+            wv.configuration.userContentController.removeScriptMessageHandler(forName: PiPMessageHandler.handlerName)
             wv.navigationDelegate = nil
             wv.uiDelegate = nil
             wv.removeFromSuperview()
         }
         bridges.removeValue(forKey: tabID)
+        pipHandlers.removeValue(forKey: tabID)
         coordinators.removeValue(forKey: tabID)
         appliedModes.removeValue(forKey: tabID)
+        videoFrames.removeValue(forKey: tabID)
+        lastDiagAt.removeValue(forKey: tabID)
+        if activePiPTabID == tabID {
+            activePiPTabID = nil
+            updateAudioSession(active: false)
+        }
     }
 
     private func touch(_ id: UUID) {
@@ -272,7 +454,7 @@ final class WebViewPool: ObservableObject {
 
     private func evictIfNeeded(excluding activeID: UUID) {
         while lruOrder.count > Self.maxLiveWebViews {
-            guard let victim = lruOrder.first(where: { $0 != activeID }) else { break }
+            guard let victim = lruOrder.first(where: { $0 != activeID && $0 != activePiPTabID }) else { break }
             remove(tabID: victim)
         }
     }
@@ -280,6 +462,7 @@ final class WebViewPool: ObservableObject {
 
 final class WebController: ObservableObject {
     weak var webView: WKWebView?
+    weak var poolRef: WebViewPool?
     var activeTabID: UUID?
 
     @Published var canGoBack = false
@@ -464,7 +647,14 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         self.onBlockPopup = onBlockPopup
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if let pool = controller?.poolRef {
+            pool.clearNavigationState(for: tab.id)
+        }
+    }
+
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        controller?.poolRef?.clearNavigationState(for: tab.id)
         webView.reload()
     }
 
@@ -664,6 +854,7 @@ struct WebViewHost: UIViewRepresentable {
     }
 
     private func mountWebView(into container: UIView) {
+        controller.poolRef = pool
         let wv = pool.webView(
             for: tab,
             adBlockMode: adBlockMode,
