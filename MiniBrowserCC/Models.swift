@@ -11,6 +11,7 @@
 // - BUG-02: Clear `wasAdopted = nil` when promoting the first child tab to root in `closeTab`.
 // - v0.2.6 (Batch Close): Add `closeTabsBatch(_:)` to commit pending tab deletions with a single `saveState()`.
 // - v0.2.7 (Tier-2 Seen Warning): Optional `trackClosedHistory: Bool?` (default false); separate `Documents/seen_closed_hashes.json` (SHA-256 16-hex -> Date, capped 2000 / 90d TTL, stops recording when OFF). Always-on soft toast for `Đã check` with priority: Open Tab > Đã check > Closed.
+// - v0.2.8 (MRU Jump & 2-Phase Toggles): Add optional `lastAccessedAt: Date?` on `BrowserTab`, `CloseTabJumpMode` (`.recent` MRU vs `.parent`), and optional `autoPiPOnFullscreen: Bool?` (default false). Update `closeTab`/`closeTabsBatch`/`closeGroup` to use shared `nextActiveTabID(afterClosing:)`.
 
 import Foundation
 import SwiftUI
@@ -87,11 +88,25 @@ struct BookmarkItem: Identifiable, Codable, Equatable {
     }
 }
 
+enum CloseTabJumpMode: String, Codable, CaseIterable, Identifiable {
+    case recent
+    case parent
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .recent: return "Tab vừa xem"
+        case .parent: return "Tab mẹ"
+        }
+    }
+}
+
 struct BrowserTab: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
     var urlString: String
     var title: String
     var createdAt: Date = Date()
+    /// v0.2.8: Mốc thời gian xem gần nhất (optional để tương thích dữ liệu LiveContainer cũ).
+    var lastAccessedAt: Date? = nil
     /// `nil` = Tab mẹ (top-level). Khác `nil` = Tab con thuộc về `groupRootID`.
     var groupRootID: UUID? = nil
     /// `true` khi mở tab Trang chủ trống do nhấn giữ nút vuông Tabs (bấm Back sẽ tự đóng & quay lại).
@@ -256,7 +271,14 @@ enum URLNormalizer {
 
 final class BrowserStore: ObservableObject {
     @Published var tabs: [BrowserTab] = []
-    @Published var activeTabID: UUID?
+    @Published var activeTabID: UUID? {
+        didSet {
+            guard !isLoadingState, oldValue != activeTabID, let id = activeTabID else { return }
+            if let idx = tabs.firstIndex(where: { $0.id == id }) {
+                tabs[idx].lastAccessedAt = Date()
+            }
+        }
+    }
     @Published var checkedEntries: [CheckedEntry] = []
     @Published var bookmarks: [BookmarkItem] = []
     @Published var customGroups: [String] = []
@@ -272,6 +294,14 @@ final class BrowserStore: ObservableObject {
     }
     /// v0.2.7: Mặc định TẮT khi còn đang xếp lại URL từ Cốc Cốc/Safari. Khi TẮT sẽ ngừng ghi luôn vào kho phụ `seen_closed_hashes.json`.
     @Published var trackClosedHistory: Bool = false {
+        didSet { saveState() }
+    }
+    /// v0.2.8: Công tắc 2 pha khi đóng tab đang mở (mặc định: tab vừa xem gần đây).
+    @Published var closeTabJumpMode: CloseTabJumpMode = .recent {
+        didSet { saveState() }
+    }
+    /// v0.2.8: Công tắc 2 pha tự chuyển sang PiP khi vào trình phát mặc định iOS (mặc định: tắt).
+    @Published var autoPiPOnFullscreen: Bool = false {
         didSet { saveState() }
     }
     @Published var closedHistoryCount: Int = 0
@@ -296,6 +326,7 @@ final class BrowserStore: ObservableObject {
     private let closedHistoryTTL: TimeInterval = 90 * 24 * 3600
     private let saveQueue = DispatchQueue(label: "local.minibrowser.cc.save", qos: .utility)
     private var pendingSaveWork: DispatchWorkItem?
+    private var isLoadingState = false
     private let basecoreBookmarkKey = "minicc_basecore_folder_bookmark"
 
     private var stateURL: URL {
@@ -603,6 +634,18 @@ final class BrowserStore: ObservableObject {
         dismissDuplicateToast()
     }
 
+    /// v0.2.8: Chọn tab kế tiếp khi đóng tab đang mở theo công tắc 2 pha (`closeTabJumpMode`).
+    private func nextActiveTabID(afterClosing closingTabs: [BrowserTab]) -> UUID? {
+        if closeTabJumpMode == .parent {
+            let reference = closingTabs.first(where: { $0.id == activeTabID }) ?? closingTabs.first
+            if let parentID = reference?.groupRootID,
+               tabs.contains(where: { $0.id == parentID }) {
+                return parentID
+            }
+        }
+        return tabs.max(by: { ($0.lastAccessedAt ?? $0.createdAt) < ($1.lastAccessedAt ?? $1.createdAt) })?.id
+    }
+
     func closeTab(_ id: UUID) {
         let closingTabs = tabs.filter { $0.id == id }
         let children = tabs.filter { $0.groupRootID == id }
@@ -621,7 +664,7 @@ final class BrowserStore: ObservableObject {
             }
         }
         if activeTabID == id {
-            activeTabID = tabs.first?.id
+            activeTabID = nextActiveTabID(afterClosing: closingTabs)
         }
         if tabs.isEmpty {
             let fresh = BrowserTab(urlString: URLNormalizer.homeURL, title: "Trang chủ")
@@ -666,7 +709,7 @@ final class BrowserStore: ObservableObject {
         }
 
         if let active = activeTabID, !tabs.contains(where: { $0.id == active }) {
-            activeTabID = tabs.first?.id
+            activeTabID = nextActiveTabID(afterClosing: closingTabs)
         }
         if tabs.isEmpty {
             let fresh = BrowserTab(urlString: URLNormalizer.homeURL, title: "Trang chủ")
@@ -690,7 +733,7 @@ final class BrowserStore: ObservableObject {
         }
         tabs.removeAll { $0.id == rootID || $0.groupRootID == rootID }
         if let active = activeTabID, !tabs.contains(where: { $0.id == active }) {
-            activeTabID = tabs.first?.id
+            activeTabID = nextActiveTabID(afterClosing: groupTabs)
         }
         if tabs.isEmpty {
             let fresh = BrowserTab(urlString: URLNormalizer.homeURL, title: "Trang chủ")
@@ -1110,6 +1153,8 @@ final class BrowserStore: ObservableObject {
         var showMediaFloatingButton: Bool?
         var customGroups: [String]?
         var trackClosedHistory: Bool?
+        var closeTabJumpMode: CloseTabJumpMode?
+        var autoPiPOnFullscreen: Bool?
     }
 
     /// Ghi JSON nền có debounce để đóng/sửa tab không bị khựng trên luồng chính.
@@ -1123,7 +1168,9 @@ final class BrowserStore: ObservableObject {
             bookmarks: bookmarks,
             showMediaFloatingButton: showMediaFloatingButton,
             customGroups: customGroups,
-            trackClosedHistory: trackClosedHistory
+            trackClosedHistory: trackClosedHistory,
+            closeTabJumpMode: closeTabJumpMode,
+            autoPiPOnFullscreen: autoPiPOnFullscreen
         )
         let targetURL = stateURL
         pendingSaveWork?.cancel()
@@ -1139,6 +1186,8 @@ final class BrowserStore: ObservableObject {
     private func loadState() {
         guard let data = try? Data(contentsOf: stateURL),
               let snap = try? JSONDecoder().decode(Snapshot.self, from: data) else { return }
+        isLoadingState = true
+        defer { isLoadingState = false }
         tabs = snap.tabs
         activeTabID = snap.activeTabID ?? snap.tabs.first?.id
         checkedEntries = snap.checkedEntries
@@ -1148,5 +1197,7 @@ final class BrowserStore: ObservableObject {
         showMediaFloatingButton = snap.showMediaFloatingButton ?? false
         customGroups = snap.customGroups ?? []
         trackClosedHistory = snap.trackClosedHistory ?? false
+        closeTabJumpMode = snap.closeTabJumpMode ?? .recent
+        autoPiPOnFullscreen = snap.autoPiPOnFullscreen ?? false
     }
 }
