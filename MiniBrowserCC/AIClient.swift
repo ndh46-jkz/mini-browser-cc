@@ -25,8 +25,8 @@ enum AIClientError: LocalizedError {
             return "Chưa nhập API key cho \(name) trong Cài đặt MiniCC."
         case .invalidURL:
             return "URL API không hợp lệ."
-        case .httpError(let code, let body):
-            return "Lỗi HTTP \(code): \(body.prefix(240))"
+        case .httpError(let code, _):
+            return "Lỗi HTTP \(code) từ máy chủ AI."
         case .malformedResponse:
             return "Phản hồi AI không đúng định dạng mong đợi."
         }
