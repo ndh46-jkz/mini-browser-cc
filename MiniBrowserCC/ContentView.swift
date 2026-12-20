@@ -408,6 +408,21 @@ struct ContentView: View {
            let existing = store.bestExistingTab(matching: target, excluding: tab.id) {
             let currentHasChildren = !store.childTabs(of: tab.id).isEmpty
             let currentHasGroup = (tab.groupTag?.isEmpty == false)
+            // Nếu đang ở tab con trống (vd: mở từ "Mở tab con mới trong nhánh") và gõ/dán link trùng tab lẻ,
+            // kéo tab lẻ đó vào nhánh của tab mẹ rồi đóng tab trống này.
+            if tab.isHome, let parentRootID = tab.groupRootID, !currentHasChildren, !currentHasGroup {
+                let blankID = tab.id
+                if let adopted = store.adoptStandaloneTab(existing, into: parentRootID) {
+                    store.activeTabID = adopted.id
+                    store.closeTab(blankID)
+                    store.showDuplicateToast(for: adopted, customMessage: "Đã gom tab lẻ có sẵn vào nhánh hiện tại")
+                    return
+                }
+                store.activeTabID = existing.id
+                store.closeTab(blankID)
+                store.showDuplicateToast(for: existing)
+                return
+            }
             if tab.isHomeFromHold == true && !currentHasChildren && !currentHasGroup {
                 let holdID = tab.id
                 store.activeTabID = existing.id

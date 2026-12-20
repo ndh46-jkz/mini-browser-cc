@@ -376,10 +376,10 @@ final class BrowserStore: ObservableObject {
         return candidates.min { isHigherPriority($0, than: $1, childCounts: counts, allIDs: allIDs) }
     }
 
-    func showDuplicateToast(for tab: BrowserTab) {
+    func showDuplicateToast(for tab: BrowserTab, customMessage: String? = nil) {
         let counts = childCountMap()
         let inSystem = (tab.groupRootID != nil) || ((counts[tab.id] ?? 0) > 0)
-        let msg = inSystem ? "Tab trùng — đã nhảy về tab trong hệ thống" : "Tab trùng — đã nhảy về tab đang mở"
+        let msg = customMessage ?? (inSystem ? "Tab trùng — đã nhảy về tab trong hệ thống" : "Tab trùng — đã nhảy về tab đang mở")
         let displayTitle = tab.title.isEmpty ? tab.domain : tab.title
         dupToastDismissWorkItem?.cancel()
         withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
@@ -412,17 +412,10 @@ final class BrowserStore: ObservableObject {
         if resolved.lowercased() != URLNormalizer.homeURL, let existing = bestExistingTab(matching: resolved) {
             // Nếu mở làm tab con trong nhánh `targetRootID` và tab trùng đang đứng lẻ (chưa thuộc hệ thống),
             // kéo thẳng tab đó về làm tab con của nhánh hiện tại (giữ nguyên groupTag, lịch sử, WKWebView).
-            if let targetRootID = groupRootID,
-               existing.id != targetRootID,
-               existing.groupRootID == nil,
-               childTabs(of: existing.id).isEmpty,
-               tabs.contains(where: { $0.id == targetRootID }),
-               let idx = tabs.firstIndex(where: { $0.id == existing.id }) {
-                tabs[idx].groupRootID = targetRootID
-                saveState()
-                let adopted = tabs[idx]
+            if let adopted = adoptStandaloneTab(existing, into: groupRootID) {
                 if activate {
                     activeTabID = adopted.id
+                    showDuplicateToast(for: adopted, customMessage: "Đã gom tab lẻ có sẵn vào nhánh hiện tại")
                 } else {
                     showOpenedToast(tabID: adopted.id, label: "Đã gom tab có sẵn vào nhánh")
                 }
@@ -452,9 +445,28 @@ final class BrowserStore: ObservableObject {
         return tab
     }
 
+    /// Gom 1 tab đang đứng lẻ (chưa thuộc hệ thống, chưa có con) vào nhánh `targetRootID`.
+    /// Giữ nguyên `groupTag`, lịch sử và `WKWebView`. Trả về tab đã cập nhật nếu gom thành công.
+    @discardableResult
+    func adoptStandaloneTab(_ existing: BrowserTab, into targetRootID: UUID?) -> BrowserTab? {
+        guard let targetRootID = targetRootID,
+              existing.id != targetRootID,
+              existing.groupRootID == nil,
+              childTabs(of: existing.id).isEmpty,
+              tabs.contains(where: { $0.id == targetRootID }),
+              let idx = tabs.firstIndex(where: { $0.id == existing.id }) else {
+            return nil
+        }
+        tabs[idx].groupRootID = targetRootID
+        saveState()
+        return tabs[idx]
+    }
+
     @discardableResult
     func openChildTab(urlString: String, from sourceTab: BrowserTab, activate: Bool = true) -> BrowserTab {
-        let rootID = groupRootID(for: sourceTab)
+        // Luôn tra lại bản mới nhất trong `tabs` để tránh `coord.tab` cũ (stale snapshot)
+        let liveSource = tabs.first(where: { $0.id == sourceTab.id }) ?? sourceTab
+        let rootID = groupRootID(for: liveSource)
         let validRoot: UUID? = tabs.contains(where: { $0.id == rootID }) ? rootID : nil
         return openNewTab(urlString: urlString, title: "Đang tải…", activate: activate, groupRootID: validRoot)
     }
