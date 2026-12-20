@@ -10,6 +10,7 @@
 // - v0.2.7 (Settings & Tier-2): Collapse `Đã check` in Settings into a NavigationLink (`CheckedListView`); add default-OFF toggle for minimal closed-link warning (`trackClosedHistory`); show soft `SeenLinkToast` on navigate (Open Tab > Đã check > Closed).
 // - v0.2.8 (Banner, MRU & Auto-PiP): Enlarge the green `Đã check` banner & accent bar for visibility; add 2-phase Settings controls for post-close tab jump (`closeTabJumpMode`) and auto-PiP on native iOS fullscreen (`autoPiPOnFullscreen`).
 // - v0.2.9 (PiP Controls & Diagnostics): Wire `webPool.onPiPDiagnostic` toast, pass `activePiPTabID` into `TabsSheet`, add 1-tap PiP button in URL contextMenu & Settings, and add `elementFullscreenEnabled` toggle.
+// - v0.2.10 (Zero-URL PiP Dev Log): Add `PiPLogView` NavigationLink in SettingsSheet to inspect/copy/clear anonymous PiP diagnostic logs.
 
 import SwiftUI
 import WebKit
@@ -1524,6 +1525,12 @@ struct SettingsSheet: View {
                             }
                         }
                     }
+
+                    NavigationLink {
+                        PiPLogView()
+                    } label: {
+                        Label("Nhật ký chẩn đoán PiP", systemImage: "ladybug")
+                    }
                 }
 
                 Section("Đã check & cảnh báo trùng") {
@@ -1694,6 +1701,54 @@ private struct CheckedListView: View {
                     Image(systemName: copiedNotice ? "checkmark" : "doc.on.doc")
                 }
                 .disabled(store.checkedEntries.isEmpty)
+            }
+        }
+    }
+}
+
+
+private struct PiPLogView: View {
+    @ObservedObject private var logger = PiPLogger.shared
+    @State private var copiedNotice = false
+
+    var body: some View {
+        List {
+            Section {
+                Text("Chỉ ghi sự kiện kỹ thuật & mã tab ẩn danh (tab#XXXX). Không ghi URL, tên miền hay tiêu đề web.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            Section("Sự kiện gần nhất (\(logger.entries.count))") {
+                if logger.entries.isEmpty {
+                    Text("Chưa có sự kiện PiP nào.")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(Array(logger.entries.reversed().enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 11, design: .monospaced))
+                            .textSelection(.enabled)
+                            .padding(.vertical, 1)
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Log PiP")
+        .toolbar {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                Button("Xóa", role: .destructive) {
+                    logger.clear()
+                    copiedNotice = false
+                }
+                .disabled(logger.entries.isEmpty)
+
+                Button {
+                    UIPasteboard.general.string = logger.exportText()
+                    copiedNotice = true
+                } label: {
+                    Image(systemName: copiedNotice ? "checkmark" : "doc.on.doc")
+                }
             }
         }
     }
