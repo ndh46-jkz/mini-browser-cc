@@ -6,12 +6,12 @@
 // - v0.2.9 (PiP Handler, Diagnostics & Protection): Add `PiPMessageHandler` (`miniccPiP`, properly removed on close) so iframes & reloaded pages query live `autoPiPOnFullscreen` state without `removeAllUserScripts()`; track single `activePiPTabID` (cleared on `didCommit`, protected in `evictIfNeeded` and adblock reload); add `triggerPiP(for:)` targeting last video `WKFrameInfo`; activate `AVAudioSession(.playback)` only during PiP; honor `elementFullscreenEnabled` setting.
 // - v0.2.10 (PiP Polish & Zero-URL Dev Log): Add in-memory `PiPLogger` (120-entry ring buffer, zero URLs/hosts/titles); guard `AVAudioSession` with `isAudioSessionActive`; map fixed diagnostic codes in Swift; return `"ok"` from `__miniccTryPiP()`; verify PiP mode asynchronously after 600ms; faster retries (120/280/600ms); auto-resume playback when entering PiP from fullscreen if previously playing; throttle `frameReady` to once per frame + re-report on `play`.
 // - v0.2.11 (PiP AudioSession A/B, Retry Window & Cleanup): Gate `AVAudioSession` activation behind `UserDefaults("pipAudioSessionEnabled")` (default `false` — avoids interrupting WebKit playback on PiP entry); shift Auto-PiP retries to 600/180/180/250/400ms and delay `auto_pip_failed` verification 600ms (log-only, no fullscreen toast); drop `queryState` log spam from iframes; remove `elementFullscreenEnabled` override.
+// - v0.2.12 (PiP Cleanup): Remove `AVAudioSession` / `updateAudioSession` / `isAudioSessionActive` after verified A/B test (WebKit manages PiP audio cleanly even when switching apps).
 // - BUG-01: Add `hasLiveWebView(for:)` and `loadIfExists(tabID:urlString:)` so navigating from Home never hijacks another tab's WKWebView.
 // - v0.2.6 (Image Search): Track long-pressed `<img>` URL via lightweight JS and add 1-level "Tìm ảnh bằng…" submenu (Yandex Images / Bing Visual Search).
 
 import SwiftUI
 import WebKit
-import AVFoundation
 
 /// v0.2.10: Bộ ghi log kỹ thuật cục bộ trong RAM (tối đa 120 dòng).
 /// Tuyệt đối KHÔNG ghi URL, tên miền hay tiêu đề web.
@@ -52,7 +52,7 @@ final class PiPLogger: ObservableObject {
 
     func exportText() -> String {
         let ios = UIDevice.current.systemVersion
-        let header = "MiniCC v0.2.11 | iOS \(ios) | \(entries.count) dòng (không chứa URL/tên miền)"
+        let header = "MiniCC v0.2.12 | iOS \(ios) | \(entries.count) dòng (không chứa URL/tên miền)"
         if entries.isEmpty { return header + "\n(chưa có sự kiện nào)" }
         return header + "\n" + entries.joined(separator: "\n")
     }
@@ -147,7 +147,6 @@ final class WebViewPool: ObservableObject {
     private var appliedModes: [UUID: AdBlockMode] = [:]
     private var videoFrames: [UUID: WKFrameInfo] = [:]
     private var lastDiagAt: [UUID: Date] = [:]
-    private var isAudioSessionActive = false
     @Published private(set) var activePiPTabID: UUID? = nil
     var onPiPDiagnostic: ((String) -> Void)?
 
@@ -505,7 +504,6 @@ final class WebViewPool: ObservableObject {
             self.videoFrames.removeValue(forKey: tabID)
             if self.activePiPTabID == tabID {
                 self.activePiPTabID = nil
-                self.updateAudioSession(active: false)
             }
         }
     }
@@ -515,10 +513,8 @@ final class WebViewPool: ObservableObject {
             guard let self = self else { return }
             if active {
                 self.activePiPTabID = tabID
-                self.updateAudioSession(active: true)
             } else if self.activePiPTabID == tabID {
                 self.activePiPTabID = nil
-                self.updateAudioSession(active: false)
             }
         }
     }
@@ -555,33 +551,6 @@ final class WebViewPool: ObservableObject {
         }
     }
 
-    private func updateAudioSession(active: Bool) {
-        if active && !UserDefaults.standard.bool(forKey: "pipAudioSessionEnabled") {
-            PiPLogger.shared.log("audio_skip", tabID: activePiPTabID, detail: "toggle=off")
-            return
-        }
-        guard isAudioSessionActive != active else { return }
-        let session = AVAudioSession.sharedInstance()
-        if active {
-            do {
-                try session.setCategory(.playback, mode: .moviePlayback, options: [])
-                try session.setActive(true, options: [])
-                isAudioSessionActive = true
-                PiPLogger.shared.log("audio_on", tabID: activePiPTabID)
-            } catch {
-                PiPLogger.shared.log("audio_err", tabID: activePiPTabID, detail: "activate_fail")
-            }
-        } else {
-            do {
-                try session.setActive(false, options: [.notifyOthersOnDeactivation])
-                isAudioSessionActive = false
-                PiPLogger.shared.log("audio_off")
-            } catch {
-                PiPLogger.shared.log("audio_err", detail: "deactivate_fail")
-            }
-        }
-    }
-
     func remove(tabID: UUID) {
         lruOrder.removeAll { $0 == tabID }
         coordinators[tabID]?.invalidateObservers()
@@ -601,7 +570,6 @@ final class WebViewPool: ObservableObject {
         lastDiagAt.removeValue(forKey: tabID)
         if activePiPTabID == tabID {
             activePiPTabID = nil
-            updateAudioSession(active: false)
         }
     }
 
