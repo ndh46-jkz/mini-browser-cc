@@ -9,6 +9,7 @@
 // - v0.2.6 (TabsSheet): Default collapse all clusters except active parent; smooth staged tab close with non-timeout LIFO Undo bar, light haptic, and commit on dismiss/tab-switch/background.
 // - v0.2.7 (Settings & Tier-2): Collapse `Đã check` in Settings into a NavigationLink (`CheckedListView`); add default-OFF toggle for minimal closed-link warning (`trackClosedHistory`); show soft `SeenLinkToast` on navigate (Open Tab > Đã check > Closed).
 // - v0.2.8 (Banner, MRU & Auto-PiP): Enlarge the green `Đã check` banner & accent bar for visibility; add 2-phase Settings controls for post-close tab jump (`closeTabJumpMode`) and auto-PiP on native iOS fullscreen (`autoPiPOnFullscreen`).
+// - v0.2.9 (PiP Controls & Diagnostics): Wire `webPool.onPiPDiagnostic` toast, pass `activePiPTabID` into `TabsSheet`, add 1-tap PiP button in URL contextMenu & Settings, and add `elementFullscreenEnabled` toggle.
 
 import SwiftUI
 import WebKit
@@ -410,6 +411,9 @@ struct ContentView: View {
             store.onTabClosed = { closedID in
                 webPool.remove(tabID: closedID)
             }
+            webPool.onPiPDiagnostic = { msg in
+                showQuickNotice(msg)
+            }
         }
         .onChange(of: store.activeTabID) { _ in
             URLTextField.dismissKeyboard()
@@ -431,10 +435,14 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showTabs) {
-            TabsSheet(store: store, liveTabIDs: webPool.liveTabIDs)
+            TabsSheet(store: store, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
         }
         .sheet(isPresented: $showSettings) {
-            SettingsSheet(store: store)
+            SettingsSheet(store: store, onTriggerPiP: {
+                if let activeID = store.activeTabID {
+                    webPool.triggerPiP(for: activeID)
+                }
+            })
         }
         .sheet(isPresented: $showBasecore) {
             BasecoreView(store: store)
@@ -614,6 +622,11 @@ struct ContentView: View {
                     }
                 }
                 if !activeTabIsHome {
+                    Button("Bật PiP cho video đang mở", systemImage: "pip.enter") {
+                        if let activeID = store.activeTabID {
+                            webPool.triggerPiP(for: activeID)
+                        }
+                    }
                     Button("Copy link sạch", systemImage: "link") {
                         let live = currentLiveURL()
                         UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(live)
@@ -823,6 +836,7 @@ struct GroupPickerSheet: View {
 struct TabsSheet: View {
     @ObservedObject var store: BrowserStore
     var liveTabIDs: Set<UUID> = []
+    var activePiPTabID: UUID? = nil
     @Environment(\.dismiss) var dismiss
     @Environment(\.scenePhase) var scenePhase
     @State private var searchText = ""
@@ -946,7 +960,7 @@ struct TabsSheet: View {
                 if store.duplicateTabCount > 0 {
                     Button {
                         commitPendingDeletes()
-                        _ = store.removeDuplicateTabs(liveTabIDs: liveTabIDs)
+                        _ = store.removeDuplicateTabs(liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID)
                     } label: {
                         Label("Dọn \(store.duplicateTabCount) tab trùng (ưu tiên giữ PiP & trong hệ thống)", systemImage: "sparkles")
                             .foregroundColor(.orange)
@@ -1380,6 +1394,7 @@ struct ScopedLocalFileWebView: UIViewRepresentable {
 
 struct SettingsSheet: View {
     @ObservedObject var store: BrowserStore
+    var onTriggerPiP: (() -> Void)? = nil
     @Environment(\.dismiss) var dismiss
     @State private var importText = ""
     @State private var statusMsg = ""
@@ -1492,9 +1507,23 @@ struct SettingsSheet: View {
                         .foregroundColor(.secondary)
 
                     Toggle("Tự chuyển PiP khi vào toàn màn hình", isOn: $store.autoPiPOnFullscreen)
-                    Text("Mặc định tắt. Khi bật, video vào trình phát mặc định iOS sẽ thử tự chuyển sang PiP; nếu web hoặc iOS không hỗ trợ sẽ giữ nguyên toàn màn hình.")
+                    Text("Mặc định tắt. Đã sửa lỗi reset sau khi tải lại trang và hỗ trợ cả iframe; khi thất bại sẽ hiện thông báo ngắn chẩn đoán.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
+
+                    Toggle("Toàn màn hình kiểu web (Element Fullscreen)", isOn: $store.elementFullscreenEnabled)
+                    Text("Mặc định bật. Tắt nếu muốn YouTube/player tùy biến ưu tiên trình phát gốc iOS (áp dụng cho tab mở mới).")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+
+                    if let trigger = onTriggerPiP {
+                        Button("Thử bật PiP cho tab hiện tại") {
+                            dismiss()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                trigger()
+                            }
+                        }
+                    }
                 }
 
                 Section("Đã check & cảnh báo trùng") {
