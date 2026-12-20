@@ -5,6 +5,7 @@
 // - v0.2.8 (Auto-PiP & Fullscreen): Enable `isElementFullscreenEnabled`, inject toggleable `forMainFrameOnly: false` WKUserScript listening for `webkitpresentationmodechanged` -> `'fullscreen'` to switch to PiP when supported, and add `WebViewPool.syncAutoPiP(enabled:)`.
 // - v0.2.9 (PiP Handler, Diagnostics & Protection): Add `PiPMessageHandler` (`miniccPiP`, properly removed on close) so iframes & reloaded pages query live `autoPiPOnFullscreen` state without `removeAllUserScripts()`; track single `activePiPTabID` (cleared on `didCommit`, protected in `evictIfNeeded` and adblock reload); add `triggerPiP(for:)` targeting last video `WKFrameInfo`; activate `AVAudioSession(.playback)` only during PiP; honor `elementFullscreenEnabled` setting.
 // - v0.2.10 (PiP Polish & Zero-URL Dev Log): Add in-memory `PiPLogger` (120-entry ring buffer, zero URLs/hosts/titles); guard `AVAudioSession` with `isAudioSessionActive`; map fixed diagnostic codes in Swift; return `"ok"` from `__miniccTryPiP()`; verify PiP mode asynchronously after 600ms; faster retries (120/280/600ms); auto-resume playback when entering PiP from fullscreen if previously playing; throttle `frameReady` to once per frame + re-report on `play`.
+// - v0.2.11 (PiP AudioSession A/B, Retry Window & Cleanup): Gate `AVAudioSession` activation behind `UserDefaults("pipAudioSessionEnabled")` (default `false` — avoids interrupting WebKit playback on PiP entry); shift Auto-PiP retries to 600/180/180/250/400ms and delay `auto_pip_failed` verification 600ms (log-only, no fullscreen toast); drop `queryState` log spam from iframes; remove `elementFullscreenEnabled` override.
 // - BUG-01: Add `hasLiveWebView(for:)` and `loadIfExists(tabID:urlString:)` so navigating from Home never hijacks another tab's WKWebView.
 // - v0.2.6 (Image Search): Track long-pressed `<img>` URL via lightweight JS and add 1-level "Tìm ảnh bằng…" submenu (Yandex Images / Bing Visual Search).
 
@@ -51,7 +52,7 @@ final class PiPLogger: ObservableObject {
 
     func exportText() -> String {
         let ios = UIDevice.current.systemVersion
-        let header = "MiniCC v0.2.10 | iOS \(ios) | \(entries.count) dòng (không chứa URL/tên miền)"
+        let header = "MiniCC v0.2.11 | iOS \(ios) | \(entries.count) dòng (không chứa URL/tên miền)"
         if entries.isEmpty { return header + "\n(chưa có sự kiện nào)" }
         return header + "\n" + entries.joined(separator: "\n")
     }
@@ -87,7 +88,9 @@ final class PiPMessageHandler: NSObject, WKScriptMessageHandler {
             let enabled = store?.autoPiPOnFullscreen ?? false
             let js = "window.__miniccAutoPiP = \(enabled ? "true" : "false");"
             message.webView?.evaluateJavaScript(js, in: message.frameInfo, in: .page, completionHandler: nil)
-            PiPLogger.shared.log("queryState", tabID: tabID, detail: "frame=\(frameType) auto=\(enabled)")
+            if message.frameInfo.isMainFrame {
+                PiPLogger.shared.log("queryState", tabID: tabID, detail: "frame=main auto=\(enabled)")
+            }
         case "frameReady":
             if let hasVideo = body["hasVideo"] as? Bool, hasVideo {
                 let reason = (body["reason"] as? String) ?? "scan"
@@ -115,7 +118,9 @@ final class PiPMessageHandler: NSObject, WKScriptMessageHandler {
             if let code = body["code"] as? String,
                let msg = Self.diagMessages[code] {
                 PiPLogger.shared.log("diag", tabID: tabID, detail: "frame=\(frameType) code=\(code)")
-                pool?.emitDiagnostic(msg, for: tabID)
+                if code != "auto_pip_failed" {
+                    pool?.emitDiagnostic(msg, for: tabID)
+                }
             }
         default:
             break
@@ -210,7 +215,6 @@ final class WebViewPool: ObservableObject {
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = .all
-        config.preferences.isElementFullscreenEnabled = store.elementFullscreenEnabled
 
         let bridge = BridgeManager()
         bridge.store = store
@@ -368,13 +372,17 @@ final class WebViewPool: ObservableObject {
                             } catch (_) {}
                         }
                         if (mode === 'fullscreen' && window.__miniccAutoPiP) {
-                            var delays = [120, 280, 600];
+                            var delays = [600, 180, 180, 250, 400];
                             attemptPiP(video, false);
                             var tryStep = function(idx) {
                                 if (idx >= delays.length) {
-                                    if (window.__miniccAutoPiP && video.webkitPresentationMode === 'fullscreen') {
-                                        diag('auto_pip_failed');
-                                    }
+                                    setTimeout(function() {
+                                        try {
+                                            if (window.__miniccAutoPiP && video.webkitPresentationMode === 'fullscreen') {
+                                                diag('auto_pip_failed');
+                                            }
+                                        } catch (_) {}
+                                    }, 600);
                                     return;
                                 }
                                 setTimeout(function() {
@@ -548,6 +556,10 @@ final class WebViewPool: ObservableObject {
     }
 
     private func updateAudioSession(active: Bool) {
+        if active && !UserDefaults.standard.bool(forKey: "pipAudioSessionEnabled") {
+            PiPLogger.shared.log("audio_skip", tabID: activePiPTabID, detail: "toggle=off")
+            return
+        }
         guard isAudioSessionActive != active else { return }
         let session = AVAudioSession.sharedInstance()
         if active {
