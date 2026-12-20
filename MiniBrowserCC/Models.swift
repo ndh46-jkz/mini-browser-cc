@@ -15,6 +15,7 @@
 // - v0.2.9 (PiP Protection, Diagnostics & D5 Order): Add optional `elementFullscreenEnabled: Bool?` (default true); promote `activePiPTabID` to top of D5 priority and demote `liveTabIDs` below inSystem/groupTag/childCount.
 // - v0.2.12 (Cleanup): Remove unused `elementFullscreenEnabled` field (existing saved JSON keys are safely ignored by JSONDecoder).
 // - v0.2.13 (Audit Polish & Safety): Forward `liveTabIDs`/`activePiPTabID` into `openNewTab`/`openChildTab`; add `flushSaveState()`; guard `homeURL` in `updateBookmark`; coerce URLs in `importURLsFromText`; unify group copy.
+// - v0.2.14 (PiP 2x Toggle): Add optional `pipSpeed2x: Bool?` (default false) to `Snapshot` and `BrowserStore` for 1x/2x PiP playback speed.
 
 import Foundation
 import SwiftUI
@@ -305,6 +306,10 @@ final class BrowserStore: ObservableObject {
     }
     /// v0.2.8: Công tắc 2 pha tự chuyển sang PiP khi vào trình phát mặc định iOS (mặc định: tắt).
     @Published var autoPiPOnFullscreen: Bool = false {
+        didSet { saveState() }
+    }
+    /// v0.2.14: Công tắc 2 pha tốc độ PiP (false = 1x, true = 2x).
+    @Published var pipSpeed2x: Bool = false {
         didSet { saveState() }
     }
     @Published var closedHistoryCount: Int = 0
@@ -1173,6 +1178,7 @@ final class BrowserStore: ObservableObject {
         var trackClosedHistory: Bool?
         var closeTabJumpMode: CloseTabJumpMode?
         var autoPiPOnFullscreen: Bool?
+        var pipSpeed2x: Bool?
     }
 
     /// Ghi JSON nền có debounce để đóng/sửa tab không bị khựng trên luồng chính.
@@ -1188,7 +1194,8 @@ final class BrowserStore: ObservableObject {
             customGroups: customGroups,
             trackClosedHistory: trackClosedHistory,
             closeTabJumpMode: closeTabJumpMode,
-            autoPiPOnFullscreen: autoPiPOnFullscreen
+            autoPiPOnFullscreen: autoPiPOnFullscreen,
+            pipSpeed2x: pipSpeed2x
         )
         let targetURL = stateURL
         pendingSaveWork?.cancel()
@@ -1217,7 +1224,8 @@ final class BrowserStore: ObservableObject {
             customGroups: customGroups,
             trackClosedHistory: trackClosedHistory,
             closeTabJumpMode: closeTabJumpMode,
-            autoPiPOnFullscreen: autoPiPOnFullscreen
+            autoPiPOnFullscreen: autoPiPOnFullscreen,
+            pipSpeed2x: pipSpeed2x
         )
         let targetURL = stateURL
         saveQueue.sync {
@@ -1243,5 +1251,6 @@ final class BrowserStore: ObservableObject {
         trackClosedHistory = snap.trackClosedHistory ?? false
         closeTabJumpMode = snap.closeTabJumpMode ?? .recent
         autoPiPOnFullscreen = snap.autoPiPOnFullscreen ?? false
+        pipSpeed2x = snap.pipSpeed2x ?? false
     }
 }
