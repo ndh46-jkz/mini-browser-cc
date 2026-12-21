@@ -8,11 +8,214 @@
 // - v0.2.11 (PiP AudioSession A/B, Retry Window & Cleanup): Gate `AVAudioSession` activation behind `UserDefaults("pipAudioSessionEnabled")` (default `false` — avoids interrupting WebKit playback on PiP entry); shift Auto-PiP retries to 600/180/180/250/400ms and delay `auto_pip_failed` verification 600ms (log-only, no fullscreen toast); drop `queryState` log spam from iframes; remove `elementFullscreenEnabled` override.
 // - v0.2.12 (PiP Cleanup): Remove `AVAudioSession` / `updateAudioSession` / `isAudioSessionActive` after verified A/B test (WebKit manages PiP audio cleanly even when switching apps).
 // - v0.2.14 (PiP 2x Speed): Sync `pipSpeed2x` via `miniccPiP` `queryState`; apply `playbackRate = 2.0` on entering PiP and restore prior rate on exit.
+// - v0.2.15 (Web Status & NetworkOverlay): Add KVO `estimatedProgress`/`isLoading`, main-frame HTTP status & error reporting, silent redirect chain tracking, lightweight `videoNet` event (play/pause/waiting/buffered), and isolated `NetworkMonitor` (physical `en0`/`pdp_ip0` only with `UInt32` wrapping subtraction `&-`).
 // - BUG-01: Add `hasLiveWebView(for:)` and `loadIfExists(tabID:urlString:)` so navigating from Home never hijacks another tab's WKWebView.
 // - v0.2.6 (Image Search): Track long-pressed `<img>` URL via lightweight JS and add 1-level "Tìm ảnh bằng…" submenu (Yandex Images / Bing Visual Search).
 
 import SwiftUI
 import WebKit
+import Network
+import Darwin
+
+
+/// v0.2.15: Bộ đo lưu lượng tổng toàn máy tách biệt (tránh redraw cả ContentView).
+/// Chỉ cộng interface vật lý (`en0` Wi-Fi, `pdp_ip0` 4G/5G), bỏ qua `utun*`/`lo0`/`awdl*`/`llw*`/`ap*`
+/// để tránh cộng trùng khi bật 1.1.1.1 / WARP. Dùng phép trừ wrap-around `&-` trên `UInt32`.
+final class NetworkMonitor: ObservableObject {
+    @Published private(set) var downBytesPerSec: Double = 0
+    @Published private(set) var upBytesPerSec: Double = 0
+    @Published private(set) var lastEn0Delta: UInt32 = 0
+    @Published private(set) var lastPdpDelta: UInt32 = 0
+    @Published private(set) var en0HasData: Bool = false
+    @Published private(set) var pdpHasData: Bool = false
+    @Published private(set) var pathLabel: String = "Đang kiểm tra"
+    @Published private(set) var isVisible: Bool = false
+
+    private var mode: NetworkOverlayMode = .off
+    private var isVideoPlaying: Bool = false
+    private var timer: Timer?
+    private var stopWorkItem: DispatchWorkItem?
+    private var pathMonitor: NWPathMonitor?
+    private let monitorQueue = DispatchQueue(label: "minicc.network.monitor", qos: .utility)
+
+    private var prevEn0In: UInt32?
+    private var prevEn0Out: UInt32?
+    private var prevPdpIn: UInt32?
+    private var prevPdpOut: UInt32?
+    private var lastSampleTime: TimeInterval?
+
+    deinit {
+        stopEverything()
+    }
+
+    func update(mode newMode: NetworkOverlayMode, isVideoPlaying playing: Bool) {
+        let modeChanged = (mode != newMode)
+        mode = newMode
+        isVideoPlaying = playing
+
+        switch mode {
+        case .off:
+            stopWorkItem?.cancel()
+            stopWorkItem = nil
+            stopEverything()
+            if isVisible { isVisible = false }
+        case .always:
+            stopWorkItem?.cancel()
+            stopWorkItem = nil
+            if !isVisible { isVisible = true }
+            startIfNeeded()
+        case .video:
+            if playing {
+                stopWorkItem?.cancel()
+                stopWorkItem = nil
+                if !isVisible { isVisible = true }
+                startIfNeeded()
+            } else if modeChanged && !playing {
+                stopEverything()
+                if isVisible { isVisible = false }
+            } else if timer != nil && stopWorkItem == nil {
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self = self, self.mode == .video, !self.isVideoPlaying else { return }
+                    self.stopEverything()
+                    if self.isVisible { self.isVisible = false }
+                }
+                stopWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: work)
+            }
+        }
+    }
+
+    private func startIfNeeded() {
+        if pathMonitor == nil {
+            let pm = NWPathMonitor()
+            pm.pathUpdateHandler = { [weak self] path in
+                let isWifi = path.usesInterfaceType(.wifi)
+                let isCell = path.usesInterfaceType(.cellular)
+                let hasVPN = path.availableInterfaces.contains(where: { $0.name.hasPrefix("utun") && path.usesInterfaceType(.other) })
+                let base: String
+                if path.status != .satisfied {
+                    base = "Mất mạng"
+                } else if isWifi {
+                    base = "Wi-Fi (en0)"
+                } else if isCell {
+                    base = "4G/5G (pdp_ip0)"
+                } else {
+                    base = "Khác"
+                }
+                let label = hasVPN ? "\(base) + VPN" : base
+                DispatchQueue.main.async {
+                    if self?.pathLabel != label { self?.pathLabel = label }
+                }
+            }
+            pm.start(queue: monitorQueue)
+            pathMonitor = pm
+        }
+
+        guard timer == nil else { return }
+        resetBaseline()
+        sample()
+        let t = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            self?.sample()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    private func stopEverything() {
+        timer?.invalidate()
+        timer = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        resetBaseline()
+        downBytesPerSec = 0
+        upBytesPerSec = 0
+    }
+
+    private func resetBaseline() {
+        prevEn0In = nil
+        prevEn0Out = nil
+        prevPdpIn = nil
+        prevPdpOut = nil
+        lastSampleTime = nil
+    }
+
+    private func sample() {
+        let now = ProcessInfo.processInfo.systemUptime
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return }
+        defer { freeifaddrs(ifaddr) }
+
+        var en0In: UInt32 = 0
+        var en0Out: UInt32 = 0
+        var pdpIn: UInt32 = 0
+        var pdpOut: UInt32 = 0
+        var sawEn0 = false
+        var sawPdp = false
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let curr = ptr {
+            let name = String(cString: curr.pointee.ifa_name)
+            let flags = Int32(curr.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            if isUp && !isLoopback, let dataPtr = curr.pointee.ifa_data?.assumingMemoryBound(to: if_data.self) {
+                let addrFamily = curr.pointee.ifa_addr?.pointee.sa_family
+                if addrFamily == UInt8(AF_LINK) {
+                    if name == "en0" {
+                        en0In = dataPtr.pointee.ifi_ibytes
+                        en0Out = dataPtr.pointee.ifi_obytes
+                        sawEn0 = true
+                    } else if name == "pdp_ip0" {
+                        pdpIn = dataPtr.pointee.ifi_ibytes
+                        pdpOut = dataPtr.pointee.ifi_obytes
+                        sawPdp = true
+                    }
+                }
+            }
+            ptr = curr.pointee.ifa_next
+        }
+
+        if let lastTime = lastSampleTime,
+           let pEn0In = prevEn0In, let pEn0Out = prevEn0Out,
+           let pPdpIn = prevPdpIn, let pPdpOut = prevPdpOut {
+            let dt = max(0.25, now - lastTime)
+            let dEn0In = sawEn0 ? (en0In &- pEn0In) : 0
+            let dEn0Out = sawEn0 ? (en0Out &- pEn0Out) : 0
+            let dPdpIn = sawPdp ? (pdpIn &- pPdpIn) : 0
+            let dPdpOut = sawPdp ? (pdpOut &- pPdpOut) : 0
+            let totalIn = Double(dEn0In) + Double(dPdpIn)
+            let totalOut = Double(dEn0Out) + Double(dPdpOut)
+
+            downBytesPerSec = totalIn / dt
+            upBytesPerSec = totalOut / dt
+            lastEn0Delta = dEn0In &+ dEn0Out
+            lastPdpDelta = dPdpIn &+ dPdpOut
+            en0HasData = sawEn0 && (en0In > 0 || en0Out > 0)
+            pdpHasData = sawPdp && (pdpIn > 0 || pdpOut > 0)
+        }
+
+        prevEn0In = en0In
+        prevEn0Out = en0Out
+        prevPdpIn = pdpIn
+        prevPdpOut = pdpOut
+        lastSampleTime = now
+    }
+
+    static func formatSpeed(_ bytesPerSec: Double) -> String {
+        let kb = bytesPerSec / 1024.0
+        if kb >= 1024.0 {
+            return String(format: "%.1f MB/s", kb / 1024.0)
+        }
+        return String(format: "%.0f KB/s", max(0, kb))
+    }
+}
+
+private final class LatencyMetricsDelegate: NSObject, URLSessionDataDelegate {
+    var metrics: URLSessionTaskMetrics?
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        self.metrics = metrics
+    }
+}
 
 /// v0.2.10: Bộ ghi log kỹ thuật cục bộ trong RAM (tối đa 120 dòng).
 /// Tuyệt đối KHÔNG ghi URL, tên miền hay tiêu đề web.
@@ -116,6 +319,15 @@ final class PiPMessageHandler: NSObject, WKScriptMessageHandler {
                     PiPLogger.shared.log(event, tabID: tabID, detail: "frame=\(frameType) \(sanitized)".trimmingCharacters(in: .whitespaces))
                 }
             }
+        case "videoNet":
+            let playing = (body["playing"] as? Bool) ?? false
+            let waiting = (body["waiting"] as? Bool) ?? false
+            let buffered = body["buffered"] as? Double
+            let host = (body["host"] as? String) ?? ""
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, let pool = self.pool else { return }
+                pool.onVideoNetState?(self.tabID, playing, waiting, buffered, host)
+            }
         case "diag":
             if let code = body["code"] as? String,
                let msg = Self.diagMessages[code] {
@@ -151,6 +363,7 @@ final class WebViewPool: ObservableObject {
     private var lastDiagAt: [UUID: Date] = [:]
     @Published private(set) var activePiPTabID: UUID? = nil
     var onPiPDiagnostic: ((String) -> Void)?
+    var onVideoNetState: ((UUID, Bool, Bool, Double?, String) -> Void)?
 
     /// D5 (F-07): Danh sách tabID đang có WKWebView sống trong RAM (tránh tắt PiP khi dọn trùng thủ công).
     var liveTabIDs: Set<UUID> {
@@ -343,22 +556,54 @@ final class WebViewPool: ObservableObject {
                 video.__miniccPiPBound = true;
                 video.__miniccWasPlaying = !video.paused && !video.ended;
                 video.__miniccLastMode = video.webkitPresentationMode || 'inline';
+                function reportVideoNet(isPlaying, isWaiting) {
+                    try {
+                        var buf = -1;
+                        if (video.buffered && video.buffered.length > 0) {
+                            var end = video.buffered.end(video.buffered.length - 1);
+                            buf = Math.max(0, end - (video.currentTime || 0));
+                        }
+                        var host = '';
+                        var s = video.currentSrc || video.src || '';
+                        if (s && s.indexOf('http') === 0) {
+                            try { host = new URL(s).host || ''; } catch (_) {}
+                        }
+                        if (!host) {
+                            try { host = location.host || ''; } catch (_) {}
+                        }
+                        post({ type: 'videoNet', playing: !!isPlaying, waiting: !!isWaiting, buffered: buf >= 0 ? Math.round(buf * 10) / 10 : null, host: host });
+                    } catch (_) {}
+                }
                 video.addEventListener('play', function() {
                     video.__miniccWasPlaying = true;
                     post({ type: 'frameReady', hasVideo: true, reason: 'play' });
+                    reportVideoNet(true, false);
                     logEv('play', 'mode=' + (video.webkitPresentationMode || 'inline'));
                 }, { passive: true });
                 video.addEventListener('playing', function() {
                     video.__miniccWasPlaying = true;
+                    reportVideoNet(true, false);
+                }, { passive: true });
+                video.addEventListener('waiting', function() {
+                    if (!video.paused && !video.ended) {
+                        reportVideoNet(true, true);
+                    }
+                }, { passive: true });
+                video.addEventListener('stalled', function() {
+                    if (!video.paused && !video.ended) {
+                        reportVideoNet(true, true);
+                    }
                 }, { passive: true });
                 video.addEventListener('pause', function() {
                     if (video.webkitPresentationMode === 'inline') {
                         video.__miniccWasPlaying = false;
                     }
+                    reportVideoNet(false, false);
                     logEv('pause', 'mode=' + (video.webkitPresentationMode || 'inline'));
                 }, { passive: true });
                 video.addEventListener('ended', function() {
                     video.__miniccWasPlaying = false;
+                    reportVideoNet(false, false);
                 }, { passive: true });
                 video.addEventListener('webkitpresentationmodechanged', function() {
                     try {
@@ -616,6 +861,76 @@ final class WebController: ObservableObject {
     @Published var canGoForward = false
     @Published var detectedMediaURLs: [String] = []
     @Published var currentMode: AdBlockMode = .light
+    // v0.2.15: Trạng thái tải & HTTP cho thanh 2pt, chấm màu URL và popover Chẩn đoán nhanh
+    @Published var loadProgress: Double = 0
+    @Published var isLoadingPage: Bool = false
+    @Published var lastHTTPStatus: Int? = nil
+    @Published var lastErrorText: String? = nil
+    @Published var lastLoadDuration: Double? = nil
+    @Published var redirectChain: [String] = []
+    @Published var lastVideoWaiting: Bool = false
+    @Published var lastVideoBuffered: Double? = nil
+    @Published var isVideoPlaying: Bool = false
+    @Published var lastVideoHost: String = ""
+    var lastNavStartAt: Date? = nil
+    var onStatusToast: ((String, Bool) -> Void)?
+    private var lastDiagnoseAt: [String: Date] = [:]
+
+    func resetNavigationTelemetry() {
+        lastHTTPStatus = nil
+        lastErrorText = nil
+        redirectChain = []
+        lastLoadDuration = nil
+        lastNavStartAt = Date()
+    }
+
+    func diagnoseVideoLatency(completion: @escaping (String) -> Void) {
+        let host = lastVideoHost.isEmpty ? (webView?.url?.host ?? "") : lastVideoHost
+        guard !host.isEmpty, let url = URL(string: "https://\(host)/") else {
+            completion("Không có host để đo")
+            return
+        }
+        if let last = lastDiagnoseAt[host], Date().timeIntervalSince(last) < 5.0 {
+            completion("Vui lòng chờ 5s giữa các lần đo")
+            return
+        }
+        lastDiagnoseAt[host] = Date()
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3.0)
+        req.httpMethod = "GET"
+        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        let delegate = LatencyMetricsDelegate()
+        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        let start = Date()
+        session.dataTask(with: req) { _, resp, err in
+            defer { session.finishTasksAndInvalidate() }
+            let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
+            let code = (resp as? HTTPURLResponse)?.statusCode
+            var result: String
+            if let nsErr = err as NSError? {
+                result = "Không đo được (lỗi \(nsErr.code))"
+            } else if let tx = delegate.metrics?.transactionMetrics.last,
+                      let reqStart = tx.requestStartDate,
+                      let respStart = tx.responseStartDate {
+                let ttfb = max(0, Int(respStart.timeIntervalSince(reqStart) * 1000))
+                if let c = code, c == 403 || c == 405 {
+                    result = "Bị chặn (\(c)) · \(ttfb) ms"
+                } else if let connStart = tx.connectStartDate, let connEnd = tx.connectEndDate {
+                    let conn = max(0, Int(connEnd.timeIntervalSince(connStart) * 1000))
+                    result = "TTFB \(ttfb)ms · Conn \(conn)ms"
+                } else {
+                    result = "TTFB \(ttfb)ms"
+                }
+            } else if let c = code, c == 403 || c == 405 {
+                result = "Bị chặn (\(c)) · \(elapsedMs)ms"
+            } else {
+                result = "Phản hồi ~\(elapsedMs)ms"
+            }
+            DispatchQueue.main.async {
+                completion(result)
+            }
+        }.resume()
+    }
 
     /// CHỈ cập nhật @Published khi giá trị thực sự thay đổi và luôn chạy async để cắt đứt vòng lặp render SwiftUI.
     func attachIfNeeded(webView: WKWebView, tabID: UUID, mode: AdBlockMode) {
@@ -743,6 +1058,24 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
                         ctrl.canGoForward = wv.canGoForward
                     }
                 }
+            },
+            webView.observe(\.estimatedProgress, options: [.new]) { [weak self, weak webView] _, _ in
+                guard let self = self, let wv = webView else { return }
+                let p = wv.estimatedProgress
+                DispatchQueue.main.async {
+                    if let ctrl = self.controller, ctrl.activeTabID == self.tab.id, abs(ctrl.loadProgress - p) > 0.01 || p == 0 || p >= 1 {
+                        ctrl.loadProgress = p
+                    }
+                }
+            },
+            webView.observe(\.isLoading, options: [.new]) { [weak self, weak webView] _, _ in
+                guard let self = self, let wv = webView else { return }
+                let loading = wv.isLoading
+                DispatchQueue.main.async {
+                    if let ctrl = self.controller, ctrl.activeTabID == self.tab.id, ctrl.isLoadingPage != loading {
+                        ctrl.isLoadingPage = loading
+                    }
+                }
             }
         ]
     }
@@ -794,6 +1127,88 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         self.onBlockPopup = onBlockPopup
     }
 
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let ctrl = self.controller, ctrl.activeTabID == self.tab.id else { return }
+            ctrl.resetNavigationTelemetry()
+        }
+    }
+
+    func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        let target = webView.url?.host ?? webView.url?.absoluteString ?? ""
+        guard !target.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let ctrl = self.controller, ctrl.activeTabID == self.tab.id else { return }
+            if ctrl.redirectChain.last != target {
+                ctrl.redirectChain.append(target)
+                if ctrl.redirectChain.count > 6 { ctrl.redirectChain.removeFirst() }
+            }
+        }
+    }
+
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if navigationResponse.isForMainFrame, let http = navigationResponse.response as? HTTPURLResponse {
+            let code = http.statusCode
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, let ctrl = self.controller, ctrl.activeTabID == self.tab.id else { return }
+                ctrl.lastHTTPStatus = code
+                if code >= 400 {
+                    let msg: String
+                    switch code {
+                    case 403: msg = "HTTP 403 — Bị chặn truy cập"
+                    case 404: msg = "HTTP 404 — Không tìm thấy trang"
+                    case 429: msg = "HTTP 429 — Quá nhiều yêu cầu"
+                    case 502: msg = "HTTP 502 — Lỗi máy chủ"
+                    case 503: msg = "HTTP 503 — Máy chủ bảo trì"
+                    default: msg = "HTTP \(code)"
+                    }
+                    ctrl.onStatusToast?(msg, code >= 500)
+                }
+            }
+        }
+        decisionHandler(.allow)
+    }
+
+    private func handleNavigationError(_ error: Error) {
+        let nsErr = error as NSError
+        guard nsErr.code != NSURLErrorCancelled else { return }
+        let msg: String
+        let isSevere: Bool
+        switch nsErr.code {
+        case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed:
+            msg = "Lỗi DNS — thử bật 1.1.1.1"
+            isSevere = true
+        case NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost:
+            msg = "Mất kết nối mạng"
+            isSevere = true
+        case NSURLErrorTimedOut:
+            msg = "Quá thời gian chờ"
+            isSevere = false
+        case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateUntrusted,
+             NSURLErrorServerCertificateHasBadDate, NSURLErrorServerCertificateHasUnknownRoot:
+            msg = "Lỗi chứng chỉ SSL"
+            isSevere = true
+        default:
+            msg = "Không tải được (\(nsErr.code))"
+            isSevere = true
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let ctrl = self.controller, ctrl.activeTabID == self.tab.id else { return }
+            ctrl.lastErrorText = msg
+            ctrl.onStatusToast?(msg, isSevere)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        handleNavigationError(error)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        handleNavigationError(error)
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         if let pool = controller?.poolRef {
             pool.clearNavigationState(for: tab.id)
@@ -813,6 +1228,10 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
             let nextForward = webView.canGoForward
             if ctrl.canGoBack != nextBack { ctrl.canGoBack = nextBack }
             if ctrl.canGoForward != nextForward { ctrl.canGoForward = nextForward }
+            if let start = ctrl.lastNavStartAt {
+                ctrl.lastLoadDuration = Date().timeIntervalSince(start)
+                ctrl.lastNavStartAt = nil
+            }
             if bridge?.store?.showMediaFloatingButton == true {
                 ctrl.scanMedia()
             }
