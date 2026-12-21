@@ -14,6 +14,7 @@
 // - v0.2.12 (PiP Cleanup): Remove temporary `pipAudioSessionEnabled` A/B toggle from SettingsSheet.
 // - v0.2.13 (Basecore Picker Fix, Safety & UI Polish): Fix double `.fileImporter` bug via `UIDocumentPickerViewController` sheet; guard `addressText` while typing; add confirmations for Clear All / Basecore unlink / empty API key wipe; allow Back from blank home child; distinguish adopted Smart Back icon; bookmark toggle; stack toasts; pass `liveTabIDs`/`activePiPTabID` into dedup; flush state on background.
 // - v0.2.14 (PiP 2x, Standalone Parent Swipe & Media Sheet): Add 2-phase 1x/2x PiP speed Picker; enable swipeActions on standalone parent tabs in TabsSheet; open MediaListSheet from floating Media (N) button.
+// - v0.2.15 (Remove ×, Web Status UI, Network Pill & URL Close): Remove tab-row × button in TabsSheet; add flat 'Đóng' next to 'Đóng & Đã check' in URL contextMenu; add 2pt top progress bar on bottomBar, minimal URL status dot + popover, error/HTTP toast; add 3-phase ultra-compact NetworkOverlayPill + Chẩn đoán nhanh popover.
 
 import SwiftUI
 import WebKit
@@ -32,6 +33,7 @@ struct ContentView: View {
     @EnvironmentObject var store: BrowserStore
     @StateObject private var webController = WebController()
     @StateObject private var webPool = WebViewPool()
+    @StateObject private var networkMonitor = NetworkMonitor()
 
     @Environment(\.scenePhase) private var scenePhase
     @State private var addressText: String = ""
@@ -55,6 +57,10 @@ struct ContentView: View {
     @State private var groupPickerTabID: UUID?
     @State private var quickNotice: String?
     @State private var quickNoticeWorkItem: DispatchWorkItem?
+    @State private var statusToast: (message: String, isSevere: Bool)?
+    @State private var statusToastWorkItem: DispatchWorkItem?
+    @State private var showURLStatusSheet = false
+    @State private var showNetworkPopover = false
 
     private var activeTabIsHome: Bool {
         store.activeTab?.isHome ?? true
@@ -93,6 +99,32 @@ struct ContentView: View {
         }
         quickNoticeWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: work)
+    }
+
+    private func showStatusToast(_ message: String, isSevere: Bool) {
+        statusToastWorkItem?.cancel()
+        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+            statusToast = (message, isSevere)
+        }
+        let work = DispatchWorkItem {
+            withAnimation(.easeOut(duration: 0.2)) {
+                statusToast = nil
+            }
+        }
+        statusToastWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.2, execute: work)
+    }
+
+    private var urlStatusDotColor: Color {
+        if webController.isLoadingPage { return .blue }
+        if let err = webController.lastErrorText, !err.isEmpty {
+            return err.contains("Quá thời gian") ? .orange : .red
+        }
+        if let code = webController.lastHTTPStatus {
+            if code >= 500 { return .red }
+            if code >= 400 { return .orange }
+        }
+        return .green
     }
 
     private var activeChecked: CheckedEntry? {
@@ -235,6 +267,19 @@ struct ContentView: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
+                    // v0.2.15: Pill lưu lượng mạng siêu gọn (tách riêng View/ObservableObject để không redraw cả ContentView)
+                    if store.networkOverlayMode != .off && networkMonitor.isVisible {
+                        NetworkOverlayPillView(
+                            monitor: networkMonitor,
+                            controller: webController,
+                            onTap: { showNetworkPopover = true }
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                        .padding(.top, 8)
+                        .padding(.trailing, 10)
+                        .zIndex(25)
+                    }
+
                     // Giữ tính năng Media (N) cho tương lai v0.3 nhưng mặc định TẮT trong Cài đặt
                     if store.showMediaFloatingButton && !activeTabIsHome && !webController.detectedMediaURLs.isEmpty {
                         Button {
@@ -253,7 +298,19 @@ struct ContentView: View {
                     }
                 }
 
-                Divider()
+                ZStack(alignment: .leading) {
+                    Divider()
+                    if !activeTabIsHome && webController.isLoadingPage && webController.loadProgress > 0 && webController.loadProgress < 1 {
+                        GeometryReader { geo in
+                            Rectangle()
+                                .fill(Color.blue)
+                                .frame(width: max(8, geo.size.width * webController.loadProgress), height: 2)
+                                .animation(.easeOut(duration: 0.18), value: webController.loadProgress)
+                        }
+                        .frame(height: 2)
+                    }
+                }
+                .frame(height: 2)
                 bottomBar
             }
 
@@ -402,6 +459,23 @@ struct ContentView: View {
                 .padding(.top, 10)
                 .transition(.move(edge: .top).combined(with: .opacity))
                 .zIndex(48)
+            } else if let st = statusToast {
+                HStack(spacing: 8) {
+                    Image(systemName: st.isSevere ? "exclamationmark.triangle.fill" : "exclamationmark.circle.fill")
+                        .foregroundColor(st.isSevere ? .red : .orange)
+                    Text(st.message)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(.ultraThickMaterial)
+                .clipShape(Capsule())
+                .shadow(color: .black.opacity(0.18), radius: 12, y: 5)
+                .padding(.horizontal, 20)
+                .padding(.top, 10)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(52)
             } else if let notice = quickNotice {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.circle.fill")
@@ -429,6 +503,18 @@ struct ContentView: View {
             webPool.onPiPDiagnostic = { msg in
                 showQuickNotice(msg)
             }
+            webController.onStatusToast = { msg, isSevere in
+                showStatusToast(msg, isSevere: isSevere)
+            }
+            webPool.onVideoNetState = { tabID, playing, waiting, buffered, host in
+                guard tabID == store.activeTabID else { return }
+                webController.isVideoPlaying = playing
+                webController.lastVideoWaiting = waiting
+                webController.lastVideoBuffered = buffered
+                if !host.isEmpty { webController.lastVideoHost = host }
+                networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: playing)
+            }
+            networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: webController.isVideoPlaying)
         }
         .onChange(of: store.activeTabID) { _ in
             if !isURLEditing {
@@ -436,6 +522,15 @@ struct ContentView: View {
                 addressText = store.activeTab?.urlString ?? URLNormalizer.homeURL
             }
             webController.detectedMediaURLs = []
+            webController.lastHTTPStatus = nil
+            webController.lastErrorText = nil
+            webController.redirectChain = []
+            webController.lastLoadDuration = nil
+            webController.isVideoPlaying = false
+            webController.lastVideoWaiting = false
+            webController.lastVideoBuffered = nil
+            webController.lastVideoHost = ""
+            networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: false)
             clearBlockedPopups()
         }
         .onChange(of: scenePhase) { phase in
@@ -445,6 +540,9 @@ struct ContentView: View {
         }
         .onChange(of: store.autoPiPOnFullscreen) { enabled in
             webPool.syncAutoPiP(enabled: enabled)
+        }
+        .onChange(of: store.networkOverlayMode) { mode in
+            networkMonitor.update(mode: mode, isVideoPlaying: webController.isVideoPlaying)
         }
         .sheet(isPresented: Binding(
             get: { groupPickerTabID != nil },
@@ -477,6 +575,18 @@ struct ContentView: View {
                     store.pendingMediaURLs.append(contentsOf: webController.detectedMediaURLs)
                     showBasecore = true
                 }
+            )
+        }
+        .sheet(isPresented: $showURLStatusSheet) {
+            URLStatusSheet(
+                urlString: currentLiveURL(),
+                controller: webController
+            )
+        }
+        .sheet(isPresented: $showNetworkPopover) {
+            NetworkDiagnoseSheet(
+                monitor: networkMonitor,
+                controller: webController
             )
         }
         .sheet(isPresented: $showBackHistory) {
@@ -643,18 +753,34 @@ struct ContentView: View {
             }
             .frame(width: 34, height: 36)
 
-            URLTextField(
-                placeholder: "URL / tìm kiếm",
-                text: $addressText,
-                requestFocus: $focusBottomURL,
-                textAlignment: .center,
-                onEditingChanged: { editing in
-                    isURLEditing = editing
+            HStack(spacing: 4) {
+                if !activeTabIsHome {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        showURLStatusSheet = true
+                    } label: {
+                        Circle()
+                            .fill(urlStatusDotColor)
+                            .frame(width: 7, height: 7)
+                            .frame(width: 18, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
-            ) {
-                navigateActiveTab(to: addressText)
+                URLTextField(
+                    placeholder: "URL / tìm kiếm",
+                    text: $addressText,
+                    requestFocus: $focusBottomURL,
+                    textAlignment: .center,
+                    onEditingChanged: { editing in
+                        isURLEditing = editing
+                    }
+                ) {
+                    navigateActiveTab(to: addressText)
+                }
             }
-            .padding(.horizontal, 10)
+            .padding(.leading, activeTabIsHome ? 10 : 4)
+            .padding(.trailing, 10)
             .frame(height: 36)
             .background(Color(.secondarySystemBackground))
             .cornerRadius(11)
@@ -695,6 +821,11 @@ struct ContentView: View {
                             let fallback = store.activeTab?.domain ?? live
                             store.addBookmark(title: (title.isEmpty || title == "Đang tải…") ? fallback : title, urlString: live)
                             showQuickNotice("Đã thêm dấu trang")
+                        }
+                    }
+                    Button("Đóng", systemImage: "xmark.circle", role: .destructive) {
+                        if let tab = store.activeTab {
+                            store.closeTab(tab.id)
                         }
                     }
                     Button("Đóng & Đã check", systemImage: "checkmark.circle") {
@@ -1271,23 +1402,7 @@ struct TabsSheet: View {
                 .buttonStyle(.borderless)
             }
 
-            if !isChild {
-                Button {
-                    if childCount > 0 {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        confirmCloseParent = tab
-                    } else {
-                        stageDelete([tab.id])
-                    }
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundColor(.secondary.opacity(0.75))
-                        .font(.title3)
-                        .frame(width: 28, height: 30)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.borderless)
-            }
+            // v0.2.15: Đã bỏ nút × trên dòng tab (dùng vuốt trái để đóng tab lẻ/con, hoặc menu nhấn giữ cho nhóm có tab con).
         }
         .listRowInsets(EdgeInsets(top: 7, leading: 12, bottom: 7, trailing: 10))
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -1575,6 +1690,13 @@ struct SettingsSheet: View {
                     Picker("Tốc độ PiP", selection: $store.pipSpeed2x) {
                         Text("1x").tag(false)
                         Text("2x").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+
+                    Picker("Chỉ báo mạng", selection: $store.networkOverlayMode) {
+                        ForEach(NetworkOverlayMode.allCases) { mode in
+                            Text(mode.label).tag(mode)
+                        }
                     }
                     .pickerStyle(.segmented)
 
@@ -1947,5 +2069,226 @@ private struct MediaListSheet: View {
                 }
             }
         }
+    }
+}
+
+
+/// v0.2.15: Pill lưu lượng mạng siêu gọn (tách View riêng để chỉ redraw pill, không kéo theo ContentView).
+struct NetworkOverlayPillView: View {
+    @ObservedObject var monitor: NetworkMonitor
+    @ObservedObject var controller: WebController
+    let onTap: () -> Void
+
+    private var statusColor: Color {
+        if controller.lastVideoWaiting {
+            return monitor.downBytesPerSec < 1024 ? .red : .orange
+        }
+        if let err = controller.lastErrorText, !err.isEmpty {
+            return .red
+        }
+        return .green
+    }
+
+    private var statusTag: (String, Color)? {
+        if controller.lastVideoWaiting {
+            return monitor.downBytesPerSec < 1024 ? ("Mạng treo", .red) : ("CDN chậm?", .orange)
+        }
+        return nil
+    }
+
+    var body: some View {
+        Button(action: {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            onTap()
+        }) {
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 5, height: 5)
+                    Text("↓ \(NetworkMonitor.formatSpeed(monitor.downBytesPerSec))")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.primary)
+                }
+                HStack(spacing: 4) {
+                    if let dur = controller.lastLoadDuration {
+                        Text(String(format: "%.1fs", dur))
+                            .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    } else if controller.isLoadingPage {
+                        Text("…")
+                            .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                    if let tag = statusTag {
+                        Text(tag.0)
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundColor(tag.1)
+                    }
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(.ultraThinMaterial)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
+            .shadow(color: .black.opacity(0.14), radius: 5, y: 2)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// v0.2.15: Sheet chi tiết trạng thái URL khi nhấn chấm màu trong ô URL.
+struct URLStatusSheet: View {
+    let urlString: String
+    @ObservedObject var controller: WebController
+    @Environment(\.dismiss) private var dismiss
+
+    private var statusText: String {
+        if controller.isLoadingPage { return "Đang tải…" }
+        if let err = controller.lastErrorText, !err.isEmpty { return err }
+        if let code = controller.lastHTTPStatus { return "HTTP \(code)" }
+        return "Bình thường"
+    }
+
+    var body: some View {
+        NavigationView {
+            List {
+                Section("Trang hiện tại") {
+                    Text(urlString)
+                        .font(.system(size: 12, design: .monospaced))
+                        .textSelection(.enabled)
+                    HStack {
+                        Text("Trạng thái")
+                        Spacer()
+                        Text(statusText)
+                            .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                            .foregroundColor((controller.lastErrorText != nil || (controller.lastHTTPStatus ?? 200) >= 400) ? .orange : .green)
+                    }
+                    if let dur = controller.lastLoadDuration {
+                        HStack {
+                            Text("Thời gian tải")
+                            Spacer()
+                            Text(String(format: "%.2fs", dur))
+                                .font(.system(size: 13, design: .monospaced))
+                        }
+                    }
+                }
+                if !controller.redirectChain.isEmpty {
+                    Section("Chuỗi chuyển hướng") {
+                        ForEach(Array(controller.redirectChain.enumerated()), id: \.offset) { idx, item in
+                            Text("\(idx + 1). \(item)")
+                                .font(.system(size: 12, design: .monospaced))
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Trạng thái URL")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Đóng") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+}
+
+/// v0.2.15: Popover Chẩn đoán nhanh khi bấm vào pill lưu lượng mạng.
+struct NetworkDiagnoseSheet: View {
+    @ObservedObject var monitor: NetworkMonitor
+    @ObservedObject var controller: WebController
+    @Environment(\.dismiss) private var dismiss
+    @State private var diagnoseText: String?
+    @State private var isDiagnosing = false
+
+    private var videoSummary: String {
+        if !controller.isVideoPlaying { return "Không phát" }
+        let buf = controller.lastVideoBuffered.map { String(format: "%.1fs", $0) } ?? "—"
+        return controller.lastVideoWaiting ? "Waiting · Đệm \(buf)" : "Playing · Đệm \(buf)"
+    }
+
+    var body: some View {
+        NavigationView {
+            List {
+                Section {
+                    HStack {
+                        Text("Đường mạng")
+                        Spacer()
+                        Text(monitor.pathLabel)
+                            .font(.system(size: 13, design: .monospaced))
+                    }
+                    HStack {
+                        Text("Tải xuống / Tải lên")
+                        Spacer()
+                        Text("↓ \(NetworkMonitor.formatSpeed(monitor.downBytesPerSec))  ↑ \(NetworkMonitor.formatSpeed(monitor.upBytesPerSec))")
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    }
+                    HStack {
+                        Text("Counter en0")
+                        Spacer()
+                        Text(monitor.en0HasData ? "OK (+\(NetworkMonitor.formatSpeed(Double(monitor.lastEn0Delta) / 1.5)))" : "0 (chưa có)")
+                            .font(.system(size: 12, design: .monospaced))
+                    }
+                    HStack {
+                        Text("Counter pdp_ip0")
+                        Spacer()
+                        Text(monitor.pdpHasData ? "OK (+\(NetworkMonitor.formatSpeed(Double(monitor.lastPdpDelta) / 1.5)))" : "0 (không active)")
+                            .font(.system(size: 12, design: .monospaced))
+                    }
+                    if let dur = controller.lastLoadDuration {
+                        HStack {
+                            Text("Thời gian tải trang")
+                            Spacer()
+                            Text(String(format: "%.2fs", dur))
+                                .font(.system(size: 12, design: .monospaced))
+                        }
+                    }
+                    HStack {
+                        Text("Video hiện tại")
+                        Spacer()
+                        Text(videoSummary)
+                            .font(.system(size: 12, design: .monospaced))
+                    }
+                }
+                if controller.lastVideoWaiting {
+                    Section {
+                        Button {
+                            guard !isDiagnosing else { return }
+                            isDiagnosing = true
+                            diagnoseText = nil
+                            controller.diagnoseVideoLatency { text in
+                                diagnoseText = text
+                                isDiagnosing = false
+                            }
+                        } label: {
+                            HStack {
+                                Spacer()
+                                Text(isDiagnosing ? "Đang đo…" : "Bắn 1 lần đo độ trễ (on-demand)")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                            }
+                        }
+                        if let res = diagnoseText {
+                            Text(res)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Chẩn đoán nhanh")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Đóng") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
     }
 }
