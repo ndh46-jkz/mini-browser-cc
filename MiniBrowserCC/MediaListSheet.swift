@@ -1,0 +1,84 @@
+// MediaListSheet.swift — MiniCC v0.3.0 (extracted from ContentView.swift)
+import SwiftUI
+
+struct MediaListSheet: View {
+    let urls: [String]
+    var onCopy: (String) -> Void
+    var onBlockPattern: (String) -> Void
+    var onOpenBasecore: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private func hostLabel(for urlString: String) -> String {
+        URL(string: urlString)?.host ?? "stream"
+    }
+
+    var body: some View {
+        NavigationView {
+            List {
+                if urls.isEmpty {
+                    Text("Chưa bắt được URL stream nào trên trang hiện tại.")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(Array(urls.enumerated()), id: \.offset) { _, urlString in
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(hostLabel(for: urlString))
+                                    .font(.caption.bold())
+                                    .foregroundColor(.blue)
+                                Text(urlString)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.primary)
+                                    .textSelection(.enabled)
+                                    .lineLimit(4)
+                            }
+                            Spacer(minLength: 4)
+                            Button {
+                                UIPasteboard.general.string = urlString
+                                onCopy("Đã copy link stream")
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.subheadline)
+                                    .frame(width: 30, height: 30)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+                            Button(role: .destructive) {
+                                onBlockPattern(urlString)
+                            } label: {
+                                Image(systemName: "hand.raised.slash")
+                                    .font(.subheadline)
+                                    .frame(width: 30, height: 30)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Media (\(urls.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItemGroup(placement: .navigationBarLeading) {
+                    if !urls.isEmpty {
+                        Button("Copy hết") {
+                            UIPasteboard.general.string = urls.joined(separator: "\n")
+                            onCopy("Đã copy \(urls.count) link")
+                        }
+                    }
+                    Button("Basecore") {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                            onOpenBasecore()
+                        }
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Đóng") { dismiss() }
+                }
+            }
+        }
+    }
+}
