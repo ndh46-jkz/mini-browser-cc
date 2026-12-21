@@ -1,6 +1,7 @@
-// SettingsSheet.swift — MiniCC v0.3.0 (extracted from ContentView.swift)
+// SettingsSheet.swift — MiniCC v0.3.1
 import SwiftUI
 import UniformTypeIdentifiers
+import WebKit
 
 struct SettingsSheet: View {
     @ObservedObject var store: BrowserStore
@@ -23,6 +24,7 @@ struct SettingsSheet: View {
     @State private var activePicker: ActivePicker?
     @State private var basecoreStatusMsg = ""
     @State private var showClearAllConfirm = false
+    @State private var showClearWebDataConfirm = false
     @State private var showUnlinkBasecoreConfirm = false
     @State private var showClearKeysConfirm = false
 
@@ -143,7 +145,7 @@ struct SettingsSheet: View {
                         .foregroundColor(.secondary)
 
                     Toggle("Tự chuyển PiP khi vào toàn màn hình", isOn: $store.autoPiPOnFullscreen)
-                    Text("Mặc định tắt. Hỗ trợ cả iframe; kết quả thử nghiệm được ghi vào nhật ký chẩn đoán PiP.")
+                    Text("Mặc định tắt. Hỗ trợ cả iframe.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
 
@@ -167,12 +169,6 @@ struct SettingsSheet: View {
                                 trigger()
                             }
                         }
-                    }
-
-                    NavigationLink {
-                        PiPLogView()
-                    } label: {
-                        Label("Nhật ký chẩn đoán PiP", systemImage: "ladybug")
                     }
                 }
 
@@ -234,6 +230,9 @@ struct SettingsSheet: View {
                 }
 
                 Section {
+                    Button("Xóa cache & dữ liệu web", role: .destructive) {
+                        showClearWebDataConfirm = true
+                    }
                     Button("Xóa toàn bộ tab & Đã check", role: .destructive) {
                         showClearAllConfirm = true
                     }
@@ -276,6 +275,19 @@ struct SettingsSheet: View {
                         }
                     }
                 }
+            }
+            .confirmationDialog("Xóa sạch cache & dữ liệu web?", isPresented: $showClearWebDataConfirm, titleVisibility: .visible) {
+                Button("Xóa toàn bộ dữ liệu web", role: .destructive) {
+                    let types = WKWebsiteDataStore.allWebsiteDataTypes()
+                    WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast) {
+                        DispatchQueue.main.async {
+                            statusMsg = "Đã xóa cache, cookie & phiên đăng nhập (giữ nguyên URL và danh sách chặn)."
+                        }
+                    }
+                }
+                Button("Hủy", role: .cancel) {}
+            } message: {
+                Text("Xóa toàn bộ cache, cookie, bộ nhớ trang và phiên đăng nhập. Các URL/tab hiện có và danh sách chặn vẫn được giữ nguyên.")
             }
             .confirmationDialog("Xóa toàn bộ dữ liệu?", isPresented: $showClearAllConfirm, titleVisibility: .visible) {
                 Button("Xóa toàn bộ", role: .destructive) {
@@ -363,54 +375,6 @@ private struct CheckedListView: View {
     }
 }
 
-
-private struct PiPLogView: View {
-    @ObservedObject private var logger = PiPLogger.shared
-    @State private var copiedNotice = false
-
-    var body: some View {
-        List {
-            Section {
-                Text("Chỉ ghi sự kiện kỹ thuật & mã tab ẩn danh (tab#XXXX). Không ghi URL, tên miền hay tiêu đề web.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-            Section("Sự kiện gần nhất (\(logger.entries.count))") {
-                if logger.entries.isEmpty {
-                    Text("Chưa có sự kiện PiP nào.")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                } else {
-                    ForEach(Array(logger.entries.reversed().enumerated()), id: \.offset) { _, line in
-                        Text(line)
-                            .font(.system(size: 11, design: .monospaced))
-                            .textSelection(.enabled)
-                            .padding(.vertical, 1)
-                    }
-                }
-            }
-        }
-        .listStyle(.insetGrouped)
-        .navigationTitle("Log PiP")
-        .toolbar {
-            ToolbarItemGroup(placement: .navigationBarTrailing) {
-                Button("Xóa", role: .destructive) {
-                    logger.clear()
-                    copiedNotice = false
-                }
-                .disabled(logger.entries.isEmpty)
-
-                Button {
-                    UIPasteboard.general.string = logger.exportText()
-                    copiedNotice = true
-                } label: {
-                    Image(systemName: copiedNotice ? "checkmark" : "doc.on.doc")
-                }
-            }
-        }
-    }
-}
-
 extension View {
     @ViewBuilder
     func compactSectionSpacing() -> some View {
@@ -421,7 +385,6 @@ extension View {
         }
     }
 }
-
 
 /// UIKit document picker wrapper (tránh lỗi SwiftUI bỏ qua .fileImporter thứ 2 trên cùng Form).
 private struct DocumentPickerSheet: UIViewControllerRepresentable {
