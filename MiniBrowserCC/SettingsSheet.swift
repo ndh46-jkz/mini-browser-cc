@@ -1,4 +1,4 @@
-// SettingsSheet.swift — MiniCC v0.3.1
+// SettingsSheet.swift — MiniCC v0.3.5
 import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
@@ -161,15 +161,6 @@ struct SettingsSheet: View {
                         }
                     }
                     .pickerStyle(.segmented)
-
-                    if let trigger = onTriggerPiP {
-                        Button("Thử bật PiP cho tab hiện tại") {
-                            dismiss()
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                                trigger()
-                            }
-                        }
-                    }
                 }
 
                 Section("Đã check & cảnh báo trùng") {
