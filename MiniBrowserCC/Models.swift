@@ -17,6 +17,7 @@
 // - v0.2.13 (Audit Polish & Safety): Forward `liveTabIDs`/`activePiPTabID` into `openNewTab`/`openChildTab`; add `flushSaveState()`; guard `homeURL` in `updateBookmark`; coerce URLs in `importURLsFromText`; unify group copy.
 // - v0.2.14 (PiP 2x Toggle): Add optional `pipSpeed2x: Bool?` (default false) to `Snapshot` and `BrowserStore` for 1x/2x PiP playback speed.
 // - v0.2.15 (Network Overlay Mode): Add optional `networkOverlayMode: NetworkOverlayMode?` (off / always / video, default .off).
+// - v0.2.16 (Local Blacklist & Block-Domain Toggle): Add optional `showBlockDomainMenu: Bool?`, `blockedAdDomains: [String]?`, and `blockedMediaPatterns: [String]?` (strictly local, default OFF / empty).
 
 import Foundation
 import SwiftUI
@@ -332,6 +333,18 @@ final class BrowserStore: ObservableObject {
     }
     /// v0.2.15: Công tắc 3 pha cho pill lưu lượng mạng (mặc định tắt).
     @Published var networkOverlayMode: NetworkOverlayMode = .off {
+        didSet { saveState() }
+    }
+    /// v0.2.16: Công tắc bật/tắt nút "Chặn tên miền này" trong menu nhấn giữ link (mặc định TẮT để tránh bấm nhầm).
+    @Published var showBlockDomainMenu: Bool = false {
+        didSet { saveState() }
+    }
+    /// v0.2.16: Danh sách tên miền banner bị ẩn cục bộ trên máy (CSS `a[href*="..."]`).
+    @Published var blockedAdDomains: [String] = [] {
+        didSet { saveState() }
+    }
+    /// v0.2.16: Danh sách mẫu đường dẫn media rác cục bộ trên máy (lọc `scanMedia()` & ẩn/dừng `<video>`).
+    @Published var blockedMediaPatterns: [String] = [] {
         didSet { saveState() }
     }
     @Published var closedHistoryCount: Int = 0
@@ -1202,6 +1215,9 @@ final class BrowserStore: ObservableObject {
         var autoPiPOnFullscreen: Bool?
         var pipSpeed2x: Bool?
         var networkOverlayMode: NetworkOverlayMode?
+        var showBlockDomainMenu: Bool?
+        var blockedAdDomains: [String]?
+        var blockedMediaPatterns: [String]?
     }
 
     /// Ghi JSON nền có debounce để đóng/sửa tab không bị khựng trên luồng chính.
@@ -1219,7 +1235,10 @@ final class BrowserStore: ObservableObject {
             closeTabJumpMode: closeTabJumpMode,
             autoPiPOnFullscreen: autoPiPOnFullscreen,
             pipSpeed2x: pipSpeed2x,
-            networkOverlayMode: networkOverlayMode
+            networkOverlayMode: networkOverlayMode,
+            showBlockDomainMenu: showBlockDomainMenu,
+            blockedAdDomains: blockedAdDomains,
+            blockedMediaPatterns: blockedMediaPatterns
         )
         let targetURL = stateURL
         pendingSaveWork?.cancel()
@@ -1250,7 +1269,10 @@ final class BrowserStore: ObservableObject {
             closeTabJumpMode: closeTabJumpMode,
             autoPiPOnFullscreen: autoPiPOnFullscreen,
             pipSpeed2x: pipSpeed2x,
-            networkOverlayMode: networkOverlayMode
+            networkOverlayMode: networkOverlayMode,
+            showBlockDomainMenu: showBlockDomainMenu,
+            blockedAdDomains: blockedAdDomains,
+            blockedMediaPatterns: blockedMediaPatterns
         )
         let targetURL = stateURL
         saveQueue.sync {
@@ -1278,5 +1300,129 @@ final class BrowserStore: ObservableObject {
         autoPiPOnFullscreen = snap.autoPiPOnFullscreen ?? false
         pipSpeed2x = snap.pipSpeed2x ?? false
         networkOverlayMode = snap.networkOverlayMode ?? .off
+        showBlockDomainMenu = snap.showBlockDomainMenu ?? false
+        blockedAdDomains = snap.blockedAdDomains ?? []
+        blockedMediaPatterns = snap.blockedMediaPatterns ?? []
+    }
+
+    // MARK: - v0.2.16 Local Custom Blacklist (Domain & Media Path)
+
+    static func normalizeAdDomain(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return "" }
+        var host = trimmed
+        if let url = URL(string: trimmed), let h = url.host?.lowercased(), !h.isEmpty {
+            host = h
+        } else if let url = URL(string: "https://\(trimmed)"), let h = url.host?.lowercased(), !h.isEmpty {
+            host = h
+        } else {
+            host = host.split(separator: "/").first.map(String.init) ?? host
+            host = host.split(separator: "?").first.map(String.init) ?? host
+            host = host.split(separator: ":").first.map(String.init) ?? host
+        }
+        if host.hasPrefix("www.") {
+            host = String(host.dropFirst(4))
+        }
+        let parts = host.split(separator: ".")
+        guard parts.count >= 2 else { return host }
+        if parts.count >= 3 {
+            let lastTwo = "\(parts[parts.count - 2]).\(parts[parts.count - 1])"
+            let multiPartTLDs: Set<String> = ["com.vn", "net.vn", "org.vn", "edu.vn", "gov.vn", "co.uk", "com.au"]
+            if multiPartTLDs.contains(lastTwo) {
+                return parts.suffix(3).joined(separator: ".")
+            }
+        }
+        return parts.suffix(2).joined(separator: ".")
+    }
+
+    @discardableResult
+    func addBlockedAdDomain(_ raw: String) -> String? {
+        let normalized = Self.normalizeAdDomain(raw)
+        guard !normalized.isEmpty, normalized.contains(".") else { return nil }
+        if blockedAdDomains.contains(normalized) { return nil }
+        blockedAdDomains.append(normalized)
+        return normalized
+    }
+
+    func removeBlockedAdDomain(_ domain: String) {
+        blockedAdDomains.removeAll { $0 == domain }
+    }
+
+    @discardableResult
+    func addBlockedMediaPattern(_ raw: String) -> Bool {
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return false }
+        if blockedMediaPatterns.contains(normalized) { return false }
+        blockedMediaPatterns.append(normalized)
+        return true
+    }
+
+    func removeBlockedMediaPattern(_ pattern: String) {
+        blockedMediaPatterns.removeAll { $0 == pattern }
+    }
+
+    func isBlockedMediaURL(_ urlString: String) -> Bool {
+        guard !blockedMediaPatterns.isEmpty else { return false }
+        let lower = urlString.lowercased()
+        return blockedMediaPatterns.contains { !($0.isEmpty) && lower.contains($0) }
+    }
+
+    /// Sinh JS cục bộ nhẹ để ẩn banner theo danh sách domain người dùng chặn và dừng/ẩn video banner khớp mẫu đường dẫn.
+    func buildCustomCosmeticScript() -> String {
+        let domData = (try? JSONEncoder().encode(blockedAdDomains)) ?? Data("[]".utf8)
+        let domJSON = String(data: domData, encoding: .utf8) ?? "[]"
+        let medData = (try? JSONEncoder().encode(blockedMediaPatterns)) ?? Data("[]".utf8)
+        let medJSON = String(data: medData, encoding: .utf8) ?? "[]"
+        return """
+        (function() {
+            var domains = \(domJSON);
+            var patterns = \(medJSON);
+            var styleId = 'minicc-custom-adblock';
+            var existing = document.getElementById(styleId);
+            if (!domains.length) {
+                if (existing) existing.remove();
+            } else {
+                var css = domains.map(function(d) {
+                    var safe = d.replace(/["\\\\]/g, '');
+                    return 'a[href*="' + safe + '"] { display: none !important; }';
+                }).join('\\n');
+                if (!existing) {
+                    existing = document.createElement('style');
+                    existing.id = styleId;
+                    (document.head || document.documentElement).appendChild(existing);
+                }
+                if (existing.textContent !== css) existing.textContent = css;
+            }
+            if (patterns.length) {
+                try {
+                    document.querySelectorAll('video').forEach(function(v) {
+                        var s = ((v.currentSrc || v.src || '') + '').toLowerCase();
+                        var match = s && patterns.some(function(p) { return p && s.indexOf(p) !== -1; });
+                        if (!match) {
+                            var srcs = v.querySelectorAll('source');
+                            for (var i = 0; i < srcs.length; i++) {
+                                var cs = ((srcs[i].src || '') + '').toLowerCase();
+                                if (cs && patterns.some(function(p) { return p && cs.indexOf(p) !== -1; })) {
+                                    match = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (match) {
+                            try { v.pause(); } catch (_) {}
+                            v.style.setProperty('display', 'none', 'important');
+                            var p = v.parentElement;
+                            if (p && p.children && p.children.length <= 2 && p.tagName !== 'BODY' && p.tagName !== 'MAIN') {
+                                var rect = p.getBoundingClientRect ? p.getBoundingClientRect() : { height: 0 };
+                                if (rect.height > 0 && rect.height <= 260) {
+                                    p.style.setProperty('display', 'none', 'important');
+                                }
+                            }
+                        }
+                    });
+                } catch (_) {}
+            }
+        })();
+        """
     }
 }
