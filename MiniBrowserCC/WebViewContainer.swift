@@ -1346,7 +1346,12 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
             "www.facebook.com",
             "m.facebook.com",
             "web.facebook.com",
-            "graph.facebook.com"
+            "graph.facebook.com",
+            "x.com",
+            "api.x.com",
+            "accounts.x.com",
+            "twitter.com",
+            "api.twitter.com"
         ]
         return allowedHosts.contains { host == $0 || host.hasSuffix("." + $0) }
     }
@@ -1362,6 +1367,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
 
         if Self.isOAuthPopupURL(url) {
             let popup = WKWebView(frame: .zero, configuration: configuration)
+            popup.customUserAgent = webView.customUserAgent
             popup.uiDelegate = self
             DispatchQueue.main.async { [weak self] in
                 self?.controller?.onAuthPopup?(popup)
