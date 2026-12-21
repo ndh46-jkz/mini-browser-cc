@@ -16,10 +16,28 @@
 // - v0.2.12 (Cleanup): Remove unused `elementFullscreenEnabled` field (existing saved JSON keys are safely ignored by JSONDecoder).
 // - v0.2.13 (Audit Polish & Safety): Forward `liveTabIDs`/`activePiPTabID` into `openNewTab`/`openChildTab`; add `flushSaveState()`; guard `homeURL` in `updateBookmark`; coerce URLs in `importURLsFromText`; unify group copy.
 // - v0.2.14 (PiP 2x Toggle): Add optional `pipSpeed2x: Bool?` (default false) to `Snapshot` and `BrowserStore` for 1x/2x PiP playback speed.
+// - v0.2.15 (Network Overlay Mode): Add optional `networkOverlayMode: NetworkOverlayMode?` (off / always / video, default .off).
 
 import Foundation
 import SwiftUI
 import CryptoKit
+
+/// v0.2.15: Công tắc 3 pha cho pill lưu lượng mạng (A/B test: Tắt / Luôn bật / Khi xem video).
+enum NetworkOverlayMode: String, CaseIterable, Codable, Identifiable {
+    case off
+    case always
+    case video
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .off: return "Tắt"
+        case .always: return "Luôn bật"
+        case .video: return "Khi xem video"
+        }
+    }
+}
 
 enum AdBlockMode: String, CaseIterable, Codable, Identifiable {
     case off = "Tắt"
@@ -310,6 +328,10 @@ final class BrowserStore: ObservableObject {
     }
     /// v0.2.14: Công tắc 2 pha tốc độ PiP (false = 1x, true = 2x).
     @Published var pipSpeed2x: Bool = false {
+        didSet { saveState() }
+    }
+    /// v0.2.15: Công tắc 3 pha cho pill lưu lượng mạng (mặc định tắt).
+    @Published var networkOverlayMode: NetworkOverlayMode = .off {
         didSet { saveState() }
     }
     @Published var closedHistoryCount: Int = 0
@@ -1179,6 +1201,7 @@ final class BrowserStore: ObservableObject {
         var closeTabJumpMode: CloseTabJumpMode?
         var autoPiPOnFullscreen: Bool?
         var pipSpeed2x: Bool?
+        var networkOverlayMode: NetworkOverlayMode?
     }
 
     /// Ghi JSON nền có debounce để đóng/sửa tab không bị khựng trên luồng chính.
@@ -1195,7 +1218,8 @@ final class BrowserStore: ObservableObject {
             trackClosedHistory: trackClosedHistory,
             closeTabJumpMode: closeTabJumpMode,
             autoPiPOnFullscreen: autoPiPOnFullscreen,
-            pipSpeed2x: pipSpeed2x
+            pipSpeed2x: pipSpeed2x,
+            networkOverlayMode: networkOverlayMode
         )
         let targetURL = stateURL
         pendingSaveWork?.cancel()
@@ -1225,7 +1249,8 @@ final class BrowserStore: ObservableObject {
             trackClosedHistory: trackClosedHistory,
             closeTabJumpMode: closeTabJumpMode,
             autoPiPOnFullscreen: autoPiPOnFullscreen,
-            pipSpeed2x: pipSpeed2x
+            pipSpeed2x: pipSpeed2x,
+            networkOverlayMode: networkOverlayMode
         )
         let targetURL = stateURL
         saveQueue.sync {
@@ -1252,5 +1277,6 @@ final class BrowserStore: ObservableObject {
         closeTabJumpMode = snap.closeTabJumpMode ?? .recent
         autoPiPOnFullscreen = snap.autoPiPOnFullscreen ?? false
         pipSpeed2x = snap.pipSpeed2x ?? false
+        networkOverlayMode = snap.networkOverlayMode ?? .off
     }
 }
