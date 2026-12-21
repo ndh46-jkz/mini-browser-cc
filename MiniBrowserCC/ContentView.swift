@@ -66,6 +66,11 @@ struct ContentView: View {
     @State private var showURLStatusSheet = false
     @State private var showNetworkPopover = false
 
+    private var activeTabIsParentWithChildren: Bool {
+        guard let active = store.activeTab, active.groupRootID == nil else { return false }
+        return !store.childTabs(of: active.id).isEmpty
+    }
+
     private var activeTabIsHome: Bool {
         store.activeTab?.isHome ?? true
     }
@@ -845,6 +850,13 @@ struct ContentView: View {
             .frame(height: 36)
             .background(Color(.secondarySystemBackground))
             .cornerRadius(11)
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(
+                        activeTabIsParentWithChildren ? Color.primary.opacity(0.28) : Color.clear,
+                        lineWidth: 1
+                    )
+            )
             .contextMenu {
                 Button("Dán & mở", systemImage: "doc.on.clipboard") {
                     if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
