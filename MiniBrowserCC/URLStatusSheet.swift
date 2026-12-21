@@ -1,11 +1,15 @@
-// URLStatusSheet.swift — MiniCC v0.3.0 (extracted from ContentView.swift)
+// URLStatusSheet.swift — MiniCC v0.3.1
 import SwiftUI
+import WebKit
 
-/// v0.2.15: Sheet chi tiết trạng thái URL khi nhấn chấm màu trong ô URL.
+/// Sheet chi tiết trạng thái URL khi nhấn chấm màu trong ô URL.
+/// v0.3.1: Thêm tải lại bỏ cache (`reloadFromOrigin`) và gộp đo độ trễ on-demand.
 struct URLStatusSheet: View {
     let urlString: String
     @ObservedObject var controller: WebController
     @Environment(\.dismiss) private var dismiss
+    @State private var latencyText: String? = nil
+    @State private var isMeasuring = false
 
     private var statusText: String {
         if controller.isLoadingPage { return "Đang tải…" }
@@ -35,6 +39,35 @@ struct URLStatusSheet: View {
                             Text(String(format: "%.2fs", dur))
                                 .font(.system(size: 13, design: .monospaced))
                         }
+                    }
+                }
+                Section("Thao tác") {
+                    Button {
+                        controller.webView?.reloadFromOrigin()
+                        dismiss()
+                    } label: {
+                        Label("Tải lại bỏ cache", systemImage: "arrow.clockwise.circle")
+                    }
+                    Button {
+                        guard !isMeasuring else { return }
+                        isMeasuring = true
+                        controller.diagnoseVideoLatency { text in
+                            latencyText = text
+                            isMeasuring = false
+                        }
+                    } label: {
+                        HStack {
+                            Label("Đo độ trễ", systemImage: "speedometer")
+                            Spacer()
+                            if isMeasuring {
+                                ProgressView()
+                            }
+                        }
+                    }
+                    if let latencyText {
+                        Text(latencyText)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(.secondary)
                     }
                 }
                 if !controller.redirectChain.isEmpty {
