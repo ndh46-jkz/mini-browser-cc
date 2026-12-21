@@ -22,7 +22,7 @@ jobs:
         run: |
           curl -sSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o xcodegen.zip
           unzip -q xcodegen.zip
-          mv xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+          sudo ./xcodegen/install.sh
           rm -rf xcodegen xcodegen.zip
 
       - name: Generate Xcode project
