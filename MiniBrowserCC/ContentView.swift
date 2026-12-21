@@ -15,6 +15,7 @@
 // - v0.2.13 (Basecore Picker Fix, Safety & UI Polish): Fix double `.fileImporter` bug via `UIDocumentPickerViewController` sheet; guard `addressText` while typing; add confirmations for Clear All / Basecore unlink / empty API key wipe; allow Back from blank home child; distinguish adopted Smart Back icon; bookmark toggle; stack toasts; pass `liveTabIDs`/`activePiPTabID` into dedup; flush state on background.
 // - v0.2.14 (PiP 2x, Standalone Parent Swipe & Media Sheet): Add 2-phase 1x/2x PiP speed Picker; enable swipeActions on standalone parent tabs in TabsSheet; open MediaListSheet from floating Media (N) button.
 // - v0.2.15 (Remove ×, Web Status UI, Network Pill & URL Close): Remove tab-row × button in TabsSheet; add flat 'Đóng' next to 'Đóng & Đã check' in URL contextMenu; add 2pt top progress bar on bottomBar, minimal URL status dot + popover, error/HTTP toast; add 3-phase ultra-compact NetworkOverlayPill + Chẩn đoán nhanh popover.
+// - v0.2.16 (Local Blacklist UI): Add toggle (default OFF) for link contextMenu 'Chặn tên miền này' and BlacklistSettingsView for local ad domains & media path patterns.
 
 import SwiftUI
 import WebKit
@@ -503,6 +504,9 @@ struct ContentView: View {
             webPool.onPiPDiagnostic = { msg in
                 showQuickNotice(msg)
             }
+            webPool.onBlockDomainNotice = { msg in
+                showQuickNotice(msg)
+            }
             webController.onStatusToast = { msg, isSevere in
                 showStatusToast(msg, isSevere: isSevere)
             }
@@ -543,6 +547,15 @@ struct ContentView: View {
         }
         .onChange(of: store.networkOverlayMode) { mode in
             networkMonitor.update(mode: mode, isVideoPlaying: webController.isVideoPlaying)
+        }
+        .onChange(of: store.blockedAdDomains) { _ in
+            webPool.syncCustomBlockRules(for: store)
+        }
+        .onChange(of: store.blockedMediaPatterns) { patterns in
+            webPool.syncCustomBlockRules(for: store)
+            if store.showMediaFloatingButton && !activeTabIsHome {
+                webController.scanMedia(blockedPatterns: patterns)
+            }
         }
         .sheet(isPresented: Binding(
             get: { groupPickerTabID != nil },
@@ -1602,6 +1615,20 @@ struct SettingsSheet: View {
                         }
                     }
                     .pickerStyle(.segmented)
+
+                    Toggle("Hiện nút chặn tên miền khi nhấn giữ", isOn: $store.showBlockDomainMenu)
+
+                    NavigationLink {
+                        BlacklistSettingsView(store: store)
+                    } label: {
+                        HStack {
+                            Text("Danh sách chặn riêng")
+                            Spacer()
+                            Text("\(store.blockedAdDomains.count + store.blockedMediaPatterns.count)")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                        }
+                    }
                 }
 
                 Section("Extension (XamVN)") {
@@ -2290,5 +2317,105 @@ struct NetworkDiagnoseSheet: View {
             }
         }
         .presentationDetents([.medium])
+    }
+}
+
+
+/// v0.2.16: Quản lý danh sách đen cục bộ (tên miền banner & mẫu đường dẫn media rác).
+private struct BlacklistSettingsView: View {
+    @ObservedObject var store: BrowserStore
+    @State private var newDomain = ""
+    @State private var newPattern = ""
+    @State private var notice = ""
+
+    var body: some View {
+        List {
+            Section {
+                Text("Danh sách chỉ lưu cục bộ trên máy, dùng để ẩn banner theo link đích và lọc bỏ video banner khỏi Media (N).")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
+            Section("Tên miền banner bị chặn (\(store.blockedAdDomains.count))") {
+                HStack(spacing: 8) {
+                    TextField("vd: banner-example.com", text: $newDomain)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        .submitLabel(.done)
+                        .onSubmit { addDomain() }
+                    Button("Thêm") { addDomain() }
+                        .disabled(newDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if store.blockedAdDomains.isEmpty {
+                    Text("Chưa có tên miền nào.")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(store.blockedAdDomains, id: \.self) { domain in
+                        Text(domain)
+                            .font(.system(size: 13, design: .monospaced))
+                    }
+                    .onDelete { offsets in
+                        let targets = offsets.map { store.blockedAdDomains[$0] }
+                        targets.forEach { store.removeBlockedAdDomain($0) }
+                    }
+                }
+            }
+
+            Section("Mẫu đường dẫn media rác (\(store.blockedMediaPatterns.count))") {
+                HStack(spacing: 8) {
+                    TextField("vd: /static/media/banner-", text: $newPattern)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        .submitLabel(.done)
+                        .onSubmit { addPattern() }
+                    Button("Thêm") { addPattern() }
+                        .disabled(newPattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if store.blockedMediaPatterns.isEmpty {
+                    Text("Chưa có mẫu đường dẫn nào.")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(store.blockedMediaPatterns, id: \.self) { pattern in
+                        Text(pattern)
+                            .font(.system(size: 13, design: .monospaced))
+                    }
+                    .onDelete { offsets in
+                        let targets = offsets.map { store.blockedMediaPatterns[$0] }
+                        targets.forEach { store.removeBlockedMediaPattern($0) }
+                    }
+                }
+            }
+
+            if !notice.isEmpty {
+                Section {
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundColor(.green)
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Danh sách chặn riêng")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func addDomain() {
+        if let added = store.addBlockedAdDomain(newDomain) {
+            notice = "Đã thêm tên miền: \(added)"
+            newDomain = ""
+        } else {
+            notice = "Tên miền không hợp lệ hoặc đã có."
+        }
+    }
+
+    private func addPattern() {
+        if store.addBlockedMediaPattern(newPattern) {
+            notice = "Đã thêm mẫu đường dẫn."
+            newPattern = ""
+        } else {
+            notice = "Mẫu trống hoặc đã có."
+        }
     }
 }
