@@ -14,6 +14,7 @@
 // - v0.2.12 (PiP Cleanup): Remove temporary `pipAudioSessionEnabled` A/B toggle from SettingsSheet.
 // - v0.2.13 (Basecore Picker Fix, Safety & UI Polish): Fix double `.fileImporter` bug via `UIDocumentPickerViewController` sheet; guard `addressText` while typing; add confirmations for Clear All / Basecore unlink / empty API key wipe; allow Back from blank home child; distinguish adopted Smart Back icon; bookmark toggle; stack toasts; pass `liveTabIDs`/`activePiPTabID` into dedup; flush state on background.
 // - v0.2.14 (PiP 2x, Standalone Parent Swipe & Media Sheet): Add 2-phase 1x/2x PiP speed Picker; enable swipeActions on standalone parent tabs in TabsSheet; open MediaListSheet from floating Media (N) button.
+// - v0.2.17 (Bottom Pill, Media Quick Block, Gray Stall Dot, FB/Google OAuth Sheet): Move NetworkOverlayPillView to bottom-trailing near Media (N) as single-line dot + speed; gray URL dot on stall; quick-block action in MediaListSheet; present AuthPopupSheet for Google/Facebook OAuth.
 // - v0.2.15 (Remove ×, Web Status UI, Network Pill & URL Close): Remove tab-row × button in TabsSheet; add flat 'Đóng' next to 'Đóng & Đã check' in URL contextMenu; add 2pt top progress bar on bottomBar, minimal URL status dot + popover, error/HTTP toast; add 3-phase ultra-compact NetworkOverlayPill + Chẩn đoán nhanh popover.
 // - v0.2.16 (Local Blacklist UI): Add toggle (default OFF) for link contextMenu 'Chặn tên miền này' and BlacklistSettingsView for local ad domains & media path patterns.
 
@@ -45,6 +46,7 @@ struct ContentView: View {
     @State private var showSettings = false
     @State private var showBasecore = false
     @State private var showMediaSheet = false
+    @State private var authPopupWebView: WKWebView? = nil
     @State private var showBackHistory = false
     @State private var backHistorySnapshot: [HistoryEntry] = []
 
@@ -117,7 +119,9 @@ struct ContentView: View {
     }
 
     private var urlStatusDotColor: Color {
-        if webController.isLoadingPage { return .blue }
+        if webController.isLoadingPage {
+            return webController.isStalledWaitingResponse ? .gray : .blue
+        }
         if let err = webController.lastErrorText, !err.isEmpty {
             return err.contains("Quá thời gian") ? .orange : .red
         }
@@ -268,34 +272,35 @@ struct ContentView: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
-                    // v0.2.15: Pill lưu lượng mạng siêu gọn (tách riêng View/ObservableObject để không redraw cả ContentView)
-                    if store.networkOverlayMode != .off && networkMonitor.isVisible {
-                        NetworkOverlayPillView(
-                            monitor: networkMonitor,
-                            controller: webController,
-                            onTap: { showNetworkPopover = true }
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                        .padding(.top, 8)
-                        .padding(.trailing, 10)
-                        .zIndex(25)
-                    }
-
-                    // Giữ tính năng Media (N) cho tương lai v0.3 nhưng mặc định TẮT trong Cài đặt
-                    if store.showMediaFloatingButton && !activeTabIsHome && !webController.detectedMediaURLs.isEmpty {
-                        Button {
-                            showMediaSheet = true
-                        } label: {
-                            Label("Media (\(webController.detectedMediaURLs.count))", systemImage: "film.stack")
-                                .font(.caption.bold())
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(.ultraThinMaterial)
-                                .clipShape(Capsule())
-                                .shadow(radius: 4)
+                    // v0.2.17: Dời pill mạng xuống góc dưới phải cạnh khu Media (N) để không che nút X của web
+                    let showMediaBtn = store.showMediaFloatingButton && !activeTabIsHome && !webController.detectedMediaURLs.isEmpty
+                    let showNetPill = store.networkOverlayMode != .off && networkMonitor.isVisible
+                    if showMediaBtn || showNetPill {
+                        VStack(alignment: .trailing, spacing: 6) {
+                            if showNetPill {
+                                NetworkOverlayPillView(
+                                    monitor: networkMonitor,
+                                    controller: webController,
+                                    onTap: { showNetworkPopover = true }
+                                )
+                            }
+                            if showMediaBtn {
+                                Button {
+                                    showMediaSheet = true
+                                } label: {
+                                    Label("Media (\(webController.detectedMediaURLs.count))", systemImage: "film.stack")
+                                        .font(.caption.bold())
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 8)
+                                        .background(.ultraThinMaterial)
+                                        .clipShape(Capsule())
+                                        .shadow(radius: 4)
+                                }
+                            }
                         }
                         .padding(.trailing, 14)
                         .padding(.bottom, (store.activeTab?.isXamVN == true) ? 68 : 14)
+                        .zIndex(25)
                     }
                 }
 
@@ -584,11 +589,43 @@ struct ContentView: View {
             MediaListSheet(
                 urls: webController.detectedMediaURLs,
                 onCopy: { msg in showQuickNotice(msg) },
+                onBlockPattern: { rawURL in
+                    let candidate: String
+                    if let u = URL(string: rawURL) {
+                        let path = u.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                        let host = (u.host ?? "").lowercased()
+                        candidate = path.isEmpty ? host : "\(host)/\(path)"
+                    } else {
+                        candidate = rawURL.lowercased()
+                    }
+                    if store.addBlockedMediaPattern(candidate) {
+                        webPool.syncCustomBlockRules(for: store)
+                        webController.detectedMediaURLs.removeAll { store.matchesBlockedMediaPattern($0) }
+                        showQuickNotice("Đã chặn mẫu media")
+                    } else {
+                        showQuickNotice("Mẫu media đã có trong danh sách chặn")
+                    }
+                },
                 onOpenBasecore: {
                     store.pendingMediaURLs.append(contentsOf: webController.detectedMediaURLs)
                     showBasecore = true
                 }
             )
+        }
+        .sheet(isPresented: Binding(
+            get: { authPopupWebView != nil },
+            set: { if !$0 { authPopupWebView = nil } }
+        )) {
+            if let popupWV = authPopupWebView {
+                AuthPopupSheet(webView: popupWV) {
+                    authPopupWebView = nil
+                }
+            }
+        }
+        .onAppear {
+            webController.onAuthPopup = { popupWV in
+                authPopupWebView = popupWV
+            }
         }
         .sheet(isPresented: $showURLStatusSheet) {
             URLStatusSheet(
@@ -2030,6 +2067,7 @@ private struct DocumentPickerSheet: UIViewControllerRepresentable {
 private struct MediaListSheet: View {
     let urls: [String]
     var onCopy: (String) -> Void
+    var onBlockPattern: (String) -> Void
     var onOpenBasecore: () -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -2068,6 +2106,15 @@ private struct MediaListSheet: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.borderless)
+                            Button(role: .destructive) {
+                                onBlockPattern(urlString)
+                            } label: {
+                                Image(systemName: "hand.raised.slash")
+                                    .font(.subheadline)
+                                    .frame(width: 30, height: 30)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
                         }
                         .padding(.vertical, 3)
                     }
@@ -2100,27 +2147,26 @@ private struct MediaListSheet: View {
 }
 
 
-/// v0.2.15: Pill lưu lượng mạng siêu gọn (tách View riêng để chỉ redraw pill, không kéo theo ContentView).
+/// v0.2.17: Pill lưu lượng mạng tối giản 1 dòng (chấm trạng thái + tốc độ tải xuống).
 struct NetworkOverlayPillView: View {
     @ObservedObject var monitor: NetworkMonitor
     @ObservedObject var controller: WebController
     let onTap: () -> Void
 
     private var statusColor: Color {
-        if controller.lastVideoWaiting {
-            return monitor.downBytesPerSec < 1024 ? .red : .orange
+        if controller.isLoadingPage && controller.isStalledWaitingResponse {
+            return .gray
         }
         if let err = controller.lastErrorText, !err.isEmpty {
             return .red
         }
-        return .green
-    }
-
-    private var statusTag: (String, Color)? {
         if controller.lastVideoWaiting {
-            return monitor.downBytesPerSec < 1024 ? ("Mạng treo", .red) : ("CDN chậm?", .orange)
+            let buffered = controller.lastVideoBuffered ?? 0
+            if buffered < 5.0 {
+                return monitor.downBytesPerSec < 1024 ? .red : .orange
+            }
         }
-        return nil
+        return .green
     }
 
     var body: some View {
@@ -2128,44 +2174,55 @@ struct NetworkOverlayPillView: View {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             onTap()
         }) {
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(statusColor)
-                        .frame(width: 5, height: 5)
-                    Text("↓ \(NetworkMonitor.formatSpeed(monitor.downBytesPerSec))")
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .foregroundColor(.primary)
-                }
-                HStack(spacing: 4) {
-                    if let dur = controller.lastLoadDuration {
-                        Text(String(format: "%.1fs", dur))
-                            .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                            .foregroundColor(.secondary)
-                    } else if controller.isLoadingPage {
-                        Text("…")
-                            .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                            .foregroundColor(.secondary)
-                    }
-                    if let tag = statusTag {
-                        Text(tag.0)
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundColor(tag.1)
-                    }
-                }
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 6, height: 6)
+                Text("↓ \(NetworkMonitor.formatSpeed(monitor.downBytesPerSec))")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.primary)
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .padding(.vertical, 5)
             .background(.ultraThinMaterial)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .clipShape(Capsule())
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                Capsule()
                     .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
             )
-            .shadow(color: .black.opacity(0.14), radius: 5, y: 2)
+            .shadow(color: .black.opacity(0.14), radius: 4, y: 2)
         }
         .buttonStyle(.plain)
     }
+}
+
+/// v0.2.17: Sheet WKWebView tạm cho popup OAuth (Google / Facebook) giữ nguyên window.opener.
+private struct AuthPopupSheet: View {
+    let webView: WKWebView
+    let onClose: () -> Void
+
+    var body: some View {
+        NavigationView {
+            AuthPopupRepresentable(webView: webView)
+                .navigationTitle("Đăng nhập")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Đóng") { onClose() }
+                    }
+                }
+        }
+    }
+}
+
+private struct AuthPopupRepresentable: UIViewRepresentable {
+    let webView: WKWebView
+
+    func makeUIView(context: Context) -> WKWebView {
+        webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
 }
 
 /// v0.2.15: Sheet chi tiết trạng thái URL khi nhấn chấm màu trong ô URL.

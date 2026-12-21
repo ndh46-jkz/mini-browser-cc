@@ -9,6 +9,7 @@
 // - v0.2.12 (PiP Cleanup): Remove `AVAudioSession` / `updateAudioSession` / `isAudioSessionActive` after verified A/B test (WebKit manages PiP audio cleanly even when switching apps).
 // - v0.2.14 (PiP 2x Speed): Sync `pipSpeed2x` via `miniccPiP` `queryState`; apply `playbackRate = 2.0` on entering PiP and restore prior rate on exit.
 // - v0.2.15 (Web Status & NetworkOverlay): Add KVO `estimatedProgress`/`isLoading`, main-frame HTTP status & error reporting, silent redirect chain tracking, lightweight `videoNet` event (play/pause/waiting/buffered), and isolated `NetworkMonitor` (physical `en0`/`pdp_ip0` only with `UInt32` wrapping subtraction `&-`).
+// - v0.2.17 (AtDocStart CSS, Stall Detection, FB/Google OAuth Popup): Inject custom cosmetic CSS at .atDocumentStart; add 3.5s stalled-waiting flag for gray URL dot; allow Google & Facebook OAuth popups in a child WKWebView preserving window.opener.
 // - v0.2.16 (Local Blacklist): Add `syncCustomBlockRules(for:)`, apply user cosmetic CSS & media pattern hiding on `didFinish`, filter `scanMedia(blockedPatterns:)`, and add toggle-gated flat "Chặn tên miền này" link contextMenu action.
 // - BUG-01: Add `hasLiveWebView(for:)` and `loadIfExists(tabID:urlString:)` so navigating from Home never hijacks another tab's WKWebView.
 // - v0.2.6 (Image Search): Track long-pressed `<img>` URL via lightweight JS and add 1-level "Tìm ảnh bằng…" submenu (Yandex Images / Bing Visual Search).
@@ -485,6 +486,13 @@ final class WebViewPool: ObservableObject {
         let imgTrackerScript = WKUserScript(source: imgTrackerJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
         config.userContentController.addUserScript(imgTrackerScript)
 
+        // v0.2.17: Chèn CSS chặn cục bộ ngay từ .atDocumentStart để không thoáng hiện ~1s khi tải trang / F5
+        if !store.blockedAdDomains.isEmpty || !store.blockedMediaPatterns.isEmpty {
+            let customRuleJS = store.buildCustomCosmeticScript()
+            let customRuleScript = WKUserScript(source: customRuleJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+            config.userContentController.addUserScript(customRuleScript)
+        }
+
         // v0.2.9: Handler PiP riêng (không removeAllUserScripts để giữ imgTrackerScript; gỡ sạch ở remove(tabID:))
         let pipHandler = PiPMessageHandler(tabID: tab.id, pool: self, store: store)
         config.userContentController.add(pipHandler, name: PiPMessageHandler.handlerName)
@@ -743,11 +751,21 @@ final class WebViewPool: ObservableObject {
         }
     }
 
-    /// v0.2.16: Áp ngay danh sách chặn cục bộ (domain CSS & mẫu đường dẫn media) xuống mọi WKWebView đang sống.
+    /// v0.2.16/v0.2.17: Áp ngay danh sách chặn cục bộ xuống mọi WKWebView đang sống và cập nhật script `.atDocumentStart` cho các lần tải/F5 sau.
     func syncCustomBlockRules(for store: BrowserStore) {
         let js = store.buildCustomCosmeticScript()
+        let hasRules = !store.blockedAdDomains.isEmpty || !store.blockedMediaPatterns.isEmpty
         for (_, wv) in entries {
             wv.evaluateJavaScript(js, completionHandler: nil)
+            let ucc = wv.configuration.userContentController
+            let kept = ucc.userScripts.filter { !$0.source.contains("minicc-custom-adblock") }
+            ucc.removeAllUserScripts()
+            for s in kept {
+                ucc.addUserScript(s)
+            }
+            if hasRules {
+                ucc.addUserScript(WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+            }
         }
     }
 
@@ -874,6 +892,7 @@ final class WebController: ObservableObject {
     // v0.2.15: Trạng thái tải & HTTP cho thanh 2pt, chấm màu URL và popover Chẩn đoán nhanh
     @Published var loadProgress: Double = 0
     @Published var isLoadingPage: Bool = false
+    @Published var isStalledWaitingResponse: Bool = false
     @Published var lastHTTPStatus: Int? = nil
     @Published var lastErrorText: String? = nil
     @Published var lastLoadDuration: Double? = nil
@@ -884,7 +903,9 @@ final class WebController: ObservableObject {
     @Published var lastVideoHost: String = ""
     var lastNavStartAt: Date? = nil
     var onStatusToast: ((String, Bool) -> Void)?
+    var onAuthPopup: ((WKWebView?) -> Void)?
     private var lastDiagnoseAt: [String: Date] = [:]
+    private var stallWorkItem: DispatchWorkItem? = nil
 
     func resetNavigationTelemetry() {
         lastHTTPStatus = nil
@@ -892,6 +913,26 @@ final class WebController: ObservableObject {
         redirectChain = []
         lastLoadDuration = nil
         lastNavStartAt = Date()
+        startStallTimer()
+    }
+
+    func startStallTimer() {
+        stallWorkItem?.cancel()
+        isStalledWaitingResponse = false
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isLoadingPage, self.lastHTTPStatus == nil else { return }
+            self.isStalledWaitingResponse = true
+        }
+        stallWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: work)
+    }
+
+    func cancelStallTimer() {
+        stallWorkItem?.cancel()
+        stallWorkItem = nil
+        if isStalledWaitingResponse {
+            isStalledWaitingResponse = false
+        }
     }
 
     func diagnoseVideoLatency(completion: @escaping (String) -> Void) {
@@ -1211,6 +1252,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
         DispatchQueue.main.async { [weak self] in
             guard let self = self, let ctrl = self.controller, ctrl.activeTabID == self.tab.id else { return }
+            ctrl.cancelStallTimer()
             ctrl.lastErrorText = msg
             ctrl.onStatusToast?(msg, isSevere)
         }
@@ -1225,6 +1267,10 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let ctrl = self.controller, ctrl.activeTabID == self.tab.id else { return }
+            ctrl.cancelStallTimer()
+        }
         if let pool = controller?.poolRef {
             pool.clearNavigationState(for: tab.id)
         }
@@ -1239,6 +1285,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         let finalURL = webView.url?.absoluteString ?? tab.urlString
         let title = (webView.title?.isEmpty == false) ? (webView.title ?? finalURL) : finalURL
         if let ctrl = controller, ctrl.activeTabID == tab.id {
+            ctrl.cancelStallTimer()
             let nextBack = webView.canGoBack
             let nextForward = webView.canGoForward
             if ctrl.canGoBack != nextBack { ctrl.canGoBack = nextBack }
@@ -1285,13 +1332,38 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         return markers.contains { lower.contains($0) }
     }
 
-    /// Chặn popup quảng cáo khác tên miền kiểu Cốc Cốc; giữ nguyên link cùng tên miền (vd: XamVN "Mở bài gốc").
+    /// Cho phép popup OAuth của Google & Facebook giữ nguyên `configuration` / `window.opener`.
+    static func isOAuthPopupURL(_ url: URL) -> Bool {
+        let host = (url.host ?? "").lowercased()
+        let allowedHosts: [String] = [
+            "accounts.google.com",
+            "accounts.google.com.vn",
+            "oauth.googleusercontent.com",
+            "facebook.com",
+            "www.facebook.com",
+            "m.facebook.com",
+            "web.facebook.com",
+            "graph.facebook.com"
+        ]
+        return allowedHosts.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    /// Chặn popup quảng cáo khác tên miền kiểu Cốc Cốc; thả cửa popup OAuth Google/Facebook; giữ nguyên link cùng tên miền.
     func webView(_ webView: WKWebView,
                  createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard navigationAction.targetFrame == nil, let url = navigationAction.request.url else {
             return nil
+        }
+
+        if Self.isOAuthPopupURL(url) {
+            let popup = WKWebView(frame: .zero, configuration: configuration)
+            popup.uiDelegate = self
+            DispatchQueue.main.async { [weak self] in
+                self?.controller?.onAuthPopup?(popup)
+            }
+            return popup
         }
 
         let mode = controller?.currentMode ?? .light
@@ -1312,6 +1384,12 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
 
         onOpenInGroup(tab, url.absoluteString, true)
         return nil
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        DispatchQueue.main.async { [weak self] in
+            self?.controller?.onAuthPopup?(nil)
+        }
     }
 
     private func makeImageSearchSubmenu(imageURLString: String, currentTab: BrowserTab) -> UIMenu {

@@ -17,6 +17,7 @@
 // - v0.2.13 (Audit Polish & Safety): Forward `liveTabIDs`/`activePiPTabID` into `openNewTab`/`openChildTab`; add `flushSaveState()`; guard `homeURL` in `updateBookmark`; coerce URLs in `importURLsFromText`; unify group copy.
 // - v0.2.14 (PiP 2x Toggle): Add optional `pipSpeed2x: Bool?` (default false) to `Snapshot` and `BrowserStore` for 1x/2x PiP playback speed.
 // - v0.2.15 (Network Overlay Mode): Add optional `networkOverlayMode: NetworkOverlayMode?` (off / always / video, default .off).
+// - v0.2.17 (Shortener Path Block, AtDocStart CSS, Bottom Network Pill, Gray Stall Dot, FB/Google OAuth Popup): Preserve path on generic shorteners (bit.ly, t.co, etc.) when blocking links so clean shortened URLs are not wiped out.
 // - v0.2.16 (Local Blacklist & Block-Domain Toggle): Add optional `showBlockDomainMenu: Bool?`, `blockedAdDomains: [String]?`, and `blockedMediaPatterns: [String]?` (strictly local, default OFF / empty).
 
 import Foundation
@@ -1307,17 +1308,37 @@ final class BrowserStore: ObservableObject {
 
     // MARK: - v0.2.16 Local Custom Blacklist (Domain & Media Path)
 
+    /// Các dịch vụ rút gọn link phổ biến: nếu có path cụ thể thì chặn theo `host/path` thay vì chặn cả domain.
+    static let genericShortenerDomains: Set<String> = [
+        "bit.ly", "tinyurl.com", "t.co", "is.gd", "rebrand.ly",
+        "cutt.ly", "rb.gy", "shorturl.at", "goo.gl", "ow.ly"
+    ]
+
     static func normalizeAdDomain(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !trimmed.isEmpty else { return "" }
-        var host = trimmed
-        if let url = URL(string: trimmed), let h = url.host?.lowercased(), !h.isEmpty {
-            host = h
-        } else if let url = URL(string: "https://\(trimmed)"), let h = url.host?.lowercased(), !h.isEmpty {
-            host = h
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !text.isEmpty else { return "" }
+        if !text.contains("://") {
+            text = "https://" + text
+        }
+        var host: String
+        var pathPart = ""
+        if let url = URL(string: text), let h = url.host, !h.isEmpty {
+            host = h.lowercased()
+            let cleanedPath = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !cleanedPath.isEmpty {
+                pathPart = cleanedPath.lowercased()
+            }
         } else {
-            host = host.split(separator: "/").first.map(String.init) ?? host
+            host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let range = host.range(of: "://") {
+                host = String(host[range.upperBound...])
+            }
             host = host.split(separator: "?").first.map(String.init) ?? host
+            let slashParts = host.split(separator: "/", maxSplits: 1).map(String.init)
+            host = slashParts.first ?? host
+            if slashParts.count > 1 {
+                pathPart = slashParts[1].trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+            }
             host = host.split(separator: ":").first.map(String.init) ?? host
         }
         if host.hasPrefix("www.") {
@@ -1325,14 +1346,22 @@ final class BrowserStore: ObservableObject {
         }
         let parts = host.split(separator: ".")
         guard parts.count >= 2 else { return host }
+        var base: String
         if parts.count >= 3 {
             let lastTwo = "\(parts[parts.count - 2]).\(parts[parts.count - 1])"
             let multiPartTLDs: Set<String> = ["com.vn", "net.vn", "org.vn", "edu.vn", "gov.vn", "co.uk", "com.au"]
             if multiPartTLDs.contains(lastTwo) {
-                return parts.suffix(3).joined(separator: ".")
+                base = parts.suffix(3).joined(separator: ".")
+            } else {
+                base = parts.suffix(2).joined(separator: ".")
             }
+        } else {
+            base = parts.suffix(2).joined(separator: ".")
         }
-        return parts.suffix(2).joined(separator: ".")
+        if genericShortenerDomains.contains(base) && !pathPart.isEmpty {
+            return "\(base)/\(pathPart)"
+        }
+        return base
     }
 
     @discardableResult
@@ -1389,7 +1418,15 @@ final class BrowserStore: ObservableObject {
                 if (!existing) {
                     existing = document.createElement('style');
                     existing.id = styleId;
-                    (document.head || document.documentElement).appendChild(existing);
+                    var target = document.head || document.documentElement;
+                    if (target) { target.appendChild(existing); }
+                    else {
+                        document.addEventListener('DOMContentLoaded', function() {
+                            if (!document.getElementById(styleId)) {
+                                (document.head || document.documentElement).appendChild(existing);
+                            }
+                        }, { once: true });
+                    }
                 }
                 if (existing.textContent !== css) existing.textContent = css;
             }
