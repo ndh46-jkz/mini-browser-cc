@@ -1210,18 +1210,6 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, let ctrl = self.controller, ctrl.activeTabID == self.tab.id else { return }
                 ctrl.lastHTTPStatus = code
-                if code >= 400 {
-                    let msg: String
-                    switch code {
-                    case 403: msg = "HTTP 403 — Bị chặn truy cập"
-                    case 404: msg = "HTTP 404 — Không tìm thấy trang"
-                    case 429: msg = "HTTP 429 — Quá nhiều yêu cầu"
-                    case 502: msg = "HTTP 502 — Lỗi máy chủ"
-                    case 503: msg = "HTTP 503 — Máy chủ bảo trì"
-                    default: msg = "HTTP \(code)"
-                    }
-                    ctrl.onStatusToast?(msg, code >= 500)
-                }
             }
         }
         decisionHandler(.allow)
@@ -1229,7 +1217,10 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     private func handleNavigationError(_ error: Error) {
         let nsErr = error as NSError
-        guard nsErr.code != NSURLErrorCancelled else { return }
+        // Bỏ qua hủy có chủ đích (-999) và WebKit policy-change interruption (102)
+        guard nsErr.code != NSURLErrorCancelled,
+              !(nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102),
+              nsErr.code != 102 else { return }
         let msg: String
         let isSevere: Bool
         switch nsErr.code {
@@ -1286,6 +1277,18 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         let title = (webView.title?.isEmpty == false) ? (webView.title ?? finalURL) : finalURL
         if let ctrl = controller, ctrl.activeTabID == tab.id {
             ctrl.cancelStallTimer()
+            if let code = ctrl.lastHTTPStatus, code >= 400 {
+                let msg: String
+                switch code {
+                case 403: msg = "HTTP 403 — Bị chặn truy cập"
+                case 404: msg = "HTTP 404 — Không tìm thấy trang"
+                case 429: msg = "HTTP 429 — Quá nhiều yêu cầu"
+                case 502: msg = "HTTP 502 — Lỗi máy chủ"
+                case 503: msg = "HTTP 503 — Máy chủ bảo trì"
+                default: msg = "HTTP \(code)"
+                }
+                ctrl.onStatusToast?(msg, code >= 500)
+            }
             let nextBack = webView.canGoBack
             let nextForward = webView.canGoForward
             if ctrl.canGoBack != nextBack { ctrl.canGoBack = nextBack }
