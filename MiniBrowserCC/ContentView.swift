@@ -137,6 +137,64 @@ struct ContentView: View {
         return store.checkedEntry(for: url)
     }
 
+    private var authPopupPresented: Binding<Bool> {
+        Binding(
+            get: { authPopupWebView != nil },
+            set: { if !$0 { authPopupWebView = nil } }
+        )
+    }
+
+    private func blockMediaPatternFromList(_ rawURL: String) {
+        let candidate: String
+        if let u = URL(string: rawURL) {
+            let path = u.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let host = (u.host ?? "").lowercased()
+            candidate = path.isEmpty ? host : "\(host)/\(path)"
+        } else {
+            candidate = rawURL.lowercased()
+        }
+        if store.addBlockedMediaPattern(candidate) {
+            webPool.syncCustomBlockRules(for: store)
+            webController.detectedMediaURLs.removeAll { store.isBlockedMediaURL($0) }
+            showQuickNotice("Đã chặn mẫu media")
+        } else {
+            showQuickNotice("Mẫu media đã có trong danh sách chặn")
+        }
+    }
+
+    @ViewBuilder
+    private var floatingBottomRightOverlay: some View {
+        let showNetPill = store.networkOverlayMode != .off && networkMonitor.isVisible
+        let showMediaBtn = store.showMediaFloatingButton && !activeTabIsHome && !webController.detectedMediaURLs.isEmpty
+        if showNetPill || showMediaBtn {
+            VStack(alignment: .trailing, spacing: 6) {
+                if showNetPill {
+                    NetworkOverlayPillView(
+                        monitor: networkMonitor,
+                        controller: webController,
+                        onTap: { showNetworkPopover = true }
+                    )
+                }
+                if showMediaBtn {
+                    Button {
+                        showMediaSheet = true
+                    } label: {
+                        Label("Media (\(webController.detectedMediaURLs.count))", systemImage: "film.stack")
+                            .font(.caption.bold())
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial)
+                            .clipShape(Capsule())
+                            .shadow(radius: 4)
+                    }
+                }
+            }
+            .padding(.trailing, 14)
+            .padding(.bottom, (store.activeTab?.isXamVN == true) ? 68 : 14)
+            .zIndex(25)
+        }
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
             VStack(spacing: 0) {
@@ -272,36 +330,7 @@ struct ContentView: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
-                    // v0.2.17: Dời pill mạng xuống góc dưới phải cạnh khu Media (N) để không che nút X của web
-                    let showMediaBtn = store.showMediaFloatingButton && !activeTabIsHome && !webController.detectedMediaURLs.isEmpty
-                    let showNetPill = store.networkOverlayMode != .off && networkMonitor.isVisible
-                    if showMediaBtn || showNetPill {
-                        VStack(alignment: .trailing, spacing: 6) {
-                            if showNetPill {
-                                NetworkOverlayPillView(
-                                    monitor: networkMonitor,
-                                    controller: webController,
-                                    onTap: { showNetworkPopover = true }
-                                )
-                            }
-                            if showMediaBtn {
-                                Button {
-                                    showMediaSheet = true
-                                } label: {
-                                    Label("Media (\(webController.detectedMediaURLs.count))", systemImage: "film.stack")
-                                        .font(.caption.bold())
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 8)
-                                        .background(.ultraThinMaterial)
-                                        .clipShape(Capsule())
-                                        .shadow(radius: 4)
-                                }
-                            }
-                        }
-                        .padding(.trailing, 14)
-                        .padding(.bottom, (store.activeTab?.isXamVN == true) ? 68 : 14)
-                        .zIndex(25)
-                    }
+                    floatingBottomRightOverlay
                 }
 
                 ZStack(alignment: .leading) {
@@ -589,33 +618,14 @@ struct ContentView: View {
             MediaListSheet(
                 urls: webController.detectedMediaURLs,
                 onCopy: { msg in showQuickNotice(msg) },
-                onBlockPattern: { rawURL in
-                    let candidate: String
-                    if let u = URL(string: rawURL) {
-                        let path = u.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                        let host = (u.host ?? "").lowercased()
-                        candidate = path.isEmpty ? host : "\(host)/\(path)"
-                    } else {
-                        candidate = rawURL.lowercased()
-                    }
-                    if store.addBlockedMediaPattern(candidate) {
-                        webPool.syncCustomBlockRules(for: store)
-                        webController.detectedMediaURLs.removeAll { store.matchesBlockedMediaPattern($0) }
-                        showQuickNotice("Đã chặn mẫu media")
-                    } else {
-                        showQuickNotice("Mẫu media đã có trong danh sách chặn")
-                    }
-                },
+                onBlockPattern: blockMediaPatternFromList,
                 onOpenBasecore: {
                     store.pendingMediaURLs.append(contentsOf: webController.detectedMediaURLs)
                     showBasecore = true
                 }
             )
         }
-        .sheet(isPresented: Binding(
-            get: { authPopupWebView != nil },
-            set: { if !$0 { authPopupWebView = nil } }
-        )) {
+        .sheet(isPresented: authPopupPresented) {
             if let popupWV = authPopupWebView {
                 AuthPopupSheet(webView: popupWV) {
                     authPopupWebView = nil
