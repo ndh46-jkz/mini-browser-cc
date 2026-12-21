@@ -210,20 +210,31 @@ struct TabsSheet: View {
 
     private var sortedClusters: [TabCluster] {
         let hidden = pendingDeletedIDs
-        let visibleTabs = store.tabs.filter { !hidden.contains($0.id) }
+        let visibleTabs = hidden.isEmpty ? store.tabs : store.tabs.filter { !hidden.contains($0.id) }
         let tabIDs = Set(visibleTabs.map { $0.id })
-        let roots = visibleTabs.filter { tab in
-            guard let rootID = tab.groupRootID else { return true }
-            return !tabIDs.contains(rootID)
+
+        var roots: [BrowserTab] = []
+        roots.reserveCapacity(visibleTabs.count)
+        var childrenByRoot: [UUID: [BrowserTab]] = [:]
+
+        for tab in visibleTabs {
+            if let rootID = tab.groupRootID, tabIDs.contains(rootID) {
+                childrenByRoot[rootID, default: []].append(tab)
+            } else {
+                roots.append(tab)
+            }
         }
+
         let activeID = store.activeTabID
         let currentRootID = activeRootID
 
-        var clusters = roots.map { root -> TabCluster in
-            let children = visibleTabs.filter { $0.groupRootID == root.id }.sorted { $0.createdAt > $1.createdAt }
+        var clusters: [TabCluster] = []
+        clusters.reserveCapacity(roots.count)
+        for root in roots {
+            let children = (childrenByRoot[root.id] ?? []).sorted { $0.createdAt > $1.createdAt }
             let latestAt = children.reduce(root.createdAt) { max($0, $1.createdAt) }
             let hasActive = (root.id == currentRootID) || (root.id == activeID) || children.contains(where: { $0.id == activeID })
-            return TabCluster(root: root, children: children, latestAt: latestAt, hasActive: hasActive)
+            clusters.append(TabCluster(root: root, children: children, latestAt: latestAt, hasActive: hasActive))
         }
 
         if filterSection == .group, !selectedChip.isEmpty {
@@ -245,14 +256,16 @@ struct TabsSheet: View {
     }
 
     var body: some View {
-        NavigationView {
+        let dupCount = store.duplicateTabCount
+        let clusters = searchText.isEmpty ? sortedClusters : []
+        return NavigationView {
             List {
-                if store.duplicateTabCount > 0 {
+                if dupCount > 0 {
                     Button {
                         commitPendingDeletes()
                         _ = store.removeDuplicateTabs(liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID)
                     } label: {
-                        Label("Dọn \(store.duplicateTabCount) tab trùng (ưu tiên giữ PiP & trong hệ thống)", systemImage: "sparkles")
+                        Label("Dọn \(dupCount) tab trùng (ưu tiên giữ PiP & trong hệ thống)", systemImage: "sparkles")
                             .foregroundColor(.orange)
                             .font(.subheadline.weight(.semibold))
                     }
@@ -278,14 +291,14 @@ struct TabsSheet: View {
                             tabRow(tab, isChild: tab.groupRootID != nil, childCount: 0, isExpanded: false)
                         }
                     }
-                } else if sortedClusters.isEmpty {
+                } else if clusters.isEmpty {
                     Text(filterSection == .group ? "Chưa có thẻ nào trong nhóm này." : "Không có thẻ nào khớp.")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.vertical, 20)
                 } else {
-                    ForEach(sortedClusters) { cluster in
+                    ForEach(clusters) { cluster in
                         let isExpanded = !collapsedParents.contains(cluster.root.id)
                         Section {
                             tabRow(cluster.root, isChild: false, childCount: cluster.children.count, isExpanded: isExpanded)
@@ -304,8 +317,8 @@ struct TabsSheet: View {
             .onAppear {
                 if !didInitExpand {
                     didInitExpand = true
-                    // Mặc định thu gọn tất cả cụm, CHỈ bung cụm tab mẹ đang mở
-                    collapsedParents = Set(sortedClusters.filter { !$0.hasActive }.map { $0.root.id })
+                    // Mặc định thu gọn tất cả cụm, CHỈ bung cụm tab mẹ đang mở (tính 1 vòng O(N) không sắp xếp lại)
+                    collapsedParents = Set(clusters.filter { !$0.hasActive }.map { $0.root.id })
                 }
             }
             .onDisappear {
