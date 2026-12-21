@@ -9,6 +9,7 @@
 // - v0.2.12 (PiP Cleanup): Remove `AVAudioSession` / `updateAudioSession` / `isAudioSessionActive` after verified A/B test (WebKit manages PiP audio cleanly even when switching apps).
 // - v0.2.14 (PiP 2x Speed): Sync `pipSpeed2x` via `miniccPiP` `queryState`; apply `playbackRate = 2.0` on entering PiP and restore prior rate on exit.
 // - v0.2.15 (Web Status & NetworkOverlay): Add KVO `estimatedProgress`/`isLoading`, main-frame HTTP status & error reporting, silent redirect chain tracking, lightweight `videoNet` event (play/pause/waiting/buffered), and isolated `NetworkMonitor` (physical `en0`/`pdp_ip0` only with `UInt32` wrapping subtraction `&-`).
+// - v0.2.16 (Local Blacklist): Add `syncCustomBlockRules(for:)`, apply user cosmetic CSS & media pattern hiding on `didFinish`, filter `scanMedia(blockedPatterns:)`, and add toggle-gated flat "Chặn tên miền này" link contextMenu action.
 // - BUG-01: Add `hasLiveWebView(for:)` and `loadIfExists(tabID:urlString:)` so navigating from Home never hijacks another tab's WKWebView.
 // - v0.2.6 (Image Search): Track long-pressed `<img>` URL via lightweight JS and add 1-level "Tìm ảnh bằng…" submenu (Yandex Images / Bing Visual Search).
 
@@ -363,6 +364,7 @@ final class WebViewPool: ObservableObject {
     private var lastDiagAt: [UUID: Date] = [:]
     @Published private(set) var activePiPTabID: UUID? = nil
     var onPiPDiagnostic: ((String) -> Void)?
+    var onBlockDomainNotice: ((String) -> Void)?
     var onVideoNetState: ((UUID, Bool, Bool, Double?, String) -> Void)?
 
     /// D5 (F-07): Danh sách tabID đang có WKWebView sống trong RAM (tránh tắt PiP khi dọn trùng thủ công).
@@ -741,7 +743,15 @@ final class WebViewPool: ObservableObject {
         }
     }
 
-    /// v0.2.10: Đồng bộ tức thời công tắc Auto-PiP xuống mọi WKWebView đang sống (cả main frame lẫn frame video gần nhất).
+    /// v0.2.16: Áp ngay danh sách chặn cục bộ (domain CSS & mẫu đường dẫn media) xuống mọi WKWebView đang sống.
+    func syncCustomBlockRules(for store: BrowserStore) {
+        let js = store.buildCustomCosmeticScript()
+        for (_, wv) in entries {
+            wv.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+        /// v0.2.10: Đồng bộ tức thời công tắc Auto-PiP xuống mọi WKWebView đang sống (cả main frame lẫn frame video gần nhất).
     func syncAutoPiP(enabled: Bool) {
         PiPLogger.shared.log("syncAutoPiP", detail: "enabled=\(enabled)")
         let js = "window.__miniccAutoPiP = \(enabled ? "true" : "false");"
@@ -987,7 +997,7 @@ final class WebController: ObservableObject {
         }
     }
 
-    func scanMedia() {
+    func scanMedia(blockedPatterns: [String] = []) {
         let js = """
         (() => {
             const urls = new Set();
@@ -1000,9 +1010,14 @@ final class WebController: ObservableObject {
         """
         webView?.evaluateJavaScript(js) { [weak self] result, _ in
             if let list = result as? [String] {
+                let lowerPatterns = blockedPatterns.map { $0.lowercased() }.filter { !$0.isEmpty }
+                let filtered = lowerPatterns.isEmpty ? list : list.filter { url in
+                    let lower = url.lowercased()
+                    return !lowerPatterns.contains { lower.contains($0) }
+                }
                 DispatchQueue.main.async {
-                    if self?.detectedMediaURLs != list {
-                        self?.detectedMediaURLs = list
+                    if self?.detectedMediaURLs != filtered {
+                        self?.detectedMediaURLs = filtered
                     }
                 }
             }
@@ -1233,8 +1248,11 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
                 ctrl.lastNavStartAt = nil
             }
             if bridge?.store?.showMediaFloatingButton == true {
-                ctrl.scanMedia()
+                ctrl.scanMedia(blockedPatterns: bridge?.store?.blockedMediaPatterns ?? [])
             }
+        }
+        if let store = bridge?.store, (!store.blockedAdDomains.isEmpty || !store.blockedMediaPatterns.isEmpty) {
+            webView.evaluateJavaScript(store.buildCustomCosmeticScript(), completionHandler: nil)
         }
         onPageChange(tab.id, finalURL, title)
 
@@ -1370,6 +1388,22 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
                 ]
                 if let imgStr = validImageURL, let self = self {
                     items.append(self.makeImageSearchSubmenu(imageURLString: imgStr, currentTab: currentTab))
+                }
+                if let store = self?.bridge?.store, store.showBlockDomainMenu {
+                    let domain = BrowserStore.normalizeAdDomain(linkURL.absoluteString)
+                    if !domain.isEmpty {
+                        items.append(
+                            UIAction(title: "Chặn tên miền này", image: UIImage(systemName: "hand.raised.slash"), attributes: .destructive) { [weak self] _ in
+                                guard let self = self, let store = self.bridge?.store else { return }
+                                if let added = store.addBlockedAdDomain(domain) {
+                                    self.controller?.poolRef?.syncCustomBlockRules(for: store)
+                                    self.controller?.poolRef?.onBlockDomainNotice?("Đã chặn \(added)")
+                                } else {
+                                    self.controller?.poolRef?.onBlockDomainNotice?("Tên miền đã có trong danh sách chặn")
+                                }
+                            }
+                        )
+                    }
                 }
                 return UIMenu(title: linkURL.host ?? urlStr, children: items)
             }
