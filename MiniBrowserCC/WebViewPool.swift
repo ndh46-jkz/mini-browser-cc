@@ -1,0 +1,300 @@
+// MiniCC — WebViewPool.swift (split from WebViewContainer.swift; PiPLogger removed)
+import Foundation
+import WebKit
+import Combine
+
+/// LRU pool giữ tối đa 3 WKWebView sống trong RAM để xem PiP không bị ngắt khi đổi qua lại giữa 2-3 tab.
+final class WebViewPool: ObservableObject {
+    static let maxLiveWebViews = 3
+
+    private var entries: [UUID: WKWebView] = [:]
+    private var bridges: [UUID: BridgeManager] = [:]
+    private var pipHandlers: [UUID: PiPMessageHandler] = [:]
+    private var coordinators: [UUID: TabWebCoordinator] = [:]
+    private var lruOrder: [UUID] = []
+    private var appliedModes: [UUID: AdBlockMode] = [:]
+    private var videoFrames: [UUID: WKFrameInfo] = [:]
+    private var lastDiagAt: [UUID: Date] = [:]
+    @Published private(set) var activePiPTabID: UUID? = nil
+    var onPiPDiagnostic: ((String) -> Void)?
+    var onBlockDomainNotice: ((String) -> Void)?
+    var onVideoNetState: ((UUID, Bool, Bool, Double?, String) -> Void)?
+
+    /// D5 (F-07): Danh sách tabID đang có WKWebView sống trong RAM (tránh tắt PiP khi dọn trùng thủ công).
+    var liveTabIDs: Set<UUID> {
+        Set(entries.keys)
+    }
+
+    /// BUG-01: Kiểm tra tab đã có WKWebView sống trong pool chưa.
+    func hasLiveWebView(for tabID: UUID) -> Bool {
+        entries[tabID] != nil
+    }
+
+    /// BUG-01: Load URL trực tiếp vào đúng WKWebView của tabID (tránh load nhầm vào tab cũ khi đi từ HomeView).
+    func loadIfExists(tabID: UUID, urlString: String) {
+        guard let wv = entries[tabID], let url = URL(string: urlString) else { return }
+        touch(tabID)
+        wv.load(URLRequest(url: url))
+    }
+
+    func setAppliedMode(tabID: UUID, mode: AdBlockMode) {
+        appliedModes[tabID] = mode
+    }
+
+    func webView(for tab: BrowserTab,
+                 adBlockMode: AdBlockMode,
+                 searchEngine: SearchEngine,
+                 store: BrowserStore,
+                 controller: WebController,
+                 onPageChange: @escaping (UUID, String, String) -> Void,
+                 onOpenInGroup: @escaping (BrowserTab, String, Bool) -> Void,
+                 onOpenOutside: @escaping (String, Bool) -> Void,
+                 onOpenDuplicate: @escaping (BrowserTab, String) -> Void,
+                 onShareFile: @escaping (URL) -> Void,
+                 onBlockPopup: @escaping (String) -> Void) -> WKWebView {
+        touch(tab.id)
+
+        if let existing = entries[tab.id] {
+            if let bridge = bridges[tab.id] {
+                bridge.store = store
+                bridge.webView = existing
+            }
+            if let coord = coordinators[tab.id] {
+                coord.updateCallbacks(
+                    tab: tab,
+                    onPageChange: onPageChange,
+                    onOpenInGroup: onOpenInGroup,
+                    onOpenOutside: onOpenOutside,
+                onOpenDuplicate: onOpenDuplicate,
+                    onShareFile: onShareFile,
+                    onBlockPopup: onBlockPopup
+                )
+            }
+            controller.attachIfNeeded(webView: existing, tabID: tab.id, mode: adBlockMode)
+            if appliedModes[tab.id] != adBlockMode && activePiPTabID != tab.id {
+                appliedModes[tab.id] = adBlockMode
+                AdBlockManager.shared.apply(mode: adBlockMode, to: existing.configuration.userContentController) { [weak existing] in
+                    existing?.reload()
+                }
+            }
+            return existing
+        }
+
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.allowsPictureInPictureMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = .all
+
+        let bridge = BridgeManager()
+        bridge.store = store
+        bridge.onOpenExternal = { url, newTab in
+            if newTab {
+                if let active = store.activeTab {
+                    store.openChildTab(urlString: url, from: active, activate: true)
+                } else {
+                    store.openNewTab(urlString: url, title: "Đang tải…", activate: true)
+                }
+            } else {
+                controller.load(urlString: url, searchEngine: store.searchEngine)
+            }
+        }
+        bridge.onShareFile = { fileURL in
+            DispatchQueue.main.async {
+                onShareFile(fileURL)
+            }
+        }
+        config.userContentController.add(bridge, name: BridgeManager.handlerName)
+        let imgTrackerScript = WKUserScript(source: WebViewScripts.imgTrackerJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
+        config.userContentController.addUserScript(imgTrackerScript)
+
+        // v0.2.17: Chèn CSS chặn cục bộ ngay từ .atDocumentStart để không thoáng hiện ~1s khi tải trang / F5
+        if !store.blockedAdDomains.isEmpty || !store.blockedMediaPatterns.isEmpty {
+            let customRuleJS = store.buildCustomCosmeticScript()
+            let customRuleScript = WKUserScript(source: customRuleJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+            config.userContentController.addUserScript(customRuleScript)
+        }
+
+        // v0.2.9: Handler PiP riêng (không removeAllUserScripts để giữ imgTrackerScript; gỡ sạch ở remove(tabID:))
+        let pipHandler = PiPMessageHandler(tabID: tab.id, pool: self, store: store)
+        config.userContentController.add(pipHandler, name: PiPMessageHandler.handlerName)
+        let autoPiPScript = WKUserScript(source: WebViewScripts.autoPiPJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
+        config.userContentController.addUserScript(autoPiPScript)
+
+        let wv = WKWebView(frame: .zero, configuration: config)
+        wv.allowsBackForwardNavigationGestures = true
+        let coord = TabWebCoordinator(
+            tab: tab,
+            bridge: bridge,
+            controller: controller,
+            onPageChange: onPageChange,
+            onOpenInGroup: onOpenInGroup,
+            onOpenOutside: onOpenOutside,
+                onOpenDuplicate: onOpenDuplicate,
+            onShareFile: onShareFile,
+            onBlockPopup: onBlockPopup
+        )
+        wv.navigationDelegate = coord
+        wv.uiDelegate = coord
+        coord.attachObservers(to: wv)
+        bridge.webView = wv
+
+        pipHandler.webView = wv
+        entries[tab.id] = wv
+        bridges[tab.id] = bridge
+        pipHandlers[tab.id] = pipHandler
+        coordinators[tab.id] = coord
+
+        evictIfNeeded(excluding: tab.id)
+        appliedModes[tab.id] = adBlockMode
+        controller.attachIfNeeded(webView: wv, tabID: tab.id, mode: adBlockMode)
+
+        AdBlockManager.shared.apply(mode: adBlockMode, to: config.userContentController) {
+            let resolved = URLNormalizer.coerceInputToURL(tab.urlString, engine: searchEngine)
+            if resolved != URLNormalizer.homeURL, let url = URL(string: resolved) {
+                wv.load(URLRequest(url: url))
+            }
+        }
+        return wv
+    }
+
+    func updateCallbacksIfMounted(tab: BrowserTab,
+                                  onPageChange: @escaping (UUID, String, String) -> Void,
+                                  onOpenInGroup: @escaping (BrowserTab, String, Bool) -> Void,
+                                  onOpenOutside: @escaping (String, Bool) -> Void,
+                 onOpenDuplicate: @escaping (BrowserTab, String) -> Void,
+                                  onShareFile: @escaping (URL) -> Void,
+                                  onBlockPopup: @escaping (String) -> Void) {
+        if let coord = coordinators[tab.id] {
+            coord.updateCallbacks(
+                tab: tab,
+                onPageChange: onPageChange,
+                onOpenInGroup: onOpenInGroup,
+                onOpenOutside: onOpenOutside,
+                onOpenDuplicate: onOpenDuplicate,
+                onShareFile: onShareFile,
+                onBlockPopup: onBlockPopup
+            )
+        }
+    }
+
+    /// v0.2.16/v0.2.17: Áp ngay danh sách chặn cục bộ xuống mọi WKWebView đang sống và cập nhật script `.atDocumentStart` cho các lần tải/F5 sau.
+    func syncCustomBlockRules(for store: BrowserStore) {
+        let js = store.buildCustomCosmeticScript()
+        let hasRules = !store.blockedAdDomains.isEmpty || !store.blockedMediaPatterns.isEmpty
+        for (_, wv) in entries {
+            wv.evaluateJavaScript(js, completionHandler: nil)
+            let ucc = wv.configuration.userContentController
+            let kept = ucc.userScripts.filter { !$0.source.contains("minicc-custom-adblock") }
+            ucc.removeAllUserScripts()
+            for s in kept {
+                ucc.addUserScript(s)
+            }
+            if hasRules {
+                ucc.addUserScript(WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+            }
+        }
+    }
+
+        /// v0.2.10: Đồng bộ tức thời công tắc Auto-PiP xuống mọi WKWebView đang sống (cả main frame lẫn frame video gần nhất).
+    func syncAutoPiP(enabled: Bool) {
+        let js = "window.__miniccAutoPiP = \(enabled ? "true" : "false");"
+        for (tabID, wv) in entries {
+            wv.evaluateJavaScript(js, completionHandler: nil)
+            if let frame = videoFrames[tabID] {
+                wv.evaluateJavaScript(js, in: frame, in: .page, completionHandler: nil)
+            }
+        }
+    }
+
+    func recordVideoFrame(_ frame: WKFrameInfo, for tabID: UUID, reason: String = "scan") {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if reason == "play" || self.videoFrames[tabID] == nil {
+                self.videoFrames[tabID] = frame
+            }
+        }
+    }
+
+    func clearNavigationState(for tabID: UUID) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.videoFrames.removeValue(forKey: tabID)
+            if self.activePiPTabID == tabID {
+                self.activePiPTabID = nil
+            }
+        }
+    }
+
+    func setPiPActive(_ active: Bool, for tabID: UUID) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if active {
+                self.activePiPTabID = tabID
+            } else if self.activePiPTabID == tabID {
+                self.activePiPTabID = nil
+            }
+        }
+    }
+
+    func emitDiagnostic(_ message: String, for tabID: UUID) {
+        let now = Date()
+        if let last = lastDiagAt[tabID], now.timeIntervalSince(last) < 2.0 { return }
+        lastDiagAt[tabID] = now
+        DispatchQueue.main.async { [weak self] in
+            self?.onPiPDiagnostic?(message)
+        }
+    }
+
+    /// v0.2.10: Nút bật PiP 1 chạm từ app — ưu tiên nhắm vào frame chứa video đang phát gần nhất (kể cả iframe).
+    func triggerPiP(for tabID: UUID) {
+        guard let wv = entries[tabID] else {
+            onPiPDiagnostic?("Tab này chưa tải trang web")
+            return
+        }
+        let js = "typeof window.__miniccTryPiP === 'function' ? window.__miniccTryPiP() : 'missing';"
+        if let frame = videoFrames[tabID] {
+            wv.evaluateJavaScript(js, in: frame, in: .page) { [weak self] result in
+                if case .failure = result {
+                    wv.evaluateJavaScript(js, completionHandler: nil)
+                    self?.emitDiagnostic("Đang thử bật PiP ở khung chính…", for: tabID)
+                }
+            }
+        } else {
+            wv.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    func remove(tabID: UUID) {
+        lruOrder.removeAll { $0 == tabID }
+        coordinators[tabID]?.invalidateObservers()
+        if let wv = entries.removeValue(forKey: tabID) {
+            wv.stopLoading()
+            wv.configuration.userContentController.removeScriptMessageHandler(forName: BridgeManager.handlerName)
+            wv.configuration.userContentController.removeScriptMessageHandler(forName: PiPMessageHandler.handlerName)
+            wv.navigationDelegate = nil
+            wv.uiDelegate = nil
+            wv.removeFromSuperview()
+        }
+        bridges.removeValue(forKey: tabID)
+        pipHandlers.removeValue(forKey: tabID)
+        coordinators.removeValue(forKey: tabID)
+        appliedModes.removeValue(forKey: tabID)
+        videoFrames.removeValue(forKey: tabID)
+        lastDiagAt.removeValue(forKey: tabID)
+        if activePiPTabID == tabID {
+            activePiPTabID = nil
+        }
+    }
+
+    private func touch(_ id: UUID) {
+        lruOrder.removeAll { $0 == id }
+        lruOrder.append(id)
+    }
+
+    private func evictIfNeeded(excluding activeID: UUID) {
+        while lruOrder.count > Self.maxLiveWebViews {
+            guard let victim = lruOrder.first(where: { $0 != activeID && $0 != activePiPTabID }) else { break }
+            remove(tabID: victim)
+        }
+    }
+}
