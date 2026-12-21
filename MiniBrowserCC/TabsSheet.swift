@@ -1,4 +1,4 @@
-// TabsSheet.swift — MiniCC v0.3.0 (extracted from ContentView.swift)
+// TabsSheet.swift — MiniCC v0.3.5
 import SwiftUI
 
 struct BackHistorySheet: View {
@@ -365,17 +365,17 @@ struct TabsSheet: View {
                 if let parent = confirmCloseParent {
                     let children = visibleChildren(of: parent.id)
                     let count = children.count
-                    Button("Đóng cả nhánh (\(count + 1))", role: .destructive) {
+                    Button("Cả nhánh (\(count + 1))", role: .destructive) {
                         stageDelete([parent.id] + children.map { $0.id })
                         confirmCloseParent = nil
                     }
-                    Button("Đóng & đánh dấu cả nhánh Đã check") {
-                        commitPendingDeletes()
-                        store.closeGroup(rootID: parent.id, markChecked: true)
+                    Button("Đôn tab con") {
+                        stageDelete([parent.id])
                         confirmCloseParent = nil
                     }
-                    Button("Chỉ đóng tab mẹ (đôn tab con lên)") {
-                        stageDelete([parent.id])
+                    Button("Rã nhánh") {
+                        commitPendingDeletes()
+                        store.closeParentAndDissolveBranch(parent.id)
                         confirmCloseParent = nil
                     }
                     Button("Hủy", role: .cancel) {
@@ -459,6 +459,7 @@ struct TabsSheet: View {
 
     private func tabRow(_ tab: BrowserTab, isChild: Bool, childCount: Int, isExpanded: Bool) -> some View {
         let isActive = store.activeTabID == tab.id
+        let isParentWithChildren = !isChild && childCount > 0
         return HStack(spacing: 8) {
             if isChild {
                 Image(systemName: "arrow.turn.down.right")
@@ -506,7 +507,7 @@ struct TabsSheet: View {
                     .frame(maxWidth: 100, alignment: .trailing)
             }
 
-            if !isChild && childCount > 0 {
+            if isParentWithChildren {
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) {
                         if collapsedParents.contains(tab.id) {
@@ -516,24 +517,51 @@ struct TabsSheet: View {
                         }
                     }
                 } label: {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.caption.bold())
-                        .foregroundColor(.secondary)
-                        .frame(width: 30, height: 34)
-                        .contentShape(Rectangle())
+                    HStack(spacing: 3) {
+                        Text("\(childCount)")
+                            .font(.caption2.bold())
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption2.bold())
+                    }
+                    .foregroundColor(isExpanded ? .blue : .primary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(isExpanded ? Color.blue.opacity(0.14) : Color(.tertiarySystemFill))
+                    .clipShape(Capsule())
+                    .frame(minWidth: 38, minHeight: 34)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
             }
-
-            // v0.2.15: Đã bỏ nút × trên dòng tab (dùng vuốt trái để đóng tab lẻ/con, hoặc menu nhấn giữ cho nhóm có tab con).
         }
         .listRowInsets(EdgeInsets(top: 7, leading: 12, bottom: 7, trailing: 10))
+        .listRowBackground(
+            Group {
+                if isParentWithChildren {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color(.secondarySystemGroupedBackground))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(isActive ? Color.blue.opacity(0.75) : Color.primary.opacity(0.42), lineWidth: 2)
+                        )
+                        .padding(1)
+                } else {
+                    Color(.secondarySystemGroupedBackground)
+                }
+            }
+        )
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             if isChild || childCount == 0 {
                 Button(role: .destructive) {
                     stageDelete([tab.id])
                 } label: {
                     Label("Đóng", systemImage: "xmark.circle.fill")
+                }
+            } else {
+                Button(role: .destructive) {
+                    confirmCloseParent = tab
+                } label: {
+                    Label("Đóng", systemImage: "trash")
                 }
             }
         }
@@ -575,11 +603,8 @@ struct TabsSheet: View {
                     Button("Copy toàn bộ URL của nhánh", systemImage: "doc.on.doc.fill") {
                         UIPasteboard.general.string = store.exportGroupURLs(rootID: tab.id)
                     }
-                    Button("Đánh dấu cả nhánh Đã check", systemImage: "checkmark.circle.fill") {
-                        store.closeGroup(rootID: tab.id, markChecked: true)
-                    }
-                    Button("Đóng cả nhánh (\(childrenCount + 1))", systemImage: "trash", role: .destructive) {
-                        store.closeGroup(rootID: tab.id, markChecked: false)
+                    Button("Đóng", systemImage: "trash", role: .destructive) {
+                        confirmCloseParent = tab
                     }
                 }
             }
