@@ -21,6 +21,8 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
     var onShareFile: (URL) -> Void
     var onBlockPopup: (String) -> Void
     private weak var observedView: WKWebView?
+    private var needsProcessRestore = false
+    private var lastProcessRestore: TimeInterval?
     private var currentNavigation: WKNavigation?
     private(set) var pageEpoch = CallbackEpoch()
     private var queuedSnapshot: (epoch: UUID, metadata: Bool)?
@@ -116,6 +118,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         guard observedView === webView else { return }
+        needsProcessRestore = false
         currentNavigation = navigation
         pageEpoch.invalidate()
         if initialChildNavigation !== navigation { initialChildNavigation = nil }
@@ -216,6 +219,16 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
         initialChildHistory.item = nil
         bridge?.invalidateDocument()
         controller?.poolRef?.clearNavigationState(for: tab.id)
+        needsProcessRestore = true
+        restoreAfterTermination(webView)
+    }
+
+    func restoreAfterTermination(_ webView: WKWebView) {
+        guard needsProcessRestore, selectedController(for: webView) != nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let previous = lastProcessRestore, now - previous < 30 { return }
+        needsProcessRestore = false
+        lastProcessRestore = now
         webView.reload()
     }
 
@@ -250,7 +263,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
             }
         }
         if let store = bridge?.store, (!store.blockedAdDomains.isEmpty || !store.blockedMediaPatterns.isEmpty) {
-            webView.evaluateJavaScript(store.buildCustomCosmeticScript(), completionHandler: nil)
+            webView.evaluateJavaScript(store.customCosmeticScript(), completionHandler: nil)
         }
         syncLiveMetadata(from: webView)
 

@@ -582,8 +582,11 @@ struct ContentView: View {
         .tabCloseDialog($closeConfirmation, store: store) { choice in
             if choice == .promote { showTabs = true }
         }
-        .onChange(of: store.autoPiPOnFullscreen) { enabled in
-            webPool.syncAutoPiP(enabled: enabled)
+        .onChange(of: store.autoPiPOnFullscreen) { _ in
+            webPool.syncMediaPreferences(for: store)
+        }
+        .onChange(of: store.pipSpeed2x) { _ in
+            webPool.syncMediaPreferences(for: store)
         }
         .onChange(of: store.networkOverlayMode) { mode in
             networkMonitor.update(mode: mode, isVideoPlaying: webController.video.snapshot.playing)
@@ -641,6 +644,9 @@ struct ContentView: View {
         .onAppear {
             webController.onAuthPopup = { popupWV in
                 authPopupWebView = popupWV
+            }
+            webController.onAuthPopupClosed = { popup in
+                if authPopupWebView === popup { authPopupWebView = nil }
             }
         }
         .sheet(isPresented: $showURLStatusSheet) {

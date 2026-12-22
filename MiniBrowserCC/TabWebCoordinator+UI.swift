@@ -89,8 +89,8 @@ extension TabWebCoordinator: WKUIDelegate {
     }
 
     func webViewDidClose(_ webView: WKWebView) {
-        DispatchQueue.main.async { [weak self] in
-            self?.controller?.onAuthPopup?(nil)
+        DispatchQueue.main.async { [weak self, weak webView] in
+            if let webView { self?.controller?.onAuthPopupClosed?(webView) }
         }
     }
 
@@ -121,18 +121,24 @@ extension TabWebCoordinator: WKUIDelegate {
         let currentTab = self.tab
         let linkURL = elementInfo.linkURL
 
-        webView.evaluateJavaScript("window.__miniccLastImageURL || ''") { [weak self] result, _ in
+        let epoch = pageEpoch.value
+        webView.evaluateJavaScript("Date.now() - (window.__miniccLastImageAt || 0) < 2500 ? window.__miniccLastImageURL || '' : ''") { [weak self, weak webView] result, _ in
+            guard let self, let webView, self.pageEpoch.value == epoch,
+                  self.selectedController(for: webView) != nil else {
+                completionHandler(nil)
+                return
+            }
             let rawImg = (result as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let validImageURL: String? = (rawImg.hasPrefix("http://") || rawImg.hasPrefix("https://")) ? rawImg : nil
 
             // Ảnh đứng riêng (không bọc trong link) — chỉ thay menu nếu bắt được link ảnh http(s) hợp lệ
             guard let linkURL = linkURL else {
-                guard let imgStr = validImageURL, let self = self else {
+                guard let imgStr = validImageURL else {
                     completionHandler(nil)
                     return
                 }
-                let config = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
-                    guard let self = self else { return nil }
+                let config = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self, weak webView] _ in
+                    guard let self, let webView, self.pageEpoch.value == epoch, self.selectedController(for: webView) != nil else { return nil }
                     let searchMenu = self.makeImageSearchSubmenu(imageURLString: imgStr, currentTab: currentTab)
                     let openImg = UIAction(title: "Mở ảnh ở tab mới", image: UIImage(systemName: "arrow.up.right.square")) { [weak self] _ in
                         self?.onOpenInGroup(currentTab, imgStr, true)
@@ -144,7 +150,8 @@ extension TabWebCoordinator: WKUIDelegate {
             }
 
             let urlStr = linkURL.absoluteString
-            let config = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+            let config = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self, weak webView] _ in
+                guard let webView, self?.pageEpoch.value == epoch, self?.selectedController(for: webView) != nil else { return nil }
                 var items: [UIMenuElement] = [
                     UIAction(title: "Mở trong nhóm (chuyển tới)", image: UIImage(systemName: "arrow.right.square")) { _ in
                         self?.onOpenInGroup(currentTab, urlStr, true)
@@ -176,7 +183,6 @@ extension TabWebCoordinator: WKUIDelegate {
                             UIAction(title: "Chặn tên miền này", image: UIImage(systemName: "hand.raised.slash"), attributes: .destructive) { [weak self] _ in
                                 guard let self = self, let store = self.bridge?.store else { return }
                                 if let added = store.addBlockedAdDomain(domain) {
-                                    self.controller?.poolRef?.syncCustomBlockRules(for: store)
                                     self.controller?.poolRef?.onBlockDomainNotice?("Đã chặn \(added)")
                                 } else {
                                     self.controller?.poolRef?.onBlockDomainNotice?("Tên miền đã có trong danh sách chặn")

@@ -1,6 +1,25 @@
+import Foundation
+
 @main
 struct CallbackEpochRegression {
     static func main() {
+        let tab = UUID()
+        let first = PiPSource(tabID: tab, document: "frame-a", video: 1)
+        let second = PiPSource(tabID: tab, document: "frame-b", video: 1)
+        let sibling = PiPSource(tabID: tab, document: "frame-a", video: 2)
+        let otherTab = PiPSource(tabID: UUID(), document: "frame-a", video: 1)
+        var ownership = PiPOwnership()
+        ownership.update(first, active: true)
+        ownership.update(second, active: false)
+        ownership.update(sibling, active: false)
+        ownership.clear(tabID: otherTab.tabID)
+        precondition(ownership.source == first)
+        ownership.update(otherTab, active: true)
+        ownership.update(first, active: false)
+        precondition(ownership.source == otherTab)
+        ownership.clear(tabID: otherTab.tabID)
+        precondition(ownership.source == nil)
+
         var selected = CallbackEpoch()
         var page = CallbackEpoch()
         let a = selected.value

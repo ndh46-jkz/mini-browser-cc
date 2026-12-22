@@ -1818,6 +1818,17 @@ final class BrowserStore: ObservableObject {
         return blockedMediaPatterns.contains { !($0.isEmpty) && lower.contains($0) }
     }
 
+    private var cosmeticCache: (domains: [String], media: [String], script: String)?
+
+    func customCosmeticScript() -> String {
+        if let cached = cosmeticCache, cached.domains == blockedAdDomains, cached.media == blockedMediaPatterns {
+            return cached.script
+        }
+        let script = buildCustomCosmeticScript()
+        cosmeticCache = (blockedAdDomains, blockedMediaPatterns, script)
+        return script
+    }
+
     /// Sinh JS cục bộ nhẹ để ẩn banner theo danh sách domain người dùng chặn và dừng/ẩn video banner khớp mẫu đường dẫn.
     func buildCustomCosmeticScript() -> String {
         let domData = (try? JSONEncoder().encode(blockedAdDomains)) ?? Data("[]".utf8)
