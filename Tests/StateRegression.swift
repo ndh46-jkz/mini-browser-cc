@@ -126,6 +126,8 @@ struct StateRegression {
         store.tabs = [root, first, second]
         store.activeTabID = first.id
 
+        store.closeTransientTab(root.id)
+        precondition(store.tabs.count == 3)
         let request = store.requestTabClose(root.id, checkedURL: root.urlString)!
         precondition(request.childIDs == [first.id, second.id])
         precondition(store.tabs.count == 3 && store.checkedEntries.isEmpty)

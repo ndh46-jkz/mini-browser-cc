@@ -725,19 +725,19 @@ struct ContentView: View {
                 let blankID = tab.id
                 if let adopted = store.adoptStandaloneTab(existing, into: parentRootID) {
                     store.activeTabID = adopted.id
-                    store.closeTab(blankID)
+                    store.closeTransientTab(blankID)
                     store.showDuplicateToast(for: adopted, customMessage: "Đã đưa vào nhóm", isAdoption: true, canUndo: true)
                     return
                 }
                 store.activeTabID = existing.id
-                store.closeTab(blankID)
+                store.closeTransientTab(blankID)
                 store.showDuplicateToast(for: existing)
                 return
             }
             if tab.isHomeFromHold == true && !currentHasChildren && !currentHasGroup {
                 let holdID = tab.id
                 store.activeTabID = existing.id
-                store.closeTab(holdID)
+                store.closeTransientTab(holdID)
             } else {
                 store.activeTabID = existing.id
             }
@@ -786,14 +786,14 @@ struct ContentView: View {
                 if store.tabs.contains(where: { $0.id == prevID }) {
                     store.activeTabID = prevID
                 }
-                store.closeTab(holdID)
+                store.closeTransientTab(holdID)
             } else if let parentID = tab.groupRootID, store.childTabs(of: tab.id).isEmpty {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 let childID = tab.id
                 if store.tabs.contains(where: { $0.id == parentID }) {
                     store.activeTabID = parentID
                 }
-                store.closeTab(childID)
+                store.closeTransientTab(childID)
             }
             return
         }
@@ -812,7 +812,7 @@ struct ContentView: View {
                 if store.tabs.contains(where: { $0.id == parentID }) {
                     store.activeTabID = parentID
                 }
-                store.closeTab(childID)
+                store.closeTransientTab(childID)
             }
         }
     }

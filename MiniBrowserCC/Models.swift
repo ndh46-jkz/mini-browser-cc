@@ -719,8 +719,9 @@ final class BrowserStore: ObservableObject {
         return tabs.max(by: { ($0.lastAccessedAt ?? $0.createdAt) < ($1.lastAccessedAt ?? $1.createdAt) })?.id
     }
 
-    // Internal close for placeholders and Smart Back.
-    func closeTab(_ id: UUID) {
+    // Placeholder and Smart Back cleanup only has authority to close a leaf.
+    func closeTransientTab(_ id: UUID) {
+        guard !tabs.contains(where: { $0.groupRootID == id }) else { return }
         closeTabs([id])
     }
 
