@@ -1,39 +1,16 @@
 ---
 name: execute
-description: Triển khai yêu cầu MiniCC, kiểm tra hồi quy và theo dõi phát hành trong phạm vi được giao.
+description: Triển khai MiniCC, kiểm thử local và bàn giao PR cho Dot.
 ---
 
 # EXECUTE
 
-Khi chủ dự án giao yêu cầu triển khai:
+1. Đọc checkpoint CURRENT_STATE và kiểm tra nhánh, HEAD, thay đổi cục bộ, ref GitHub. Chọn FAST, STANDARD hoặc STRICT theo AGENTS.md. Áp dụng GUARD trước khi sửa.
+2. Chỉ đọc yêu cầu, symbol và dependency liên quan. Triển khai trên nhánh ứng viên. Kiểm tra diff, tương thích dữ liệu, lỗi và hồi quy theo rủi ro. Tái sử dụng bằng chứng còn hợp lệ. Với thay đổi thuần tài liệu, soát diff và phạm vi thay đổi.
+3. Cập nhật version khi thay đổi yêu cầu, commit và push nhánh ứng viên. Mở PR vào main ở trạng thái Draft trong khi chuẩn bị bàn giao.
+4. Ghi trong PR version, branch, SHA ứng viên, thay đổi chính, mức rủi ro, kết quả kiểm thử, điều kiện còn thiếu và workflow URL nếu đã có. Ghi rõ bằng chứng tái sử dụng và căn cứ. Gom cập nhật Drive ở cuối nhiệm vụ.
+5. Khi đã hoàn tất triển khai, kiểm thử và bàn giao, chuyển PR sang Ready for review rồi gắn nhãn `dot-cc-ready`. Nếu còn blocker thuộc phần Developer, giữ Draft và ghi rõ blocker.
+6. Kết thúc phiên ngay sau bàn giao. Dot nhận sự kiện PR và tiếp quản CI/CD, retry lỗi hạ tầng, merge và phát hành Latest theo R01. Codex không polling, chờ runner, merge hoặc publish.
+7. Nếu cần sửa sau bàn giao, đưa PR về Draft và gỡ nhãn trước khi push thay đổi. Kiểm thử lại theo phạm vi ảnh hưởng, cập nhật SHA và bằng chứng trong PR, rồi chuyển Ready và gắn lại nhãn để bàn giao SHA mới.
 
-1. Kiểm tra trạng thái và độ mới của checkout theo AGENTS.md, chọn FAST, STANDARD hoặc STRICT theo AGENTS.md và chỉ đọc ngữ cảnh liên quan.
-2. Hiểu nhu cầu thực sự, kiểm tra các tính năng liên quan.
-3. Tự tìm file và hàm cần sửa.
-4. Phân tích nguyên nhân gốc và ảnh hưởng toàn hệ thống.
-5. Chọn phương án triển khai phù hợp, tránh chồng bản vá.
-6. Sửa mã nguồn và bổ sung kiểm thử cần thiết.
-7. Kiểm tra diff, tính tương thích ngược và regression.
-8. Cập nhật phiên bản theo quy ước hiện có.
-9. Commit và tích hợp main theo phạm vi đã giao. Tái sử dụng test, CI và IPA đã xác minh khi đầu vào tương ứng giữ nguyên; chạy coordinator khi cần build mới. Ghi SHA thực sự build và SHA tích hợp nếu khác nhau. Với bản cập nhật IPA, chủ động phát hành Latest khi CI hợp lệ và đủ điều kiện AGENTS.md và GUARD.
-10. Theo dõi GitHub Actions nếu môi trường cho phép.
-11. Nếu build thất bại, tự đọc log, xác định nguyên nhân, sửa và thử lại. Không vô hiệu hóa kiểm thử để ép build xanh.
-12. Xác minh IPA mới từ đường tải Latest, giữ đường rollback và ghi trạng thái nghiệm thu thiết bị riêng.
-13. Gom cập nhật tài liệu trên Drive vào cuối nhiệm vụ hoặc checkpoint quan trọng.
-14. Báo cáo ngắn gọn và nhắc chủ dự án bấm Get IPA Latest khi đã xác minh bản phát hành sẵn sàng.
-
-## Đọc log build thất bại
-
-Ưu tiên GitHub plugin để đọc log chi tiết khi `gh` hoặc `curl` thất bại hoặc không khả dụng. Có thể dùng plugin ngay khi connector đã có quyền đọc.
-
-1. Dùng `fetch_commit_workflow_runs` với SHA cần kiểm tra và đúng loại sự kiện, ví dụ `push`.
-2. Dùng `fetch_workflow_run_jobs` với ID của run để xác định ID của job thất bại.
-3. Dùng `fetch_workflow_job_logs` với ID của job. Đối chiếu bước thất bại, thông báo lỗi và mã thoát trong log trước khi sửa.
-
-Nếu plugin không trả được log chi tiết, thử trang job trên GitHub Actions qua trình duyệt Cloud nếu có quyền truy cập. Báo rõ bước bị chặn nếu không đọc được log.
-
-Không tuyên bố đã hoàn thành bước nào nếu chưa thực sự thực hiện hoặc xác minh được bước đó.
-
-Nếu thiếu quyền hoặc công cụ, báo chính xác bước bị chặn và cách khắc phục tối thiểu.
-
-Áp dụng GUARD trước khi sửa. Khi đang HOLD, chờ lệnh thoát rõ ràng. Các nhiệm vụ chỉ đọc hoặc chỉ thiết lập tuân theo phạm vi riêng.
+HOLD và GUARD tiếp tục áp dụng. Dot giữ kiểm tra kỹ thuật và an toàn dữ liệu trước phát hành. Nghiệm thu iPhone mặc định diễn ra sau phát hành.
