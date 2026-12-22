@@ -80,6 +80,13 @@ jobs:
           xcrun swiftc --version | tee "$RUNNER_TEMP/swift-version"
           grep -E '^Apple Swift version 6\.1\.2 ' "$RUNNER_TEMP/swift-version"
           xcrun swiftc --version
+      - name: Test callback lifetimes and Keychain status handling
+        run: |
+          swiftc -O MiniBrowserCC/CallbackEpoch.swift Tests/CallbackEpochRegression.swift -o "$RUNNER_TEMP/callback-tests"
+          "$RUNNER_TEMP/callback-tests"
+          swiftc -O MiniBrowserCC/KeychainStore.swift Tests/KeychainRegression.swift -o "$RUNNER_TEMP/keychain-tests"
+          "$RUNNER_TEMP/keychain-tests"
+
       - name: Test extension origin grants
         run: |
           swiftc -O MiniBrowserCC/ExtensionOrigin.swift Tests/ExtensionTrustRegression.swift -o "$RUNNER_TEMP/extension-trust-tests"
