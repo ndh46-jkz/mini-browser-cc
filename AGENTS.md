@@ -30,6 +30,8 @@ Chủ dự án quyết định trải nghiệm và tính năng. Codex chịu tr�
 
 ## Chế độ làm việc
 
+- Trước mỗi nhiệm vụ, kiểm tra nhánh, `HEAD` và thay đổi chưa commit bằng `git status --short --branch` và `git rev-parse HEAD`. Xác minh ref mới nhất trên remote và đối chiếu với checkout. Dùng ref được giao hoặc `main` nếu không chỉ định.
+- Nếu checkout chậm hơn, đồng bộ fast-forward khi có thể mà vẫn bảo toàn thay đổi cục bộ. Nếu có thay đổi chưa lưu hoặc nhánh đã phân kỳ khiến đồng bộ không an toàn, dùng checkout riêng tại ref đã xác minh. Nếu không kiểm tra được remote, ghi rõ SHA đang dùng và giới hạn xác minh.
 - EXECUTE là mặc định cho yêu cầu triển khai. Theo [quy trình EXECUTE](.agents/skills/execute/SKILL.md). Quyền thao tác từ xa và phạm vi phát hành theo yêu cầu đang xử lý và quy định của repository.
 - Khi chủ dự án gọi `@hold` hoặc `$hold`, áp dụng [HOLD](.agents/skills/hold/SKILL.md) qua nhiều lượt cho đến lệnh triển khai rõ ràng.
 - Áp dụng [GUARD](.agents/skills/guard/SKILL.md) trước mọi thay đổi, kể cả khi đang HOLD.

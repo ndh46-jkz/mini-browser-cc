@@ -7,7 +7,7 @@ description: Triển khai yêu cầu MiniCC, kiểm tra hồi quy và theo dõi 
 
 Khi chủ dự án giao yêu cầu triển khai:
 
-1. Đọc trạng thái repository mới nhất và tài liệu dự án.
+1. Kiểm tra trạng thái và độ mới của checkout theo AGENTS.md, rồi đọc tài liệu dự án.
 2. Hiểu nhu cầu thực sự, kiểm tra các tính năng liên quan.
 3. Tự tìm file và hàm cần sửa.
 4. Phân tích nguyên nhân gốc và ảnh hưởng toàn hệ thống.
@@ -21,6 +21,16 @@ Khi chủ dự án giao yêu cầu triển khai:
 12. Nếu build thành công, xác minh IPA và release latest thực sự tương ứng với commit vừa triển khai.
 13. Cập nhật tài liệu dự án trên Google Drive nếu có quyền truy cập.
 14. Báo cáo ngắn gọn và nhắc chủ dự án bấm Get IPA Latest khi đã xác minh bản phát hành sẵn sàng.
+
+## Đọc log build thất bại
+
+Ưu tiên GitHub plugin để đọc log chi tiết khi `gh` hoặc `curl` thất bại hoặc không khả dụng. Có thể dùng plugin ngay khi connector đã có quyền đọc.
+
+1. Dùng `fetch_commit_workflow_runs` với SHA cần kiểm tra và đúng loại sự kiện, ví dụ `push`.
+2. Dùng `fetch_workflow_run_jobs` với ID của run để xác định ID của job thất bại.
+3. Dùng `fetch_workflow_job_logs` với ID của job. Đối chiếu bước thất bại, thông báo lỗi và mã thoát trong log trước khi sửa.
+
+Nếu plugin không trả được log chi tiết, thử trang job trên GitHub Actions qua trình duyệt Cloud nếu có quyền truy cập. Báo rõ bước bị chặn nếu không đọc được log.
 
 Không tuyên bố đã hoàn thành bước nào nếu chưa thực sự thực hiện hoặc xác minh được bước đó.
 
