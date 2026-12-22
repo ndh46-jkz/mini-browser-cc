@@ -39,6 +39,14 @@ struct ContentView: View {
     @StateObject private var networkMonitor = NetworkMonitor()
 
     @Environment(\.scenePhase) private var scenePhase
+    private struct ExtensionApproval: Identifiable {
+        let tabID: UUID
+        let document: ExtensionDocument
+        var id: UUID { document.id }
+    }
+
+    @State private var extensionApproval: ExtensionApproval?
+
     @State private var addressText: String = ""
     @State private var isURLEditing = false
     @State private var focusHomeSearch = false
@@ -231,6 +239,15 @@ struct ContentView: View {
                             .fill(Color.green)
                             .frame(height: 3)
                     }
+                }
+
+                if let active = store.activeTab, !active.isHome,
+                   let document = webPool.extensionTrustRequests[active.id] {
+                    Button("Cho phép extension trên trang này") {
+                        extensionApproval = ExtensionApproval(tabID: active.id, document: document)
+                    }
+                    .font(.footnote)
+                    .padding(.vertical, 6)
                 }
 
                 ZStack(alignment: .bottomTrailing) {
@@ -667,6 +684,16 @@ struct ContentView: View {
             if let url = shareFileURL {
                 ShareSheet(items: [url])
             }
+        }
+        .alert(item: $extensionApproval) { approval in
+            Alert(
+                title: Text("Cho phép extension?"),
+                message: Text("Cho phép \(approval.document.origin.address) dùng AI và bộ nhớ extension. Quyền áp dụng cho mã chạy trên địa chỉ này và được lưu trên máy."),
+                primaryButton: .default(Text("Cho phép")) {
+                    webPool.approveExtension(approval.document, tabID: approval.tabID)
+                },
+                secondaryButton: .cancel(Text("Hủy"))
+            )
         }
         .alert("Ghi chú lý do Đã check", isPresented: Binding(
             get: { editingCheckedEntryID != nil },

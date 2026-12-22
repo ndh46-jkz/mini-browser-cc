@@ -16,6 +16,15 @@ final class WebViewPool: ObservableObject {
     private var videoFrames: [UUID: WKFrameInfo] = [:]
     private var lastDiagAt: [UUID: Date] = [:]
     @Published private(set) var activePiPTabID: UUID? = nil
+    @Published private(set) var extensionTrustRequests: [UUID: ExtensionDocument] = [:]
+
+    func approveExtension(_ document: ExtensionDocument, tabID: UUID) {
+        guard bridges[tabID]?.approve(document) == true else { return }
+        for bridge in bridges.values {
+            bridge.applyTrust(for: document.origin)
+        }
+    }
+
     var onPiPDiagnostic: ((String) -> Void)?
     var onBlockDomainNotice: ((String) -> Void)?
     var onVideoNetState: ((UUID, Bool, Bool, Double?, String) -> Void)?
@@ -85,24 +94,26 @@ final class WebViewPool: ObservableObject {
         config.allowsPictureInPictureMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = .all
 
-        let bridge = BridgeManager()
+        let tabID = tab.id
+        let bridge = BridgeManager(tabID: tabID)
         bridge.store = store
-        bridge.onOpenExternal = { url, newTab in
+        bridge.onTrustRequest = { [weak self, weak bridge] request in
+            guard let self, let bridge, self.bridges[tabID] === bridge else { return }
+            if self.extensionTrustRequests[tabID] != request {
+                self.extensionTrustRequests[tabID] = request
+            }
+        }
+        bridge.onOpenExternal = { [weak self, weak store] url, newTab in
+            guard let self, let store, store.activeTabID == tabID,
+                  let source = store.tabs.first(where: { $0.id == tabID && !$0.isHome }),
+                  let sourceWebView = self.entries[tabID] else { return }
             if newTab {
-                if let active = store.activeTab {
-                    store.openChildTab(urlString: url, from: active, activate: true)
-                } else {
-                    store.openNewTab(urlString: url, title: "Đang tải…", activate: true)
-                }
+                store.openChildTab(urlString: url.absoluteString, from: source, activate: true)
             } else {
-                controller.load(urlString: url, searchEngine: store.searchEngine)
+                sourceWebView.load(URLRequest(url: url))
             }
         }
-        bridge.onShareFile = { fileURL in
-            DispatchQueue.main.async {
-                onShareFile(fileURL)
-            }
-        }
+        bridge.onShareFile = onShareFile
         config.userContentController.add(bridge, name: BridgeManager.handlerName)
         let imgTrackerScript = WKUserScript(source: WebViewScripts.imgTrackerJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
         config.userContentController.addUserScript(imgTrackerScript)
@@ -267,6 +278,16 @@ final class WebViewPool: ObservableObject {
     func remove(tabID: UUID) {
         lruOrder.removeAll { $0 == tabID }
         coordinators[tabID]?.invalidateObservers()
+        if let bridge = bridges.removeValue(forKey: tabID) {
+            bridge.invalidateDocument()
+            bridge.webView = nil
+        }
+        // Pool eviction can run while SwiftUI is updating a UIViewRepresentable.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.bridges[tabID] == nil,
+                  self.extensionTrustRequests[tabID] != nil else { return }
+            self.extensionTrustRequests.removeValue(forKey: tabID)
+        }
         if let wv = entries.removeValue(forKey: tabID) {
             wv.stopLoading()
             wv.configuration.userContentController.removeScriptMessageHandler(forName: BridgeManager.handlerName)
@@ -275,7 +296,6 @@ final class WebViewPool: ObservableObject {
             wv.uiDelegate = nil
             wv.removeFromSuperview()
         }
-        bridges.removeValue(forKey: tabID)
         pipHandlers.removeValue(forKey: tabID)
         coordinators.removeValue(forKey: tabID)
         appliedModes.removeValue(forKey: tabID)

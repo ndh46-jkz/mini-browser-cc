@@ -1,23 +1,36 @@
 import Foundation
 import WebKit
-import UIKit
 
 final class BridgeManager: NSObject, WKScriptMessageHandler {
     static let handlerName = "miniCCBridge"
 
     weak var webView: WKWebView?
     weak var store: BrowserStore?
-    var onOpenExternal: ((String, Bool) -> Void)?
+    var onOpenExternal: ((URL, Bool) -> Void)?
+    var onTrustRequest: ((ExtensionDocument?) -> Void)?
+    private let tabID: UUID
+    private let trust = ExtensionTrust()
+    private var document: ExtensionDocument?
+    private var injected = false
+    private static var activeAIRequests = 0
+    private static var lastAIRequest: TimeInterval = 0
+    private static let fileQueue = DispatchQueue(label: "local.minibrowser.cc.extension-storage", qos: .utility)
+    private static var pendingFileRequests = 0
+    private static let maxStorageBytes = 16 * 1024 * 1024
+
+    init(tabID: UUID) {
+        self.tabID = tabID
+    }
     var onShareFile: ((URL) -> Void)?
 
-    private var kvURL: URL {
+    private static var kvURL: URL {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Extensions", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("ext_kv.json")
     }
 
-    private var exportsDir: URL {
+    private static var exportsDir: URL {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Exports", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -60,34 +73,114 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
         }
     }
 
-    func injectExtensionsIfNeeded(into webView: WKWebView, for url: URL) {
-        guard let host = url.host?.lowercased(), host.contains("xamvn") else { return }
-        self.webView = webView
+    private var previousPage: (document: ExtensionDocument, injected: Bool)?
 
-        let envDict: [String: Any] = [
+    func beginNavigation() {
+        if let document { previousPage = (document, injected) }
+        document = nil
+        injected = false
+        onTrustRequest?(nil)
+    }
+
+    func resumePreviousPage() {
+        guard let page = previousPage else { return }
+        previousPage = nil
+        document = page.document
+        guard isCurrent(page.document) else {
+            invalidateDocument()
+            return
+        }
+        injected = page.injected
+        if !injected {
+            if trust.allows(page.document.origin) {
+                inject(page.document)
+            } else {
+                onTrustRequest?(page.document)
+            }
+        }
+    }
+
+    func invalidateDocument() {
+        previousPage = nil
+        document = nil
+        injected = false
+        onTrustRequest?(nil)
+    }
+
+    func pageDidFinish() {
+        guard document == nil, let url = webView?.url,
+              url.host?.lowercased().contains("xamvn") == true,
+              let origin = ExtensionOrigin(url: url),
+              FileManager.default.fileExists(atPath: Self.xamvnBundleURL.path) else { return }
+        let candidate = ExtensionDocument(origin: origin)
+        document = candidate
+        if trust.allows(origin) {
+            inject(candidate)
+        } else {
+            onTrustRequest?(candidate)
+        }
+    }
+
+    func approve(_ candidate: ExtensionDocument) -> Bool {
+        guard isCurrent(candidate), isActiveTab else { return false }
+        trust.approve(candidate.origin)
+        return true
+    }
+
+    func applyTrust(for origin: ExtensionOrigin) {
+        guard let document, document.origin == origin, isCurrent(document), trust.allows(origin) else { return }
+        onTrustRequest?(nil)
+        inject(document)
+    }
+
+    private var isActiveTab: Bool {
+        store?.activeTabID == tabID && store?.activeTab?.isHome == false
+    }
+
+    private func isCurrent(_ candidate: ExtensionDocument) -> Bool {
+        guard document == candidate, let url = webView?.url,
+              ExtensionOrigin(url: url) == candidate.origin,
+              store?.tabs.contains(where: { $0.id == tabID && !$0.isHome }) == true else { return false }
+        return true
+    }
+
+    private func inject(_ candidate: ExtensionDocument) {
+        guard !injected, isCurrent(candidate), let webView,
+              let bundleScript = try? String(contentsOf: Self.xamvnBundleURL, encoding: .utf8),
+              !bundleScript.isEmpty else { return }
+        let environment: [String: Any] = [
             "version": "0.2.1",
             "hasBridge": true,
             "platform": "ios-wkwebview",
             "activeProviders": KeychainStore.shared.activeProviders(),
             "safeAreaBottom": 0
         ]
-        if let envData = try? JSONSerialization.data(withJSONObject: envDict),
-           let envJSON = String(data: envData, encoding: .utf8) {
-            webView.evaluateJavaScript("window.__MINICC_ENV__ = \(envJSON);", completionHandler: nil)
-        }
-
-        guard let bundleScript = try? String(contentsOf: Self.xamvnBundleURL, encoding: .utf8),
-              !bundleScript.isEmpty else {
-            return
-        }
-        webView.evaluateJavaScript(bundleScript) { [weak self, weak webView] _, _ in
-            guard let wv = webView else { return }
-            self?.applyCompactLightningTrigger(to: wv)
+        guard let data = try? JSONSerialization.data(withJSONObject: [candidate.origin.address,
+                                                                      candidate.id.uuidString,
+                                                                      environment]),
+              let context = String(data: data, encoding: .utf8) else { return }
+        // Keep the bundle at script scope for compatibility. Check the origin again
+        // inside the renderer because evaluation crosses a process boundary.
+        injected = true
+        webView.evaluateJavaScript("""
+            (([origin, documentID, environment]) => {
+                if (location.origin !== origin) throw new Error("Extension origin changed");
+                window.__MINICC_ENV__ = environment;
+                window.__miniCCDocumentID = documentID;
+            })(\(context));
+            \(bundleScript)
+            """) { [weak self] _, error in
+            guard let self, self.isCurrent(candidate) else { return }
+            if error == nil {
+                self.applyCompactLightningTrigger(candidate)
+            } else {
+                self.injected = false
+            }
         }
     }
 
     /// Thu gọn nút nổi #xmcc-pill của xamvn_bundle.js thành icon tròn tia sét ⚡ kèm chấm xanh gọn gàng.
-    private func applyCompactLightningTrigger(to webView: WKWebView) {
+    private func applyCompactLightningTrigger(_ candidate: ExtensionDocument) {
         let compactJS = """
         (() => {
             if (!document.getElementById('minicc-xamvn-compact-css')) {
@@ -133,27 +226,34 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
             }
         })();
         """
-        webView.evaluateJavaScript(compactJS, completionHandler: nil)
+        evaluate(compactJS, for: candidate)
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == Self.handlerName,
-              message.frameInfo.isMainFrame,
-              let senderHost = message.frameInfo.request.url?.host?.lowercased(),
-              senderHost.contains("xamvn"),
+        let sender = message.frameInfo.securityOrigin
+        guard message.name == Self.handlerName, message.webView === webView,
+              message.frameInfo.isMainFrame, injected, let document, isCurrent(document),
+              ExtensionOrigin(scheme: sender.protocol, host: sender.host,
+                              port: sender.port == 0 ? nil : sender.port) == document.origin,
+              trust.allows(document.origin),
               let body = message.body as? [String: Any],
-              let reqID = body["id"] as? String,
-              let action = body["action"] as? String else {
-            return
+              let reqID = body["id"] as? String, reqID.utf8.count <= 1024,
+              let action = body["action"] as? String, action.utf8.count <= 32 else { return }
+        let payload = (body["payload"] as? [String: Any]) ?? [:]
+        handle(action, payload: payload) { [weak self] ok, data, error in
+            self?.sendCallback(id: reqID, ok: ok, data: data, error: error, for: document)
         }
-        let payload = body["payload"] as? [String: Any] ?? [:]
+    }
 
+    private typealias Reply = (Bool, [String: Any], String?) -> Void
+
+    private func handle(_ action: String, payload: [String: Any], reply: @escaping Reply) {
         switch action {
         case "ping":
-            sendCallback(id: reqID, ok: true, data: [
+            reply(true, [
                 "version": "0.2.1",
                 "providers": KeychainStore.shared.activeProviders()
-            ])
+            ], nil)
 
         case "ai_request":
             let providerRaw = (payload["provider"] as? String) ?? "google_ai_studio"
@@ -162,126 +262,168 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
             let system = (payload["system"] as? String) ?? ""
             let prompt = (payload["prompt"] as? String) ?? ""
             let rawMaxTokens = (payload["maxTokens"] as? Int) ?? 2048
-            let maxTokens = min(max(rawMaxTokens, 1), 8192)
-
-            let req = AIRequestPayload(
-                provider: provider,
-                model: model,
-                system: system,
-                prompt: prompt,
-                maxTokens: maxTokens
-            )
-            AIClient.shared.execute(req) { [weak self] result in
+            guard model.utf8.count <= 256, system.utf8.count <= 128 * 1024,
+                  prompt.utf8.count <= 512 * 1024 else {
+                reply(false, [:], "Yêu cầu AI quá lớn.")
+                return
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard Self.activeAIRequests < 2,
+                  Self.lastAIRequest == 0 || now - Self.lastAIRequest >= 1 else {
+                reply(false, [:], "Đang có yêu cầu AI. Hãy thử lại sau.")
+                return
+            }
+            Self.activeAIRequests += 1
+            Self.lastAIRequest = now
+            let req = AIRequestPayload(provider: provider, model: model, system: system,
+                                       prompt: prompt, maxTokens: min(max(rawMaxTokens, 1), 8192))
+            AIClient.shared.execute(req) { result in
                 DispatchQueue.main.async {
+                    Self.activeAIRequests -= 1
                     switch result {
                     case .success(let res):
                         var data: [String: Any] = ["text": res.text]
                         if let usage = res.usage { data["usage"] = usage }
-                        self?.sendCallback(id: reqID, ok: true, data: data)
+                        reply(true, data, nil)
                     case .failure(let err):
-                        self?.sendCallback(id: reqID, ok: false, error: err.localizedDescription)
+                        reply(false, [:], err.localizedDescription)
                     }
                 }
             }
 
         case "save_export":
-            let rawName = (payload["filename"] as? String) ?? "export_\(Int(Date().timeIntervalSince1970)).md"
-            var safeName = (rawName as NSString).lastPathComponent
-                .replacingOccurrences(of: "/", with: "_")
-                .replacingOccurrences(of: "\\", with: "_")
-                .replacingOccurrences(of: "..", with: "_")
-                .trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n"))
-            if safeName.isEmpty {
-                safeName = "export_\(Int(Date().timeIntervalSince1970)).md"
-            }
-            let content = (payload["content"] as? String) ?? ""
-            let baseDir = exportsDir.standardizedFileURL.resolvingSymlinksInPath()
-            let fileURL = baseDir.appendingPathComponent(safeName).standardizedFileURL.resolvingSymlinksInPath()
-            guard fileURL.path.hasPrefix(baseDir.path + "/") else {
-                sendCallback(id: reqID, ok: false, error: "Tên file không hợp lệ.")
+            guard isActiveTab, let candidate = document else {
+                reply(false, [:], "Hãy mở tab nguồn để xuất tệp.")
                 return
             }
-            do {
-                try content.write(to: fileURL, atomically: true, encoding: .utf8)
-                onShareFile?(fileURL)
-                sendCallback(id: reqID, ok: true, data: [
-                    "savedPath": "Documents/Exports/\(safeName)",
-                    "shared": true
-                ])
-            } catch {
-                sendCallback(id: reqID, ok: false, error: error.localizedDescription)
+            let rawName = (payload["filename"] as? String) ?? ""
+            let content = (payload["content"] as? String) ?? ""
+            guard rawName.utf8.count <= 240, content.utf8.count <= 4 * 1024 * 1024 else {
+                reply(false, [:], "Tệp xuất quá lớn.")
+                return
+            }
+            enqueueFileWork(reply: reply) {
+                let fileURL = try Self.saveExport(name: rawName, content: content)
+                return { [weak self] in
+                    guard let self, self.isCurrent(candidate) else { return }
+                    let shared = self.isActiveTab && self.onShareFile != nil
+                    if shared { self.onShareFile?(fileURL) }
+                    reply(true, ["savedPath": "Documents/Exports/\(fileURL.lastPathComponent)", "shared": shared], nil)
+                }
             }
 
         case "open_external":
-            let urlStr = (payload["url"] as? String) ?? ""
-            let newTab = (payload["newTab"] as? Bool) ?? true
-            if !urlStr.isEmpty {
-                DispatchQueue.main.async {
-                    self.onOpenExternal?(urlStr, newTab)
-                }
+            guard isActiveTab, let raw = payload["url"] as? String, raw.utf8.count <= 8192,
+                  let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
+                  scheme == "https" || scheme == "http",
+                  url.host?.isEmpty == false, url.user == nil, url.password == nil,
+                  let open = onOpenExternal else {
+                reply(false, [:], "Cần địa chỉ web hợp lệ và tab nguồn đang mở.")
+                return
             }
-            sendCallback(id: reqID, ok: true, data: ["opened": true])
+            reply(true, ["opened": true], nil)
+            open(url, (payload["newTab"] as? Bool) ?? true)
 
         case "set_badge":
-            let visible = (payload["visible"] as? Bool) ?? false
-            let text = (payload["text"] as? String) ?? ""
-            DispatchQueue.main.async {
-                self.store?.extensionBadgeVisible = visible
-                self.store?.extensionBadgeText = text
+            guard isActiveTab, let store else {
+                reply(false, [:], "Hãy mở tab nguồn.")
+                return
             }
-            sendCallback(id: reqID, ok: true, data: ["ok": true])
+            store.extensionBadgeVisible = (payload["visible"] as? Bool) ?? false
+            store.extensionBadgeText = String(((payload["text"] as? String) ?? "").prefix(256))
+            reply(true, ["ok": true], nil)
 
-        case "get_storage":
+        case "get_storage", "set_storage":
             let key = (payload["key"] as? String) ?? ""
-            let kv = loadKV()
-            if let val = kv[key] {
-                sendCallback(id: reqID, ok: true, data: ["value": val])
-            } else {
-                sendCallback(id: reqID, ok: true, data: ["value": NSNull()])
+            let value = payload["value"] as? String
+            guard key.utf8.count <= 1024, (value?.utf8.count ?? 0) <= 4 * 1024 * 1024,
+                  payload["value"] == nil || payload["value"] is NSNull || value != nil else {
+                reply(false, [:], "Dữ liệu lưu không hợp lệ hoặc quá lớn.")
+                return
             }
-
-        case "set_storage":
-            let key = (payload["key"] as? String) ?? ""
-            var kv = loadKV()
-            if let val = payload["value"] as? String {
-                kv[key] = val
-            } else {
-                kv.removeValue(forKey: key)
+            enqueueFileWork(reply: reply) {
+                var kv = try Self.loadKV()
+                if action == "get_storage" {
+                    let stored: Any = kv[key].map { $0 as Any } ?? NSNull()
+                    return { reply(true, ["value": stored], nil) }
+                }
+                kv[key] = value
+                let bytes = try JSONEncoder().encode(kv)
+                guard bytes.count <= Self.maxStorageBytes else { throw FileError.tooLarge }
+                try bytes.write(to: Self.kvURL, options: .atomic)
+                return { reply(true, ["ok": true], nil) }
             }
-            saveKV(kv)
-            sendCallback(id: reqID, ok: true, data: ["ok": true])
 
         default:
-            sendCallback(id: reqID, ok: false, error: "Action không được hỗ trợ: \(action)")
+            reply(false, [:], "Thao tác extension không được hỗ trợ.")
         }
     }
 
-    private func sendCallback(id: String, ok: Bool, data: [String: Any]? = nil, error: String? = nil) {
-        let envelope: [String: Any] = [
-            "ok": ok,
-            "data": data ?? [:],
-            "error": error as Any
-        ]
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: envelope),
-              let jsonString = String(data: jsonData, encoding: .utf8) else { return }
-        let escapedID = id.replacingOccurrences(of: "'", with: "\\'")
-        let js = "window.__miniCCCallback && window.__miniCCCallback('\(escapedID)', \(jsonString));"
-        DispatchQueue.main.async { [weak self] in
-            self?.webView?.evaluateJavaScript(js, completionHandler: nil)
+    private func evaluate(_ script: String, arguments: [String: Any] = [:], for candidate: ExtensionDocument) {
+        guard injected, isCurrent(candidate), trust.allows(candidate.origin), let webView else { return }
+        var arguments = arguments
+        arguments["origin"] = candidate.origin.address
+        arguments["documentID"] = candidate.id.uuidString
+        webView.callAsyncJavaScript("""
+            if (location.origin !== origin || window.__miniCCDocumentID !== documentID) return;
+            \(script)
+            """, arguments: arguments, in: nil, in: .page, completionHandler: nil)
+    }
+
+    private func sendCallback(id: String, ok: Bool, data: [String: Any], error: String?, for candidate: ExtensionDocument) {
+        let envelope: [String: Any] = ["ok": ok, "data": data, "error": error.map { $0 as Any } ?? NSNull()]
+        evaluate("window.__miniCCCallback?.(requestID, envelope);",
+                 arguments: ["requestID": id, "envelope": envelope], for: candidate)
+    }
+
+    private enum FileError: Error { case tooLarge, invalidPath }
+
+    private func enqueueFileWork(reply: @escaping Reply, _ work: @escaping () throws -> (() -> Void)) {
+        guard Self.pendingFileRequests < 8 else {
+            reply(false, [:], "Extension đang xử lý tệp. Hãy thử lại sau.")
+            return
+        }
+        Self.pendingFileRequests += 1
+        Self.fileQueue.async {
+            let completion: () -> Void
+            do {
+                completion = try work()
+            } catch {
+                completion = { reply(false, [:], "Không thể xử lý tệp extension hoặc dữ liệu quá lớn.") }
+            }
+            DispatchQueue.main.async {
+                Self.pendingFileRequests -= 1
+                completion()
+            }
         }
     }
 
-    private func loadKV() -> [String: String] {
-        guard let data = try? Data(contentsOf: kvURL),
-              let dict = try? JSONDecoder().decode([String: String].self, from: data) else {
+    private static func loadKV() throws -> [String: String] {
+        let file: FileHandle
+        do {
+            file = try FileHandle(forReadingFrom: kvURL)
+        } catch CocoaError.fileReadNoSuchFile {
             return [:]
         }
-        return dict
+        defer { try? file.close() }
+        let data = try file.read(upToCount: maxStorageBytes + 1) ?? Data()
+        guard data.count <= maxStorageBytes else { throw FileError.tooLarge }
+        return try JSONDecoder().decode([String: String].self, from: data)
     }
 
-    private func saveKV(_ dict: [String: String]) {
-        if let data = try? JSONEncoder().encode(dict) {
-            try? data.write(to: kvURL, options: .atomic)
+    private static func saveExport(name: String, content: String) throws -> URL {
+        var safeName = (name as NSString).lastPathComponent
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: "..", with: "_")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". \t\r\n"))
+        if safeName.isEmpty {
+            safeName = "export_\(Int(Date().timeIntervalSince1970)).md"
         }
+        let directory = exportsDir.standardizedFileURL.resolvingSymlinksInPath()
+        let destination = directory.appendingPathComponent(safeName).standardizedFileURL.resolvingSymlinksInPath()
+        guard destination.path.hasPrefix(directory.path + "/") else { throw FileError.invalidPath }
+        try content.write(to: destination, atomically: true, encoding: .utf8)
+        return destination
     }
 }

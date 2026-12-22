@@ -5,6 +5,7 @@ import WebKit
 final class TabWebCoordinator: NSObject, WKNavigationDelegate {
     var tab: BrowserTab
     weak var bridge: BridgeManager?
+    private weak var extensionNavigation: WKNavigation?
     weak var controller: WebController?
     var onPageChange: (UUID, String, String) -> Void
     var onOpenInGroup: (BrowserTab, String, Bool) -> Void
@@ -120,6 +121,8 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        extensionNavigation = navigation
+        bridge?.beginNavigation()
         DispatchQueue.main.async { [weak self] in
             guard let self = self, let ctrl = self.controller, ctrl.activeTabID == self.tab.id else { return }
             ctrl.resetNavigationTelemetry()
@@ -186,14 +189,24 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if extensionNavigation === navigation {
+            extensionNavigation = nil
+            // A failed provisional load leaves the previous document displayed.
+            bridge?.resumePreviousPage()
+        }
         handleNavigationError(error)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if extensionNavigation === navigation {
+            extensionNavigation = nil
+            bridge?.invalidateDocument()
+        }
         handleNavigationError(error)
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        bridge?.invalidateDocument()
         DispatchQueue.main.async { [weak self] in
             guard let self = self, let ctrl = self.controller, ctrl.activeTabID == self.tab.id else { return }
             ctrl.cancelStallTimer()
@@ -204,6 +217,8 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        extensionNavigation = nil
+        bridge?.invalidateDocument()
         controller?.poolRef?.clearNavigationState(for: tab.id)
         webView.reload()
     }
@@ -242,8 +257,9 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
         }
         onPageChange(tab.id, finalURL, title)
 
-        if let url = webView.url {
-            bridge?.injectExtensionsIfNeeded(into: webView, for: url)
+        if let navigation, extensionNavigation === navigation {
+            extensionNavigation = nil
+            bridge?.pageDidFinish()
         }
     }
 }
