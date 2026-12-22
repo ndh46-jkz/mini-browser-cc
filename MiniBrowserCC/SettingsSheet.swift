@@ -1,5 +1,6 @@
 // SettingsSheet.swift — MiniCC v0.3.5
 import SwiftUI
+import Security
 import UniformTypeIdentifiers
 import WebKit
 
@@ -114,19 +115,25 @@ struct SettingsSheet: View {
                     Button("Lưu API key") {
                         let bothEmpty = openRouterKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
                                         aiStudioKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        if bothEmpty && !KeychainStore.shared.activeProviders().isEmpty {
+                        if bothEmpty {
                             showClearKeysConfirm = true
                         } else {
-                            KeychainStore.shared.saveKey(openRouterKey, for: .openrouter)
-                            KeychainStore.shared.saveKey(aiStudioKey, for: .googleAIStudio)
-                            let active = KeychainStore.shared.activeProviders()
-                            aiStatusMsg = active.isEmpty ? "Đã xóa hết API key." : "Đã lưu cục bộ: \(active.joined(separator: ", "))."
+                            let edits: [(AIProvider, String)] = [
+                                (.openrouter, openRouterKey), (.googleAIStudio, aiStudioKey)
+                            ]
+                            aiStatusMsg = edits.compactMap { provider, value in
+                                guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                                let status = KeychainStore.shared.saveKey(value, for: provider)
+                                return status == errSecSuccess
+                                    ? "\(provider.displayName): đã lưu."
+                                    : "\(provider.displayName): lỗi lưu (\(status))."
+                            }.joined(separator: " ")
                         }
                     }
                     if !aiStatusMsg.isEmpty {
-                        Text(aiStatusMsg).font(.caption).foregroundColor(.green)
+                        Text(aiStatusMsg).font(.caption).foregroundColor(.secondary)
                     }
-                    Text("API key chỉ giữ trong Keychain trên máy, không bao giờ truyền sang JS và không đưa lên GitHub.")
+                    Text("Ô để trống giữ nguyên key khi lưu key còn lại. API key chỉ giữ trong Keychain trên máy, không bao giờ truyền sang JS và không đưa lên GitHub.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }
@@ -300,13 +307,16 @@ struct SettingsSheet: View {
             }
             .confirmationDialog("Xóa toàn bộ API key đã lưu?", isPresented: $showClearKeysConfirm, titleVisibility: .visible) {
                 Button("Xóa hết key", role: .destructive) {
-                    KeychainStore.shared.saveKey("", for: .openrouter)
-                    KeychainStore.shared.saveKey("", for: .googleAIStudio)
-                    aiStatusMsg = "Đã xóa hết API key."
+                    aiStatusMsg = AIProvider.allCases.map { provider in
+                        let status = KeychainStore.shared.deleteKey(for: provider)
+                        return status == errSecSuccess
+                            ? "\(provider.displayName): đã xóa."
+                            : "\(provider.displayName): lỗi xóa (\(status))."
+                    }.joined(separator: " ")
                 }
                 Button("Hủy", role: .cancel) {}
             } message: {
-                Text("Cả 2 ô API key đang trống. Bấm Lưu sẽ xóa key trong Keychain.")
+                Text("Cả 2 ô API key đang trống. Chọn Xóa hết key để xác nhận.")
             }
         }
     }

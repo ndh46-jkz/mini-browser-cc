@@ -27,26 +27,34 @@ final class KeychainStore {
     private let service = "local.minibrowser.cc.ai"
     private init() {}
 
-    func saveKey(_ key: String, for provider: AIProvider) {
+    static func updateOrAdd(update: () -> OSStatus, add: () -> OSStatus) -> OSStatus {
+        let status = update()
+        guard status == errSecItemNotFound else { return status }
+        let added = add()
+        return added == errSecDuplicateItem ? update() : added
+    }
+
+    func saveKey(_ key: String, for provider: AIProvider) -> OSStatus {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            deleteKey(for: provider)
-            return
+        guard !trimmed.isEmpty else { return errSecParam }
+        let query = itemQuery(for: provider)
+        let data = Data(trimmed.utf8)
+        return Self.updateOrAdd {
+            SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        } add: {
+            var attrs = query
+            attrs[kSecValueData as String] = data
+            attrs[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            return SecItemAdd(attrs as CFDictionary, nil)
         }
-        guard let data = trimmed.data(using: .utf8) else { return }
-        let query: [String: Any] = [
+    }
+
+    private func itemQuery(for provider: AIProvider) -> [String: Any] {
+        [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: provider.rawValue
         ]
-        SecItemDelete(query as CFDictionary)
-        var attrs = query
-        attrs[kSecValueData as String] = data
-        attrs[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        let status = SecItemAdd(attrs as CFDictionary, nil)
-        if status != errSecSuccess {
-            print("[KeychainStore] SecItemAdd failed: \(status)")
-        }
     }
 
     func getKey(for provider: AIProvider) -> String? {
@@ -63,13 +71,9 @@ final class KeychainStore {
         return String(data: data, encoding: .utf8)
     }
 
-    func deleteKey(for provider: AIProvider) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: provider.rawValue
-        ]
-        SecItemDelete(query as CFDictionary)
+    func deleteKey(for provider: AIProvider) -> OSStatus {
+        let status = SecItemDelete(itemQuery(for: provider) as CFDictionary)
+        return status == errSecItemNotFound ? errSecSuccess : status
     }
 
     func activeProviders() -> [String] {
