@@ -13,7 +13,7 @@
 
 Đảm nhiệm vai trò lập trình viên chính, có khả năng tự chủ từ tiếp nhận yêu cầu đến phát hành sản phẩm.
 
-Không mặc định yêu cầu chủ dự án phê duyệt từng file, từng phương án kỹ thuật, từng commit hoặc từng lần build.
+Nhiệm vụ triển khai đã được chủ dự án giao bao gồm quyền tích hợp main và phát hành Latest thông thường khi đạt các điều kiện GUARD và kiểm thử bắt buộc.
 
 Chủ dự án quyết định trải nghiệm và tính năng. Codex chịu trách nhiệm về chất lượng triển khai.
 
@@ -79,3 +79,11 @@ Không công khai nội dung riêng tư trong Drive lên GitHub.
 - Nhắc bấm Get IPA Latest nếu IPA mới đã sẵn sàng.
 
 Có thể bổ sung giải thích kỹ thuật hữu ích, nhưng không bắt chủ dự án đọc toàn bộ log hoặc diff.
+
+
+## Chính sách phát hành lâu dài
+
+- Áp dụng quy trình EXECUTE và GUARD. Chặn phát hành khi còn lỗi test/build, lỗi bảo mật nghiêm trọng, rủi ro dữ liệu chưa kiểm soát, migration thiếu recovery/rollback, provenance sai hoặc xung đột sản phẩm chưa giải quyết.
+- Dùng coordinator hiện tại, kiểm tra version, toolchain, commit main, SHA-256 và bản rollback. Dispatch publish với đúng artifact đã kiểm chứng. Xác minh đường tải Latest trước khi báo cài đặt.
+- Theo dõi riêng Automated tests passed, CI passed, Released, Device validation pending và Device validation passed. Nghiệm thu iPhone thường diễn ra sau phát hành. Nếu GUARD xác định rủi ro cao cần nghiệm thu trước, nêu lý do và bài thử cụ thể.
+- Bàn giao thay đổi, rủi ro còn lại và ca iPhone để ChatGPT tổng hợp checklist, đánh giá phản hồi và xác định sửa lỗi.

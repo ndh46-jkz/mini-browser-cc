@@ -172,6 +172,43 @@ def coordinate():
                 print(f"::warning::Could not cancel redundant run {run_id}: {error}")
 
 
+def sync_legacy_latest(manifest, require_fresh):
+    """Keep old shortcuts that hard-code the literal latest tag working."""
+    release = api("releases/tags/latest")
+    assets = {asset["name"]: asset for asset in release["assets"]}
+    name = "MiniBrowserCC.ipa"
+    digest = f"sha256:{manifest['ipa_sha256']}"
+    current = assets.get(name)
+    if current and current["digest"] == digest:
+        return
+    pending_name = f"{manifest['sha']}.pending.ipa"
+    pending = DIST / pending_name
+    shutil.copyfile(DIST / name, pending)
+    gh("release", "upload", "latest", str(pending), "--repo", REPO, "--clobber")
+    staged = next(asset for asset in api("releases/tags/latest")["assets"]
+                  if asset["name"] == pending_name)
+    require(staged["digest"] == digest, "Legacy download staging digest mismatch")
+
+    def rename(asset, filename):
+        return api(f"releases/assets/{asset['id']}", "-X", "PATCH", "-f", f"name={filename}")
+
+    require_fresh()
+    if current:
+        rollback = f"MiniBrowserCC-rollback-{current['id']}.ipa"
+        rename(current, rollback)
+    try:
+        rename(staged, name)
+    except subprocess.SubprocessError:
+        actual = api("releases/tags/latest")["assets"]
+        if current and not any(asset["name"] == name for asset in actual):
+            rename(current, name)
+        raise
+    gh("release", "edit", "latest", "--repo", REPO, "--latest=false",
+       "--notes", f"Compatibility download for MiniCC {manifest['version']}. "
+       f"Source: {manifest['sha']}. SHA-256: {manifest['ipa_sha256']}. "
+       "Older IPA assets are retained for rollback.")
+
+
 def publish():
     run_id = os.environ["SOURCE_RUN"]
     version = os.environ["RELEASE_VERSION"]
@@ -197,7 +234,8 @@ def publish():
                              "--json", "tagName,isDraft"))
     existing = next((release for release in releases if release["tagName"] == tag), None)
     if existing and not existing["isDraft"]:
-        print(f"Already published {tag}", flush=True)
+        require_fresh()
+        sync_legacy_latest(manifest, require_fresh)
         return
     if not existing:
         notes = (f"MiniCC {version} ({manifest['build']})\n\n"
@@ -213,6 +251,7 @@ def publish():
         require(validate(staged, sha) == manifest, "Draft asset verification failed")
     require_fresh()
     gh("release", "edit", tag, "--repo", REPO, "--draft=false", "--latest")
+    sync_legacy_latest(manifest, require_fresh)
 
 
 def stop(_signum, _frame):

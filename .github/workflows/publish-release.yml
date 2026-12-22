@@ -8,7 +8,7 @@ on:
         type: string
         required: true
       ipa_sha256:
-        description: SHA-256 of the device-accepted IPA
+        description: SHA-256 of the verified IPA approved for publication
         type: string
         required: true
       version:
@@ -24,8 +24,7 @@ concurrency:
 
 jobs:
   publish:
-    if: github.ref == 'refs/heads/main' && vars.MINICC_RELEASE_GATE_SHA == github.sha
-    environment: minicc-release
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

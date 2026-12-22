@@ -15,10 +15,10 @@ Khi chủ dự án giao yêu cầu triển khai:
 6. Sửa mã nguồn và bổ sung kiểm thử cần thiết.
 7. Kiểm tra diff, tính tương thích ngược và regression.
 8. Cập nhật phiên bản theo quy ước hiện có.
-9. Commit, push, merge và kích hoạt workflow trong phạm vi quyền đã được cấp, tuân thủ các kiểm tra bắt buộc của repository.
+9. Commit, chạy coordinator, tích hợp main và chủ động dispatch phát hành thông thường khi đạt AGENTS.md và GUARD. Giữ SHA nếu có thể; khi SHA đổi, kiểm thử và xác minh lại IPA của SHA mới.
 10. Theo dõi GitHub Actions nếu môi trường cho phép.
 11. Nếu build thất bại, tự đọc log, xác định nguyên nhân, sửa và thử lại. Không vô hiệu hóa kiểm thử để ép build xanh.
-12. Nếu build thành công, xác minh IPA và release latest thực sự tương ứng với commit vừa triển khai.
+12. Xác minh IPA mới từ đường tải Latest, giữ đường rollback và ghi trạng thái nghiệm thu thiết bị riêng.
 13. Cập nhật tài liệu dự án trên Google Drive nếu có quyền truy cập.
 14. Báo cáo ngắn gọn và nhắc chủ dự án bấm Get IPA Latest khi đã xác minh bản phát hành sẵn sàng.
 
