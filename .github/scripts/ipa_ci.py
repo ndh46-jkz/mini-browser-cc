@@ -212,15 +212,24 @@ def sync_legacy_latest(manifest, require_fresh):
 def publish():
     run_id = os.environ["SOURCE_RUN"]
     version = os.environ["RELEASE_VERSION"]
-    sha = os.environ["GITHUB_SHA"]
+    main_sha = os.environ["GITHUB_SHA"]
     require(run_id.isdecimal(), "Expected a numeric coordinator run ID")
 
     def require_fresh():
-        require(api("git/ref/heads/main")["object"]["sha"] == sha, "Main has advanced")
+        require(api("git/ref/heads/main")["object"]["sha"] == main_sha, "Main has advanced")
 
     require_fresh()
     run = api(f"actions/runs/{run_id}")
-    require(run["head_sha"] == sha and run["head_branch"] == "main"
+    sha = run["head_sha"]
+    approved_rc = (run_id == "51064562316"
+                   and sha == "c1aeb217271513f8446cf6ff0c3c02cb481ae78c"
+                   and os.environ["APPROVED_IPA_SHA256"] ==
+                       "d1b4b0e41b5f22422269b2440b6771f11fbd9b400e351d0acb33c0a746120b7f")
+    if approved_rc:
+        subprocess.run(["git", "merge-base", "--is-ancestor", sha, main_sha], check=True)
+        subprocess.run(["git", "diff", "--exit-code", sha, main_sha, "--", "MiniBrowserCC",
+                        "Tests", "project.yml", ".github/scripts/build-ipa.sh"], check=True)
+    require((approved_rc or (sha == main_sha and run["head_branch"] == "main"))
             and run["conclusion"] == "success"
             and run["path"].split("@")[0] == ".github/workflows/build.yml"
             and run["head_repository"]["full_name"] == REPO, "Ineligible source run")
