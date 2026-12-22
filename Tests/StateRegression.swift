@@ -103,6 +103,17 @@ struct StateRegression {
         let reopened = BrowserStore(documents: dir)
         try check(reopened.tabs == restored.tabs && reopened.bookmarks == restored.bookmarks)
         try check(reopened.checkedEntries == restored.checkedEntries && reopened.autoPiPOnFullscreen)
+        // Rollback from a separately copied snapshot must not inherit the
+        // source container's backup, recovery state, or pending close journal.
+        let rollback = dir.appendingPathComponent("rollback")
+        try files.createDirectory(at: rollback, withIntermediateDirectories: false)
+        let copy = rollback.appendingPathComponent(main.lastPathComponent)
+        try files.copyItem(at: main, to: copy)
+        let rollbackStore = BrowserStore(documents: rollback)
+        try check(!rollbackStore.recoveryRequired && rollbackStore.activeTabID == reopened.activeTabID)
+        try check(rollbackStore.tabs == reopened.tabs && rollbackStore.pendingDeletedIDs.isEmpty)
+        try check(rollbackStore.bookmarks == reopened.bookmarks && rollbackStore.checkedEntries == reopened.checkedEntries)
+        try check(rollbackStore.autoPiPOnFullscreen && read(copy) == read(main))
         if CommandLine.arguments.count == 2 {
             try files.copyItem(at: main, to: URL(fileURLWithPath: CommandLine.arguments[1]))
         }
