@@ -7,9 +7,9 @@ struct WebViewHost: UIViewRepresentable {
     let tab: BrowserTab
     let adBlockMode: AdBlockMode
     let searchEngine: SearchEngine
-    @ObservedObject var store: BrowserStore
-    @ObservedObject var controller: WebController
-    @ObservedObject var pool: WebViewPool
+    let store: BrowserStore
+    let controller: WebController
+    let pool: WebViewPool
     var onPageChange: (UUID, String, String) -> Void
     var onOpenInGroup: (BrowserTab, String, Bool) -> Void
     var onOpenOutside: (String, Bool) -> Void
@@ -25,7 +25,8 @@ struct WebViewHost: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
-        if controller.activeTabID != tab.id || uiView.subviews.isEmpty {
+        let mounted = pool.mountedWebView(for: tab.id)
+        if mounted?.superview !== uiView || controller.webView !== mounted || controller.activeTabID != tab.id {
             mountWebView(into: uiView)
         } else {
             pool.updateCallbacksIfMounted(

@@ -1,10 +1,23 @@
 // NetworkOverlayViews.swift — MiniCC v0.3.0 (extracted from ContentView.swift)
 import SwiftUI
 
+struct NetworkOverlay: View {
+    @ObservedObject var monitor: NetworkMonitor
+    let controller: WebController
+    let onTap: () -> Void
+
+    var body: some View {
+        if monitor.isVisible {
+            NetworkOverlayPillView(monitor: monitor, controller: controller, video: controller.video, onTap: onTap)
+        }
+    }
+}
+
 /// v0.2.17: Pill lưu lượng mạng tối giản 1 dòng (chấm trạng thái + tốc độ tải xuống).
 struct NetworkOverlayPillView: View {
     @ObservedObject var monitor: NetworkMonitor
     @ObservedObject var controller: WebController
+    @ObservedObject var video: VideoTelemetry
     let onTap: () -> Void
 
     private var statusColor: Color {
@@ -14,8 +27,8 @@ struct NetworkOverlayPillView: View {
         if let err = controller.lastErrorText, !err.isEmpty {
             return .red
         }
-        if controller.lastVideoWaiting {
-            let buffered = controller.lastVideoBuffered ?? 0
+        if video.snapshot.waiting {
+            let buffered = video.snapshot.buffered ?? 0
             if buffered < 5.0 {
                 return monitor.downBytesPerSec < 1024 ? .red : .orange
             }
@@ -55,14 +68,15 @@ struct NetworkOverlayPillView: View {
 struct NetworkDiagnoseSheet: View {
     @ObservedObject var monitor: NetworkMonitor
     @ObservedObject var controller: WebController
+    @ObservedObject var video: VideoTelemetry
     @Environment(\.dismiss) private var dismiss
     @State private var diagnoseText: String?
     @State private var isDiagnosing = false
 
     private var videoSummary: String {
-        if !controller.isVideoPlaying { return "Không phát" }
-        let buf = controller.lastVideoBuffered.map { String(format: "%.1fs", $0) } ?? "—"
-        return controller.lastVideoWaiting ? "Waiting · Đệm \(buf)" : "Playing · Đệm \(buf)"
+        if !video.snapshot.playing { return "Không phát" }
+        let buf = video.snapshot.buffered.map { String(format: "%.1fs", $0) } ?? "—"
+        return video.snapshot.waiting ? "Waiting · Đệm \(buf)" : "Playing · Đệm \(buf)"
     }
 
     var body: some View {
@@ -108,7 +122,7 @@ struct NetworkDiagnoseSheet: View {
                             .font(.system(size: 12, design: .monospaced))
                     }
                 }
-                if controller.lastVideoWaiting {
+                if video.snapshot.waiting {
                     Section {
                         Button {
                             guard !isDiagnosing else { return }

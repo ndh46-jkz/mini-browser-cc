@@ -18,7 +18,7 @@ struct StateRegression {
         try check(!store.recoveryRequired && store.tabs.count == 1 && !store.bookmarks.isEmpty)
         let parent = BrowserTab(urlString: "https://example.org/a", title: "A", groupTag: "A")
         let child = BrowserTab(urlString: "https://example.org/b", title: "B", groupRootID: parent.id, groupTag: "B")
-        store.tabs = [parent, child]
+        store.replaceTabs([parent, child])
         store.activeTabID = child.id
         store.bookmarks = []
         store.checkedEntries = [CheckedEntry(normalizedURL: "test", displayURL: "test", note: "note")]
@@ -27,7 +27,7 @@ struct StateRegression {
         let loaded = BrowserStore(documents: dir)
         try check(loaded.tabs == store.tabs && loaded.bookmarks.isEmpty && loaded.checkedEntries == store.checkedEntries)
         try check(loaded.activeTabID == child.id)
-        loaded.tabs[0].title = "updated"
+        loaded.updateMetadata(tabID: parent.id, url: parent.urlString, title: "updated")
         loaded.saveState()
         loaded.flushSaveState()
         loaded.flushSaveState()
@@ -75,7 +75,7 @@ struct StateRegression {
         try files.removeItem(at: backup)
         try files.createDirectory(at: backup, withIntermediateDirectories: false)
         let retry = BrowserStore(documents: dir)
-        retry.tabs[0].title = "retry"
+        retry.updateMetadata(tabID: parent.id, url: parent.urlString, title: "retry")
         retry.flushSaveState()
         try check(read(main) == second)
         try files.removeItem(at: backup)
@@ -95,7 +95,7 @@ struct StateRegression {
             let leaf = BrowserTab(urlString: "https://example.org/child/\(index)", title: "Child", groupRootID: root.id, groupTag: "child")
             large.append(contentsOf: [root, leaf])
         }
-        restored.tabs = large
+        restored.replaceTabs(large)
         restored.activeTabID = large.last?.id
         restored.bookmarks = [BookmarkItem(title: "Example", urlString: "https://example.org")]
         restored.autoPiPOnFullscreen = true
@@ -123,6 +123,9 @@ struct StateRegression {
         let closeDirectory = dir.appendingPathComponent("close")
         try files.createDirectory(at: closeDirectory, withIntermediateDirectories: false)
         try verifyTabClose(in: closeDirectory)
+        let indexDirectory = dir.appendingPathComponent("index")
+        try files.createDirectory(at: indexDirectory, withIntermediateDirectories: false)
+        verifyTabIndex(in: indexDirectory)
         let smartBackDirectory = dir.appendingPathComponent("smart-back")
         try files.createDirectory(at: smartBackDirectory, withIntermediateDirectories: false)
         let smartBack = BrowserStore(documents: smartBackDirectory)
@@ -137,7 +140,7 @@ struct StateRegression {
         let restoredChildStore = BrowserStore(documents: smartBackDirectory)
         precondition(!restoredChildStore.isNewChild(backgroundChild.id))
         precondition(restoredChildStore.smartBackParent(for: backgroundChild) == mother.id)
-        restoredChildStore.tabs.removeAll { $0.id == mother.id }
+        restoredChildStore.replaceTabs(restoredChildStore.tabs.filter { $0.id != mother.id })
         precondition(restoredChildStore.smartBackParent(for: backgroundChild) == nil)
         print("State regression passed")
     }
@@ -145,12 +148,13 @@ struct StateRegression {
     private static func verifyTabClose(in directory: URL) throws {
         let store = BrowserStore(documents: directory)
         let root = BrowserTab(urlString: "https://example.org/root", title: "Root", groupTag: "root")
-        let first = BrowserTab(urlString: "https://example.org/first", title: "First", groupRootID: root.id,
+        let first = BrowserTab(urlString: "https://example.org/first", title: "First",
+                               createdAt: Date(timeIntervalSince1970: 1), groupRootID: root.id,
                                groupTag: "first", wasAdopted: true)
-        let second = BrowserTab(urlString: "https://example.org/second", title: "Second", groupRootID: root.id,
-                                groupTag: "second")
+        let second = BrowserTab(urlString: "https://example.org/second", title: "Second",
+                                createdAt: Date(timeIntervalSince1970: 2), groupRootID: root.id, groupTag: "second")
         let extra = BrowserTab(urlString: "https://example.org/extra", title: "Extra", groupRootID: root.id)
-        store.tabs = [root, first, second]
+        store.replaceTabs([root, second, first])
         store.activeTabID = first.id
 
         store.closeTransientTab(root.id)
@@ -158,10 +162,10 @@ struct StateRegression {
         let request = store.requestTabClose(root.id, checkedURL: root.urlString)!
         precondition(request.childIDs == [first.id, second.id])
         precondition(store.tabs.count == 3 && store.checkedEntries.isEmpty)
-        store.tabs.append(extra)
+        store.replaceTabs(store.tabs + [extra])
         precondition(!store.confirmTabClose(request, choice: .branch))
         precondition(store.tabs.count == 4 && store.checkedEntries.isEmpty)
-        store.tabs.removeLast()
+        store.replaceTabs(Array(store.tabs.dropLast()))
 
         _ = store.requestTabClose(first.id, staged: true)
         let stagedRoot = store.requestTabClose(root.id, staged: true)!
@@ -175,23 +179,42 @@ struct StateRegression {
 
         let promote = store.requestTabClose(root.id, staged: true)!
         precondition(store.confirmTabClose(promote, choice: .promote))
-        store.tabs.append(extra)
+        store.replaceTabs(store.tabs + [extra])
         store.finishTabClosesAndFlush()
         precondition(store.tabs.count == 4 && store.pendingDeletedIDs.isEmpty)
-        store.tabs.removeLast()
+        store.replaceTabs(Array(store.tabs.dropLast()))
 
         var closed: [UUID] = []
         store.onTabClosed = { closed.append($0) }
+        // The list and search show the same projected branch while Undo is available.
         precondition(store.confirmTabClose(store.requestTabClose(root.id, staged: true)!, choice: .promote))
+        let preview = store.tabListSnapshot()
+        precondition(preview.clusters.only?.root.id == first.id)
+        precondition(preview.clusters.only?.children.map(\.id) == [second.id])
+        precondition(preview.search("First").only?.groupRootID == nil && preview.childCount(for: first.id) == 1)
+        precondition(preview.search("Second").only?.groupRootID == first.id)
+        precondition(store.activeTabID == first.id)
+        store.undoPendingTabClose()
+        precondition(store.tabListSnapshot().clusters.only?.root.id == root.id)
+        precondition(store.tab(withID: first.id)?.wasAdopted == true)
+        // The URL menu uses the same promotion, including when marking the parent checked.
+        let urlRequest = store.requestTabClose(root.id, checkedURL: root.urlString)!
+        precondition(store.confirmTabClose(urlRequest, choice: .promote))
+        precondition(store.checkedEntries.isEmpty && store.pendingDeletedIDs == [root.id])
+        store.undoPendingTabClose()
+        precondition(store.checkedEntries.isEmpty && store.pendingDeletedIDs.isEmpty)
+        precondition(store.confirmTabClose(urlRequest, choice: .promote))
         store.finishTabClosesAndFlush()
         store.finishTabClosesAndFlush()
         precondition(closed == [root.id])
-        precondition(store.tabs[0].groupRootID == nil && store.tabs[0].wasAdopted == nil)
-        precondition(store.tabs[1].groupRootID == first.id)
-        precondition(store.tabs.map(\.groupTag) == ["first", "second"])
+        precondition(store.tabs.map(\.id) == [second.id, first.id])
+        precondition(store.tab(withID: first.id)?.groupRootID == nil && store.tab(withID: first.id)?.wasAdopted == nil)
+        precondition(store.tab(withID: second.id)?.groupRootID == first.id)
+        precondition(store.tabs.map(\.groupTag) == ["second", "first"])
+        precondition(store.checkedEntries.only?.normalizedURL == root.normalizedKey)
         precondition(store.activeTabID == first.id)
 
-        store.tabs = [root, first, second]
+        store.replaceTabs([root, first, second])
         store.activeTabID = root.id
         store.checkedEntries = [CheckedEntry(normalizedURL: root.normalizedKey, displayURL: root.urlString, note: "keep")]
         precondition(store.confirmTabClose(store.requestTabClose(root.id, checkedURL: root.urlString)!, choice: .dissolve))
@@ -200,7 +223,7 @@ struct StateRegression {
         precondition(store.checkedEntries.count == 1 && store.checkedEntries[0].note == "keep")
 
         let leaves = (0..<20).map { BrowserTab(urlString: "https://example.org/\($0)", title: "Tab") }
-        store.tabs = [root] + leaves
+        store.replaceTabs([root] + leaves)
         store.activeTabID = leaves[0].id
         for tab in leaves { _ = store.requestTabClose(tab.id, staged: true) }
         store.undoPendingTabClose()
@@ -228,6 +251,57 @@ struct StateRegression {
         precondition(BrowserStore(documents: directory).activeTab?.isHome == true)
     }
 
+    private static func verifyTabIndex(in directory: URL) {
+        let store = BrowserStore(documents: directory)
+        let links = (0..<800).map { "https://example.org/link/\($0)" }
+        precondition(store.importURLsFromText(links.joined(separator: "\n")) == 800)
+        precondition(store.importURLsFromText(links.joined(separator: "\n")) == 0)
+        let active = store.activeTab!
+        let original = store.bestExistingTab(matching: links[90])!
+        let duplicate = store.openChildTab(urlString: links[90] + "?utm_source=test", from: active,
+                                           activate: false, bypassDedup: true)
+        precondition(store.bestExistingTab(matching: links[90])?.id == duplicate.id)
+        precondition(store.bestExistingTab(matching: links[90], excluding: duplicate.id)?.id == original.id)
+        precondition(store.bestExistingTab(matching: links[90], activePiPTabID: original.id)?.id == original.id)
+
+        func verifyAgainstScan() {
+            let eligible = store.tabs.filter { !$0.isHome && !URLNormalizer.isDedupExempt($0.urlString) }
+            precondition(store.duplicateTabCount == eligible.count - Set(eligible.map(\.normalizedKey)).count)
+            for root in store.tabs where root.groupRootID == nil {
+                precondition(store.childTabs(of: root.id) == store.tabs.filter { $0.groupRootID == root.id })
+            }
+        }
+
+        verifyAgainstScan()
+        let snapshot = store.tabListSnapshot()
+        store.activeTabID = original.id
+        precondition(store.tabListSnapshot() === snapshot)
+        precondition(snapshot.clusters(filter: .all, chip: "", activeRootID: store.tabListActiveRootID).first?.id == original.id)
+        store.updateMetadata(tabID: duplicate.id, url: duplicate.urlString, title: "Updated title")
+        precondition(store.tabListSnapshot().search("updated title").only?.id == duplicate.id)
+        precondition(store.duplicateTabCount == 1)
+        let exempt = "https://www.google.com/search?q=test"
+        store.updateMetadata(tabID: duplicate.id, url: exempt, title: "Search")
+        _ = store.openNewTab(urlString: exempt, activate: false)
+        precondition(store.bestExistingTab(matching: exempt) == nil && store.duplicateTabCount == 0)
+        store.detachChildTab(duplicate.id)
+        verifyAgainstScan()
+        store.updateMetadata(tabID: duplicate.id, url: links[91], title: "Duplicate")
+        precondition(store.duplicateTabCount == 1)
+        let removalCount = store.removeDuplicateTabs()
+        precondition(removalCount == 1)
+        verifyAgainstScan()
+
+        for tab in store.tabs.suffix(40) { _ = store.requestTabClose(tab.id, staged: true) }
+        store.undoPendingTabClose()
+        precondition(store.tabListSnapshot().count == store.tabs.count - 39)
+        store.finishTabClosesAndFlush()
+        verifyAgainstScan()
+        let reopened = BrowserStore(documents: directory)
+        precondition(reopened.tabs == store.tabs && reopened.duplicateTabCount == store.duplicateTabCount)
+        precondition(reopened.activeTabID == original.id)
+    }
+
     private static func verifyDeduplication(in directory: URL) throws {
         let store = BrowserStore(documents: directory)
         func assertGraph() {
@@ -240,7 +314,7 @@ struct StateRegression {
         let firstChild = BrowserTab(urlString: second.urlString, title: "B child", groupRootID: first.id, groupTag: "left")
         let secondChild = BrowserTab(urlString: first.urlString, title: "A child", groupRootID: second.id, groupTag: "right")
         let leaf = BrowserTab(urlString: "https://example.org/c", title: "C", groupRootID: second.id)
-        store.tabs = [first, firstChild, second, secondChild, leaf]
+        store.replaceTabs([first, firstChild, second, secondChild, leaf])
         store.activeTabID = first.id
         var closed: [UUID] = []
         store.onTabClosed = { [weak store] id in
@@ -260,7 +334,7 @@ struct StateRegression {
 
         let duplicateOfParent = BrowserTab(urlString: first.urlString, title: "Duplicate",
                                            groupRootID: first.id, groupTag: "promoted", wasAdopted: true)
-        store.tabs = [first, duplicateOfParent]
+        store.replaceTabs([first, duplicateOfParent])
         store.activeTabID = first.id
         precondition(store.removeDuplicateTabs() == 1)
         precondition(store.activeTabID == duplicateOfParent.id)
@@ -280,7 +354,7 @@ struct StateRegression {
                 BrowserTab(urlString: "https://example.org/\(next(28))", title: "Child \(index)",
                            groupRootID: roots[next(roots.count)].id, groupTag: next(2) == 0 ? nil : "tag")
             }
-            store.tabs = roots + children
+            store.replaceTabs(roots + children)
             let before = store.tabs
             let pip = before[next(before.count)]
             store.activeTabID = before[next(before.count)].id
@@ -295,4 +369,9 @@ struct StateRegression {
         precondition(!reopened.recoveryRequired && reopened.tabs == store.tabs)
     }
 
+}
+
+
+private extension Array {
+    var only: Element? { count == 1 ? first : nil }
 }

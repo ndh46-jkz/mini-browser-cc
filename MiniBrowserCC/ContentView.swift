@@ -36,7 +36,7 @@ struct ContentView: View {
     @EnvironmentObject var store: BrowserStore
     @StateObject private var webController = WebController()
     @StateObject private var webPool = WebViewPool()
-    @StateObject private var networkMonitor = NetworkMonitor()
+    @State private var networkMonitor = NetworkMonitor()
 
     private struct ExtensionApproval: Identifiable {
         let tabID: UUID
@@ -77,7 +77,7 @@ struct ContentView: View {
 
     private var activeTabIsParentWithChildren: Bool {
         guard let active = store.activeTab, active.groupRootID == nil else { return false }
-        return !store.childTabs(of: active.id).isEmpty
+        return store.hasChildren(active.id)
     }
 
     private var activeTabIsHome: Bool {
@@ -94,7 +94,8 @@ struct ContentView: View {
         guard let tab = store.activeTab else { return false }
         if isSmartHomeFromHold { return true }
         guard !tab.isHome else { return false }
-        return store.smartBackParent(for: tab) != nil && webPool.mountedWebView(for: tab.id)?.canGoBack != true
+        guard store.smartBackParent(for: tab) != nil else { return false }
+        return webPool.mountedWebView(for: tab.id)?.canGoBack != true
     }
 
     /// Ưu tiên URL thật trực tiếp từ WKWebView để menu thanh URL không dùng nhầm link cũ.
@@ -179,12 +180,12 @@ struct ContentView: View {
 
     @ViewBuilder
     private var floatingBottomRightOverlay: some View {
-        let showNetPill = store.networkOverlayMode != .off && networkMonitor.isVisible
+        let showNetPill = store.networkOverlayMode != .off
         let showMediaBtn = store.showMediaFloatingButton && !activeTabIsHome && !webController.detectedMediaURLs.isEmpty
         if showNetPill || showMediaBtn {
             VStack(alignment: .trailing, spacing: 6) {
                 if showNetPill {
-                    NetworkOverlayPillView(
+                    NetworkOverlay(
                         monitor: networkMonitor,
                         controller: webController,
                         onTap: { showNetworkPopover = true }
@@ -274,13 +275,7 @@ struct ContentView: View {
                                 controller: webController,
                                 pool: webPool,
                                 onPageChange: { changedID, newURL, newTitle in
-                                    guard let idx = store.tabs.firstIndex(where: { $0.id == changedID }),
-                                          !store.tabs[idx].isHome else { return }
-                                    if store.tabs[idx].urlString != newURL || store.tabs[idx].title != newTitle {
-                                        store.tabs[idx].urlString = newURL
-                                        store.tabs[idx].title = newTitle
-                                        store.saveState()
-                                    }
+                                    guard store.updateMetadata(tabID: changedID, url: newURL, title: newTitle) else { return }
                                     if store.activeTabID == changedID && !isURLEditing && addressText != newURL {
                                         addressText = newURL
                                     }
@@ -357,19 +352,7 @@ struct ContentView: View {
                     floatingBottomRightOverlay
                 }
 
-                ZStack(alignment: .leading) {
-                    Divider()
-                    if !activeTabIsHome && webController.isLoadingPage && webController.loadProgress > 0 && webController.loadProgress < 1 {
-                        GeometryReader { geo in
-                            Rectangle()
-                                .fill(Color.blue)
-                                .frame(width: max(8, geo.size.width * webController.loadProgress), height: 2)
-                                .animation(.easeOut(duration: 0.18), value: webController.loadProgress)
-                        }
-                        .frame(height: 2)
-                    }
-                }
-                .frame(height: 2)
+                PageProgressBar(progress: webController.progress, tabID: store.activeTabID, isHome: activeTabIsHome)
                 bottomBar
             }
 
@@ -572,14 +555,14 @@ struct ContentView: View {
                 showStatusToast(msg, isSevere: isSevere)
             }
             webPool.onVideoNetState = { tabID, playing, waiting, buffered, host in
-                guard tabID == store.activeTabID else { return }
-                webController.isVideoPlaying = playing
-                webController.lastVideoWaiting = waiting
-                webController.lastVideoBuffered = buffered
-                if !host.isEmpty { webController.lastVideoHost = host }
+                guard tabID == store.activeTabID, let view = webPool.mountedWebView(for: tabID),
+                      webController.presents(view, tabID: tabID) else { return }
+                let last = webController.video.snapshot
+                webController.video.update(.init(playing: playing, waiting: waiting, buffered: buffered,
+                                                 host: host.isEmpty ? last.host : host))
                 networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: playing)
             }
-            networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: webController.isVideoPlaying)
+            networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: webController.video.snapshot.playing)
         }
         .onChange(of: store.activeTabID) { _ in
             addressDraftTabID = nil
@@ -596,12 +579,14 @@ struct ContentView: View {
                 webController.detach()
             }
         }
-        .tabCloseDialog($closeConfirmation, store: store)
+        .tabCloseDialog($closeConfirmation, store: store) { choice in
+            if choice == .promote { showTabs = true }
+        }
         .onChange(of: store.autoPiPOnFullscreen) { enabled in
             webPool.syncAutoPiP(enabled: enabled)
         }
         .onChange(of: store.networkOverlayMode) { mode in
-            networkMonitor.update(mode: mode, isVideoPlaying: webController.isVideoPlaying)
+            networkMonitor.update(mode: mode, isVideoPlaying: webController.video.snapshot.playing)
         }
         .onChange(of: store.blockedAdDomains) { _ in
             webPool.syncCustomBlockRules(for: store)
@@ -616,7 +601,7 @@ struct ContentView: View {
             get: { groupPickerTabID != nil },
             set: { if !$0 { groupPickerTabID = nil } }
         )) {
-            if let tabID = groupPickerTabID, let tab = store.tabs.first(where: { $0.id == tabID }) {
+            if let tabID = groupPickerTabID, let tab = store.tab(withID: tabID) {
                 GroupPickerSheet(store: store, tab: tab) { message in
                     showQuickNotice(message)
                 }
@@ -667,7 +652,8 @@ struct ContentView: View {
         .sheet(isPresented: $showNetworkPopover) {
             NetworkDiagnoseSheet(
                 monitor: networkMonitor,
-                controller: webController
+                controller: webController,
+                video: webController.video
             )
         }
         .sheet(isPresented: $showBackHistory) {
@@ -719,7 +705,7 @@ struct ContentView: View {
         let target = URLNormalizer.coerceInputToURL(trimmed, engine: store.searchEngine)
         if target.lowercased() != URLNormalizer.homeURL,
            let existing = store.bestExistingTab(matching: target, excluding: tab.id, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID) {
-            let currentHasChildren = !store.childTabs(of: tab.id).isEmpty
+            let currentHasChildren = store.hasChildren(tab.id)
             let currentHasGroup = !(tab.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             // Nếu đang ở tab con trống (vd: mở từ "Mở tab con mới") và gõ/dán link trùng tab lẻ,
             // kéo tab lẻ đó vào nhánh của tab mẹ rồi đóng tab trống này.
@@ -786,7 +772,7 @@ struct ContentView: View {
             if tab.isHomeFromHold == true, let prevID = tab.prevTabID {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 let holdID = tab.id
-                if store.tabs.contains(where: { $0.id == prevID }) {
+                if store.tab(withID: prevID) != nil {
                     store.activeTabID = prevID
                 }
                 store.closeTransientTab(holdID)
@@ -810,11 +796,21 @@ struct ContentView: View {
         }
     }
 
+    private enum ToolbarAppearance: Equatable {
+        case back(icon: String, smart: Bool, home: Bool)
+        case tabs(count: Int, duplicates: Bool)
+    }
+
     private var bottomBar: some View {
-        HStack(alignment: .center, spacing: 10) {
+        let smartBack = isSmartBackActive
+        let backIcon = smartBack ? (store.activeTab?.wasAdopted == true ? "arrow.uturn.backward.circle" : "arrow.uturn.left") : "chevron.left"
+        let tabCount = store.tabs.count
+        let hasDuplicates = store.duplicateTabCount > 0
+        return HStack(alignment: .center, spacing: 6) {
             // Nút Quay lại dùng UIKit Tap+LongPress (tự đổi sang Smart Back ↩ xanh khi ở đầu Tab con)
             TapAndLongPressButton(
-                minimumDuration: 0.38,
+                appearance: ToolbarAppearance.back(icon: backIcon, smart: smartBack, home: activeTabIsHome),
+                label: "Quay lại",
                 onTap: handleBackTap,
                 onLongPress: {
                     guard !activeTabIsHome else { return }
@@ -826,14 +822,14 @@ struct ContentView: View {
                     }
                 }
             ) {
-                Image(systemName: isSmartBackActive ? (store.activeTab?.wasAdopted == true ? "arrow.uturn.backward.circle" : "arrow.uturn.left") : "chevron.left")
+                Image(systemName: backIcon)
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(isSmartBackActive ? .blue : (activeTabIsHome ? .secondary : .primary))
+                    .foregroundColor(smartBack ? .blue : (activeTabIsHome ? .secondary : .primary))
                     .frame(width: 34, height: 34)
-                    .background(isSmartBackActive ? Color.blue.opacity(0.14) : Color.clear)
+                    .background(smartBack ? Color.blue.opacity(0.14) : Color.clear)
                     .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
-            .frame(width: 34, height: 36)
+            .frame(width: 44, height: 44)
 
             HStack(spacing: 4) {
                 if !activeTabIsHome {
@@ -934,7 +930,8 @@ struct ContentView: View {
 
             // Nút Tabs vuông dùng UIKit Tap+LongPress (cố định khung 34x36 để không nhô khi bật phím)
             TapAndLongPressButton(
-                minimumDuration: 0.38,
+                appearance: ToolbarAppearance.tabs(count: tabCount, duplicates: hasDuplicates),
+                label: "Tab (\(tabCount))",
                 onTap: {
                     URLTextField.dismissKeyboard()
                     showTabs = true
@@ -956,31 +953,56 @@ struct ContentView: View {
                 }
             ) {
                 ZStack(alignment: .topTrailing) {
-                    Text("\(store.tabs.count)")
+                    Text("\(tabCount)")
                         .font(.caption.bold())
                         .frame(width: 28, height: 28)
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary, lineWidth: 1.5))
-                    if store.duplicateTabCount > 0 {
+                    if hasDuplicates {
                         Circle()
                             .fill(Color.orange)
                             .frame(width: 9, height: 9)
                             .offset(x: 3, y: -3)
                     }
                 }
-                .frame(width: 34, height: 36)
+                .frame(width: 44, height: 44)
             }
-            .frame(width: 34, height: 36)
+            .frame(width: 44, height: 44)
 
             Button {
                 showSettings = true
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.system(size: 18))
-                    .frame(width: 32, height: 36)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
         }
         .frame(height: 52)
         .padding(.horizontal, 10)
         .background(Color(.systemBackground))
+    }
+}
+
+
+private struct PageProgressBar: View {
+    @ObservedObject var progress: LoadProgressState
+    let tabID: UUID?
+    let isHome: Bool
+
+    var body: some View {
+        let state = progress.snapshot
+        ZStack(alignment: .leading) {
+            Divider()
+            if !isHome && state.tabID == tabID && state.loading && state.fraction > 0 && state.fraction < 1 {
+                GeometryReader { geometry in
+                    Rectangle()
+                        .fill(Color.blue)
+                        .frame(width: min(geometry.size.width, max(8, geometry.size.width * state.fraction)), height: 2)
+                        .animation(.easeOut(duration: 0.12), value: state.fraction)
+                }
+            }
+        }
+        .frame(height: 2)
+        .accessibilityHidden(true)
     }
 }

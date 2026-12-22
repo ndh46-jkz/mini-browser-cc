@@ -36,6 +36,7 @@ final class NetworkMonitor: ObservableObject {
 
     func update(mode newMode: NetworkOverlayMode, isVideoPlaying playing: Bool) {
         let modeChanged = (mode != newMode)
+        guard modeChanged || isVideoPlaying != playing else { return }
         mode = newMode
         isVideoPlaying = playing
 

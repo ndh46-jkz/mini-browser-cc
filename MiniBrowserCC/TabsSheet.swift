@@ -29,13 +29,6 @@ struct BackHistorySheet: View {
     }
 }
 
-enum TabFilterSection: String, CaseIterable, Identifiable {
-    case all = "Tất cả"
-    case group = "Nhóm thẻ"
-    case domain = "Domain"
-    var id: String { rawValue }
-}
-
 /// Bảng chọn nhóm thẻ tùy chỉnh (dùng chung cho nhấn giữ thanh URL & nhấn giữ thẻ tab).
 struct GroupPickerSheet: View {
     @ObservedObject var store: BrowserStore
@@ -135,103 +128,42 @@ struct TabsSheet: View {
     @State private var groupTargetTab: BrowserTab?
     @State private var closeConfirmation: TabCloseConfirmation?
     @State private var dismissAfterClose = false
-    @State private var didInitExpand = false
     private var pendingDeletedIDs: Set<UUID> { store.pendingDeletedIDs }
 
+    init(store: BrowserStore, liveTabIDs: Set<UUID>, activePiPTabID: UUID?) {
+        self.store = store
+        self.liveTabIDs = liveTabIDs
+        self.activePiPTabID = activePiPTabID
+        let rootID = store.tabListActiveRootID
+        _collapsedParents = State(initialValue: Set(store.tabListSnapshot().clusters.lazy
+            .filter { $0.id != rootID }.map(\.id)))
+    }
+
     private func requestClose(_ tab: BrowserTab, markChecked: Bool = false, dismissOnClose: Bool = false) {
+        guard let live = store.tab(withID: tab.id) else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         withAnimation(.easeOut(duration: 0.16)) {
-            closeConfirmation = store.requestTabClose(tab.id, checkedURL: markChecked ? tab.urlString : nil,
+            closeConfirmation = store.requestTabClose(tab.id, checkedURL: markChecked ? live.urlString : nil,
                                                      staged: !markChecked)
         }
         dismissAfterClose = dismissOnClose
         if dismissOnClose && closeConfirmation == nil { dismiss() }
     }
 
-    private struct TabCluster: Identifiable {
-        let root: BrowserTab
-        let children: [BrowserTab]
-        let latestAt: Date
-        let hasActive: Bool
-        var id: UUID { root.id }
-    }
-
-    private var activeRootID: UUID? {
-        guard let active = store.activeTab else { return nil }
-        return store.groupRootID(for: active)
-    }
-
-    private var openDomains: [String] {
-        var result: [String] = []
-        var seen = Set<String>()
-        let hidden = pendingDeletedIDs
-        for tab in store.tabs where !tab.isHome && !hidden.contains(tab.id) {
-            let d = tab.domain
-            if seen.insert(d).inserted {
-                result.append(d)
-            }
-        }
-        return result.sorted()
-    }
-
     private var chipOptions: [String] {
         switch filterSection {
         case .all: return []
-        case .group: return store.activeTabGroups
-        case .domain: return openDomains
-        }
-    }
-
-    private var sortedClusters: [TabCluster] {
-        let hidden = pendingDeletedIDs
-        let visibleTabs = hidden.isEmpty ? store.tabs : store.tabs.filter { !hidden.contains($0.id) }
-        let tabIDs = Set(visibleTabs.map { $0.id })
-
-        var roots: [BrowserTab] = []
-        roots.reserveCapacity(visibleTabs.count)
-        var childrenByRoot: [UUID: [BrowserTab]] = [:]
-
-        for tab in visibleTabs {
-            if let rootID = tab.groupRootID, tabIDs.contains(rootID) {
-                childrenByRoot[rootID, default: []].append(tab)
-            } else {
-                roots.append(tab)
-            }
-        }
-
-        let activeID = store.activeTabID
-        let currentRootID = activeRootID
-
-        var clusters: [TabCluster] = []
-        clusters.reserveCapacity(roots.count)
-        for root in roots {
-            let children = (childrenByRoot[root.id] ?? []).sorted { $0.createdAt > $1.createdAt }
-            let latestAt = children.reduce(root.createdAt) { max($0, $1.createdAt) }
-            let hasActive = (root.id == currentRootID) || (root.id == activeID) || children.contains(where: { $0.id == activeID })
-            clusters.append(TabCluster(root: root, children: children, latestAt: latestAt, hasActive: hasActive))
-        }
-
-        if filterSection == .group, !selectedChip.isEmpty {
-            clusters = clusters.filter { cluster in
-                let rootMatch = cluster.root.groupTag?.caseInsensitiveCompare(selectedChip) == .orderedSame
-                let childMatch = cluster.children.contains { $0.groupTag?.caseInsensitiveCompare(selectedChip) == .orderedSame }
-                return rootMatch || childMatch
-            }
-        } else if filterSection == .domain, !selectedChip.isEmpty {
-            clusters = clusters.filter { cluster in
-                cluster.root.domain == selectedChip || cluster.children.contains { $0.domain == selectedChip }
-            }
-        }
-
-        return clusters.sorted { lhs, rhs in
-            if lhs.hasActive != rhs.hasActive { return lhs.hasActive }
-            return lhs.latestAt > rhs.latestAt
+        case .group: return store.tabListSnapshot().groups
+        case .domain: return store.tabListSnapshot().domains
         }
     }
 
     var body: some View {
         let dupCount = store.duplicateTabCount
-        let clusters = searchText.isEmpty ? sortedClusters : []
+        let snapshot = store.tabListSnapshot()
+        let clusters = searchText.isEmpty
+            ? snapshot.clusters(filter: filterSection, chip: selectedChip, activeRootID: store.tabListActiveRootID)
+            : []
         return NavigationView {
             List {
                 if dupCount > 0 {
@@ -250,21 +182,10 @@ struct TabsSheet: View {
                 }
 
                 if !searchText.isEmpty {
-                    let hidden = pendingDeletedIDs
-                    let matched = store.tabs
-                        .filter {
-                            !hidden.contains($0.id) && (
-                                $0.title.localizedCaseInsensitiveContains(searchText) ||
-                                $0.urlString.localizedCaseInsensitiveContains(searchText) ||
-                                ($0.groupTag?.localizedCaseInsensitiveContains(searchText) == true)
-                            )
-                        }
-                        .sorted { $0.createdAt > $1.createdAt }
-                    let childCounts = Dictionary(grouping: store.tabs.filter { !hidden.contains($0.id) }.compactMap(\.groupRootID),
-                                                 by: { $0 }).mapValues(\.count)
+                    let matched = snapshot.search(searchText)
                     Section("Kết quả tìm kiếm (\(matched.count))") {
                         ForEach(matched) { tab in
-                            tabRow(tab, isChild: tab.groupRootID != nil, childCount: childCounts[tab.id] ?? 0, isExpanded: false, canExpand: false)
+                            tabRow(tab, isChild: tab.groupRootID != nil, childCount: snapshot.childCount(for: tab.id), isExpanded: false, canExpand: false)
                         }
                     }
                 } else if clusters.isEmpty {
@@ -290,13 +211,6 @@ struct TabsSheet: View {
             .listStyle(.insetGrouped)
             .compactSectionSpacing()
             .searchable(text: $searchText, prompt: "Tìm tab…")
-            .onAppear {
-                if !didInitExpand {
-                    didInitExpand = true
-                    // Mặc định thu gọn tất cả cụm, CHỈ bung cụm tab mẹ đang mở (tính 1 vòng O(N) không sắp xếp lại)
-                    collapsedParents = Set(clusters.filter { !$0.hasActive }.map { $0.root.id })
-                }
-            }
             .safeAreaInset(edge: .bottom) {
                 if !pendingDeletedIDs.isEmpty {
                     HStack(spacing: 12) {
@@ -325,10 +239,10 @@ struct TabsSheet: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .tabCloseDialog($closeConfirmation, store: store) {
-                if dismissAfterClose { dismiss() }
+            .tabCloseDialog($closeConfirmation, store: store) { choice in
+                if dismissAfterClose && choice != .promote { dismiss() }
             }
-            .navigationTitle("Tab (\(max(0, store.tabs.count - pendingDeletedIDs.count)))")
+            .navigationTitle("Tab (\(snapshot.count))")
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("Tab mới") {
@@ -415,14 +329,11 @@ struct TabsSheet: View {
 
             Button {
                 store.commitPendingTabCloses()
-                if store.tabs.contains(where: { $0.id == tab.id }) {
-                    store.activeTabID = tab.id
-                    store.saveState()
-                }
+                if store.tab(withID: tab.id) != nil { store.activeTabID = tab.id }
                 dismiss()
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(tab.title.isEmpty ? tab.domain : tab.title)
+                    Text(tab.title.isEmpty ? store.tabListSnapshot().domain(for: tab) : tab.title)
                         .font(isActive ? .subheadline.bold() : .subheadline)
                         .foregroundColor(isActive ? .blue : .primary)
                         .lineLimit(1)
@@ -529,17 +440,21 @@ struct TabsSheet: View {
             }
             if isChild {
                 Button("Tách khỏi tab mẹ", systemImage: "arrow.up.right.square") {
+                    store.commitPendingTabCloses()
                     store.detachChildTab(tab.id)
                 }
             } else {
-                let childrenCount = store.childTabs(of: tab.id).count
+                let childrenCount = store.tabListSnapshot().childCount(for: tab.id)
                 Button("Mở tab con mới", systemImage: "plus.rectangle.on.rectangle") {
-                    store.openNewTab(urlString: URLNormalizer.homeURL, title: "Trang chủ", activate: true, groupRootID: tab.id)
-                    dismiss()
+                    store.commitPendingTabCloses()
+                    if let live = store.tab(withID: tab.id) {
+                        store.openChildTab(urlString: URLNormalizer.homeURL, from: live)
+                        dismiss()
+                    }
                 }
                 if childrenCount > 0 {
                     Button("Copy toàn bộ URL của nhánh", systemImage: "doc.on.doc.fill") {
-                        UIPasteboard.general.string = store.exportGroupURLs(rootID: tab.id)
+                        UIPasteboard.general.string = store.tabListSnapshot().exportGroupURLs(rootID: tab.id)
                     }
                     Button("Đóng", systemImage: "trash", role: .destructive) {
                         requestClose(tab)
@@ -553,7 +468,7 @@ struct TabsSheet: View {
 
 extension View {
     func tabCloseDialog(_ request: Binding<TabCloseConfirmation?>, store: BrowserStore,
-                        onClosed: @escaping () -> Void = {}) -> some View {
+                        onClosed: @escaping (TabBranchClose) -> Void = { _ in }) -> some View {
         confirmationDialog(
             "Đóng tab mẹ này?",
             isPresented: Binding(
@@ -564,7 +479,7 @@ extension View {
             presenting: request.wrappedValue
         ) { confirmation in
             let complete: (TabBranchClose) -> Void = { choice in
-                if store.confirmTabClose(confirmation, choice: choice) { onClosed() }
+                if store.confirmTabClose(confirmation, choice: choice) { onClosed(choice) }
             }
             Button("Cả nhánh (\(confirmation.childIDs.count + 1))", role: .destructive) { complete(.branch) }
             Button("Đôn tab con") { complete(.promote) }

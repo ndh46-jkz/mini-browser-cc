@@ -26,7 +26,10 @@ struct URLTextField: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> UITextField {
-        let tf = UITextField()
+        let tf = FocusTextField()
+        tf.onAttach = { [weak coordinator = context.coordinator] field in
+            coordinator?.scheduleFocus(for: field)
+        }
         tf.placeholder = placeholder
         tf.text = text
         tf.textAlignment = textAlignment
@@ -51,12 +54,20 @@ struct URLTextField: UIViewRepresentable {
         if !uiView.isFirstResponder && uiView.text != text {
             uiView.text = text
         }
-        if requestFocus {
-            DispatchQueue.main.async {
-                self.requestFocus = false
-                uiView.becomeFirstResponder()
-                uiView.selectAll(nil)
-            }
+        if requestFocus { context.coordinator.scheduleFocus(for: uiView) }
+    }
+
+    static func dismantleUIView(_ uiView: UITextField, coordinator: Coordinator) {
+        (uiView as? FocusTextField)?.onAttach = nil
+        coordinator.cancelFocus()
+    }
+
+    private final class FocusTextField: UITextField {
+        var onAttach: ((UITextField) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil { onAttach?(self) }
         }
     }
 
@@ -64,6 +75,7 @@ struct URLTextField: UIViewRepresentable {
         var parent: URLTextField
         private weak var textField: UITextField?
         private var dismissObserver: NSObjectProtocol?
+        private var pendingFocus: DispatchWorkItem?
 
         init(_ parent: URLTextField) {
             self.parent = parent
@@ -86,6 +98,10 @@ struct URLTextField: UIViewRepresentable {
                 queue: .main
             ) { [weak self] _ in
                 guard let self = self, let tf = self.textField else { return }
+                if self.parent.requestFocus {
+                    self.cancelFocus()
+                    self.parent.requestFocus = false
+                }
                 if tf.isFirstResponder {
                     tf.resignFirstResponder()
                 }
@@ -95,14 +111,36 @@ struct URLTextField: UIViewRepresentable {
             }
         }
 
+        func scheduleFocus(for field: UITextField) {
+            guard parent.requestFocus, pendingFocus == nil else { return }
+            let work = DispatchWorkItem { [weak self, weak field] in
+                guard let self else { return }
+                self.pendingFocus = nil
+                guard self.parent.requestFocus, let field, field.window != nil else { return }
+                self.parent.requestFocus = false
+                if field.isFirstResponder {
+                    field.selectAll(nil)
+                } else {
+                    field.becomeFirstResponder()
+                }
+            }
+            pendingFocus = work
+            DispatchQueue.main.async(execute: work)
+        }
+
+        func cancelFocus() {
+            pendingFocus?.cancel()
+            pendingFocus = nil
+        }
+
         @objc func textChanged(_ sender: UITextField) {
             parent.text = sender.text ?? ""
         }
 
         func textFieldDidBeginEditing(_ textField: UITextField) {
             parent.onEditingChanged?(true)
-            DispatchQueue.main.async {
-                textField.selectAll(nil)
+            DispatchQueue.main.async { [weak textField] in
+                if textField?.isFirstResponder == true { textField?.selectAll(nil) }
             }
         }
 
@@ -125,24 +163,31 @@ struct URLTextField: UIViewRepresentable {
 
 /// Nút UIKit kết hợp Tap + Long-Press ổn định tuyệt đối trên iOS 18.
 /// Tắt safeAreaRegions trên UIHostingController để nút KHÔNG bị nhô lên khi mở bàn phím.
-struct TapAndLongPressButton<Content: View>: UIViewRepresentable {
+struct TapAndLongPressButton<Appearance: Equatable, Content: View>: UIViewRepresentable {
+    let appearance: Appearance
+    let label: String
     var minimumDuration: TimeInterval = 0.38
     var onTap: () -> Void
     var onLongPress: () -> Void
     @ViewBuilder var content: () -> Content
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onTap: onTap, onLongPress: onLongPress)
+        Coordinator(appearance: appearance, onTap: onTap, onLongPress: onLongPress)
     }
 
     func makeUIView(context: Context) -> UIView {
-        let container = UIView()
+        let container = AccessibleButtonView()
+        container.isAccessibilityElement = true
+        container.accessibilityTraits = .button
+        container.accessibilityLabel = label
+        container.activate = { [weak coordinator = context.coordinator] in coordinator?.handleTap() }
         container.backgroundColor = .clear
         container.clipsToBounds = false
 
         let host = UIHostingController(rootView: content())
         host.view.backgroundColor = .clear
         host.view.isUserInteractionEnabled = false
+        host.view.accessibilityElementsHidden = true
         if #available(iOS 16.4, *) {
             host.safeAreaRegions = []
         }
@@ -169,15 +214,31 @@ struct TapAndLongPressButton<Content: View>: UIViewRepresentable {
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.onTap = onTap
         context.coordinator.onLongPress = onLongPress
-        context.coordinator.host?.rootView = content()
+        if uiView.accessibilityLabel != label { uiView.accessibilityLabel = label }
+        if context.coordinator.appearance != appearance {
+            context.coordinator.appearance = appearance
+            context.coordinator.host?.rootView = content()
+        }
+    }
+
+    private final class AccessibleButtonView: UIView {
+        var activate: (() -> Void)?
+
+        override func accessibilityActivate() -> Bool {
+            guard let activate else { return false }
+            activate()
+            return true
+        }
     }
 
     final class Coordinator: NSObject {
+        var appearance: Appearance
         var onTap: () -> Void
         var onLongPress: () -> Void
         var host: UIHostingController<Content>?
 
-        init(onTap: @escaping () -> Void, onLongPress: @escaping () -> Void) {
+        init(appearance: Appearance, onTap: @escaping () -> Void, onLongPress: @escaping () -> Void) {
+            self.appearance = appearance
             self.onTap = onTap
             self.onLongPress = onLongPress
         }

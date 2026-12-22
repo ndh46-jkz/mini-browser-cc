@@ -8,3 +8,13 @@ struct CallbackEpoch {
         value = UUID()
     }
 }
+
+// An entry belongs to one WebView lifetime. Matching URLs do not prove entry identity.
+struct InitialChildHistory<Item: AnyObject> {
+    var item: Item?
+
+    func contains(_ current: Item?, isLoading: Bool) -> Bool {
+        guard !isLoading, let item else { return false }
+        return current === item
+    }
+}

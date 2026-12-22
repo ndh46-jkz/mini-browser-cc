@@ -17,6 +17,39 @@ struct HistoryEntry: Identifiable {
     let item: WKBackForwardListItem
 }
 
+final class LoadProgressState: ObservableObject {
+    struct Snapshot: Equatable {
+        var tabID: UUID? = nil
+        var fraction: Double = 0
+        var loading = false
+    }
+
+    @Published private(set) var snapshot = Snapshot()
+
+    func update(tabID: UUID? = nil, fraction: Double = 0, loading: Bool = false) {
+        let next = Snapshot(tabID: tabID, fraction: fraction, loading: loading)
+        guard next != snapshot else { return }
+        guard next.tabID != snapshot.tabID || next.loading != snapshot.loading
+                || fraction == 0 || fraction == 1 || abs(fraction - snapshot.fraction) >= 0.01 else { return }
+        snapshot = next
+    }
+}
+
+final class VideoTelemetry: ObservableObject {
+    struct Snapshot: Equatable {
+        var playing = false
+        var waiting = false
+        var buffered: Double? = nil
+        var host = ""
+    }
+
+    @Published private(set) var snapshot = Snapshot()
+
+    func update(_ next: Snapshot = Snapshot()) {
+        if next != snapshot { snapshot = next }
+    }
+}
+
 final class WebController: ObservableObject {
     weak var webView: WKWebView?
     weak var poolRef: WebViewPool?
@@ -35,43 +68,34 @@ final class WebController: ObservableObject {
         activeTabID = nil
         selection.invalidate()
         clearPresentation()
-        canGoBack = false
-        canGoForward = false
-        loadProgress = 0
-        isLoadingPage = false
+        if canGoBack { canGoBack = false }
+        if isLoadingPage { isLoadingPage = false }
+        progress.update()
     }
 
     private func clearPresentation() {
         navigation.invalidate()
         cancelStallTimer()
-        detectedMediaURLs = []
-        lastHTTPStatus = nil
-        lastErrorText = nil
-        redirectChain = []
-        lastLoadDuration = nil
+        if !detectedMediaURLs.isEmpty { detectedMediaURLs = [] }
+        if lastHTTPStatus != nil { lastHTTPStatus = nil }
+        if lastErrorText != nil { lastErrorText = nil }
+        if !redirectChain.isEmpty { redirectChain = [] }
+        if lastLoadDuration != nil { lastLoadDuration = nil }
         lastNavStartAt = nil
-        isVideoPlaying = false
-        lastVideoWaiting = false
-        lastVideoBuffered = nil
-        lastVideoHost = ""
+        video.update()
     }
 
-    @Published var canGoBack = false
-    @Published var canGoForward = false
+    let progress = LoadProgressState()
+    let video = VideoTelemetry()
+    @Published private(set) var canGoBack = false
     @Published var detectedMediaURLs: [String] = []
-    @Published var currentMode: AdBlockMode = .light
-    // v0.2.15: Trạng thái tải & HTTP cho thanh 2pt, chấm màu URL và popover Chẩn đoán nhanh
-    @Published var loadProgress: Double = 0
-    @Published var isLoadingPage: Bool = false
+    private(set) var currentMode: AdBlockMode = .light
+    @Published private(set) var isLoadingPage: Bool = false
     @Published var isStalledWaitingResponse: Bool = false
     @Published var lastHTTPStatus: Int? = nil
     @Published var lastErrorText: String? = nil
     @Published var lastLoadDuration: Double? = nil
     @Published var redirectChain: [String] = []
-    @Published var lastVideoWaiting: Bool = false
-    @Published var lastVideoBuffered: Double? = nil
-    @Published var isVideoPlaying: Bool = false
-    @Published var lastVideoHost: String = ""
     var lastNavStartAt: Date? = nil
     var onStatusToast: ((String, Bool) -> Void)?
     var onAuthPopup: ((WKWebView?) -> Void)?
@@ -109,7 +133,8 @@ final class WebController: ObservableObject {
     func diagnoseVideoLatency(completion: @escaping (String) -> Void) {
         let epoch = selection.value
         let page = navigation.value
-        let host = lastVideoHost.isEmpty ? (webView?.url?.host ?? "") : lastVideoHost
+        let videoHost = video.snapshot.host
+        let host = videoHost.isEmpty ? (webView?.url?.host ?? "") : videoHost
         guard !host.isEmpty, let url = URL(string: "https://\(host)/") else {
             completion("Không có host để đo")
             return
@@ -163,23 +188,26 @@ final class WebController: ObservableObject {
         let changed = self.webView !== webView || activeTabID != tabID
         self.webView = webView
         activeTabID = tabID
-        if changed { selection.invalidate() }
+        currentMode = mode
+        guard changed else { return }
+        selection.invalidate()
         let epoch = selection.value
+        let navigationAtAttach = navigation.value
         DispatchQueue.main.async { [weak self, weak webView] in
             guard let self, let webView, self.selection.value == epoch,
                   self.presents(webView, tabID: tabID) else { return }
-            if changed { self.clearPresentation() }
-            if self.currentMode != mode { self.currentMode = mode }
+            if self.navigation.value == navigationAtAttach {
+                self.clearPresentation()
+                if webView.isLoading { self.startStallTimer() }
+            }
             self.refreshPresentation(from: webView)
-            if changed && webView.isLoading { self.startStallTimer() }
         }
     }
 
     func refreshPresentation(from view: WKWebView) {
         if canGoBack != view.canGoBack { canGoBack = view.canGoBack }
-        if canGoForward != view.canGoForward { canGoForward = view.canGoForward }
-        if loadProgress != view.estimatedProgress { loadProgress = view.estimatedProgress }
         if isLoadingPage != view.isLoading { isLoadingPage = view.isLoading }
+        progress.update(tabID: activeTabID, fraction: view.estimatedProgress, loading: view.isLoading)
     }
 
     func load(urlString: String, searchEngine: SearchEngine = .google) {

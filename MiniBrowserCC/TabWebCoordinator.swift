@@ -5,11 +5,10 @@ import WebKit
 final class TabWebCoordinator: NSObject, WKNavigationDelegate {
     var tab: BrowserTab
     var initialChildNavigation: WKNavigation?
-    private var initialChildItem: WKBackForwardListItem?
+    private var initialChildHistory = InitialChildHistory<WKBackForwardListItem>()
 
     func isAtInitialChildItem(_ view: WKWebView) -> Bool {
-        guard !view.isLoading, let initialChildItem else { return false }
-        return view.backForwardList.currentItem === initialChildItem
+        initialChildHistory.contains(view.backForwardList.currentItem, isLoading: view.isLoading)
     }
 
     weak var bridge: BridgeManager?
@@ -24,6 +23,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
     private weak var observedView: WKWebView?
     private var currentNavigation: WKNavigation?
     private(set) var pageEpoch = CallbackEpoch()
+    private var queuedSnapshot: (epoch: UUID, metadata: Bool)?
     private var observations: [NSKeyValueObservation] = []
 
     deinit {
@@ -35,9 +35,10 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
         pageEpoch.invalidate()
         observations.forEach { $0.invalidate() }
         observations.removeAll()
+        queuedSnapshot = nil
     }
 
-    /// Theo dõi trực tiếp `url`, `title`, `canGoBack`, `canGoForward` bằng KVO để bắt kịp redirect & SPA.
+    /// Coalesce KVO reads and keep URL/title updates for redirects and SPA navigation.
     func attachObservers(to webView: WKWebView) {
         invalidateObservers()
         observedView = webView
@@ -45,7 +46,6 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
             webView.observe(\.url) { [weak self] view, _ in self?.scheduleSnapshot(view, metadata: true) },
             webView.observe(\.title) { [weak self] view, _ in self?.scheduleSnapshot(view, metadata: true) },
             webView.observe(\.canGoBack) { [weak self] view, _ in self?.scheduleSnapshot(view) },
-            webView.observe(\.canGoForward) { [weak self] view, _ in self?.scheduleSnapshot(view) },
             webView.observe(\.estimatedProgress) { [weak self] view, _ in self?.scheduleSnapshot(view) },
             webView.observe(\.isLoading) { [weak self] view, _ in self?.scheduleSnapshot(view) }
         ]
@@ -53,10 +53,17 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
 
     private func scheduleSnapshot(_ view: WKWebView, metadata: Bool = false) {
         let epoch = pageEpoch.value
+        if queuedSnapshot?.epoch == epoch {
+            if metadata { queuedSnapshot?.metadata = true }
+            return
+        }
+        queuedSnapshot = (epoch, metadata)
         DispatchQueue.main.async { [weak self, weak view] in
-            guard let self, let view, self.observedView === view, self.pageEpoch.value == epoch else { return }
-            if let ctrl = self.selectedController(for: view) { ctrl.refreshPresentation(from: view) }
-            if metadata { self.syncLiveMetadata(from: view) }
+            guard let self, let queued = self.queuedSnapshot, queued.epoch == epoch else { return }
+            self.queuedSnapshot = nil
+            guard let view, self.observedView === view, self.pageEpoch.value == epoch else { return }
+            self.selectedController(for: view)?.refreshPresentation(from: view)
+            if queued.metadata { self.syncLiveMetadata(from: view) }
         }
     }
 
@@ -130,7 +137,9 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
         if currentNavigation != nil, navigationResponse.isForMainFrame,
            let http = navigationResponse.response as? HTTPURLResponse {
-            selectedController(for: webView)?.lastHTTPStatus = http.statusCode
+            if let ctrl = selectedController(for: webView), ctrl.lastHTTPStatus != http.statusCode {
+                ctrl.lastHTTPStatus = http.statusCode
+            }
         }
         decisionHandler(.allow)
     }
@@ -204,7 +213,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
         selectedController(for: webView)?.resetNavigationTelemetry()
         extensionNavigation = nil
         initialChildNavigation = nil
-        initialChildItem = nil
+        initialChildHistory.item = nil
         bridge?.invalidateDocument()
         controller?.poolRef?.clearNavigationState(for: tab.id)
         webView.reload()
@@ -214,7 +223,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
         guard observedView === webView, let navigation, currentNavigation === navigation else { return }
         currentNavigation = nil
         if initialChildNavigation === navigation {
-            initialChildItem = webView.backForwardList.currentItem
+            initialChildHistory.item = webView.backForwardList.currentItem
             initialChildNavigation = nil
         }
         if let ctrl = selectedController(for: webView) {
@@ -231,10 +240,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
                 }
                 ctrl.onStatusToast?(msg, code >= 500)
             }
-            let nextBack = webView.canGoBack
-            let nextForward = webView.canGoForward
-            if ctrl.canGoBack != nextBack { ctrl.canGoBack = nextBack }
-            if ctrl.canGoForward != nextForward { ctrl.canGoForward = nextForward }
+            ctrl.refreshPresentation(from: webView)
             if let start = ctrl.lastNavStartAt {
                 ctrl.lastLoadDuration = Date().timeIntervalSince(start)
                 ctrl.lastNavStartAt = nil

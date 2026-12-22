@@ -169,7 +169,7 @@ final class WebViewPool: ObservableObject {
         let newChild = store.consumeNewChild(tab.id)
         AdBlockManager.shared.apply(mode: adBlockMode, to: config.userContentController) { [weak self, weak wv, weak coord, weak store] in
             guard let self, let wv, self.entries[tab.id] === wv, let store,
-                  let current = store.tabs.first(where: { $0.id == tab.id }), !current.isHome,
+                  let current = store.tab(withID: tab.id), !current.isHome,
                   wv.url == nil, !wv.isLoading else { return }
             let resolved = URLNormalizer.coerceInputToURL(current.urlString, engine: searchEngine)
             if let url = URL(string: resolved) {
