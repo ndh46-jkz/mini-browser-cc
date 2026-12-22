@@ -1,5 +1,5 @@
 name: macOS 26 runner probe
-run-name: macOS 26 allocation probe (no IPA)
+run-name: macOS 26 Intel allocation probe (no IPA)
 on:
   push:
     branches: [dot/runner-probe-macos26-20261223]
@@ -7,7 +7,7 @@ on:
 permissions: {}
 jobs:
   probe:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 3
     steps:
       - name: Confirm runner and installed toolchain
