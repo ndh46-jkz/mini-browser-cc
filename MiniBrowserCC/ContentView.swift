@@ -582,8 +582,11 @@ struct ContentView: View {
         .tabCloseDialog($closeConfirmation, store: store) { choice in
             if choice == .promote { showTabs = true }
         }
-        .onChange(of: store.autoPiPOnFullscreen) { enabled in
-            webPool.syncAutoPiP(enabled: enabled)
+        .onChange(of: store.autoPiPOnFullscreen) { _ in
+            webPool.syncMediaPreferences(for: store)
+        }
+        .onChange(of: store.pipSpeed2x) { _ in
+            webPool.syncMediaPreferences(for: store)
         }
         .onChange(of: store.networkOverlayMode) { mode in
             networkMonitor.update(mode: mode, isVideoPlaying: webController.video.snapshot.playing)
@@ -607,7 +610,7 @@ struct ContentView: View {
                 }
             }
         }
-        .sheet(isPresented: $showTabs, onDismiss: { store.finishTabClosesAndFlush() }) {
+        .sheet(isPresented: $showTabs, onDismiss: { store.finishTabClosesAndSave() }) {
             TabsSheet(store: store, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
         }
         .sheet(isPresented: $showSettings) {
@@ -641,6 +644,9 @@ struct ContentView: View {
         .onAppear {
             webController.onAuthPopup = { popupWV in
                 authPopupWebView = popupWV
+            }
+            webController.onAuthPopupClosed = { popup in
+                if authPopupWebView === popup { authPopupWebView = nil }
             }
         }
         .sheet(isPresented: $showURLStatusSheet) {
@@ -780,7 +786,6 @@ struct ContentView: View {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 store.activeTabID = parentID
                 if store.isNewChild(tab.id) && tab.wasAdopted != true { store.closeTransientTab(tab.id) }
-                store.saveState()
             }
             return
         }
@@ -792,7 +797,6 @@ struct ContentView: View {
             let mayClose = tab.wasAdopted != true && webPool.isAtInitialChildItem(for: tab.id)
             store.activeTabID = parentID
             if mayClose { store.closeTransientTab(tab.id) }
-            store.saveState()
         }
     }
 

@@ -360,7 +360,6 @@ private struct CheckedListView: View {
                 }
                 .onDelete { offsets in
                     store.checkedEntries.remove(atOffsets: offsets)
-                    store.saveState()
                 }
             }
         }

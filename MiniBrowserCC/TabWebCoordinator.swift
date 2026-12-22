@@ -2,7 +2,7 @@
 import Foundation
 import WebKit
 
-final class TabWebCoordinator: NSObject, WKNavigationDelegate {
+final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     var tab: BrowserTab
     var initialChildNavigation: WKNavigation?
     private var initialChildHistory = InitialChildHistory<WKBackForwardListItem>()
@@ -21,10 +21,24 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
     var onShareFile: (URL) -> Void
     var onBlockPopup: (String) -> Void
     private weak var observedView: WKWebView?
+    private var needsProcessRestore = false
+    private var lastProcessRestore: TimeInterval?
     private var currentNavigation: WKNavigation?
     private(set) var pageEpoch = CallbackEpoch()
     private var queuedSnapshot: (epoch: UUID, metadata: Bool)?
     private var observations: [NSKeyValueObservation] = []
+
+    static let imageGestureHandler = "miniccImageGesture"
+    static let imageWorld = WKContentWorld.world(name: "MiniCC.ImageGesture")
+    private(set) var imageGesture: (frame: WKFrameInfo, token: String, epoch: UUID, selection: UUID, time: TimeInterval)?
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == Self.imageGestureHandler, let view = message.webView,
+              view.configuration.userContentController === controller,
+              let controller = selectedController(for: view),
+              let token = message.body as? String, !token.isEmpty else { return }
+        imageGesture = (message.frameInfo, token, pageEpoch.value, controller.selectionEpoch, ProcessInfo.processInfo.systemUptime)
+    }
 
     deinit {
         invalidateObservers()
@@ -32,6 +46,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
 
     func invalidateObservers() {
         observedView = nil
+        imageGesture = nil
         pageEpoch.invalidate()
         observations.forEach { $0.invalidate() }
         observations.removeAll()
@@ -116,7 +131,9 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         guard observedView === webView else { return }
+        needsProcessRestore = false
         currentNavigation = navigation
+        imageGesture = nil
         pageEpoch.invalidate()
         if initialChildNavigation !== navigation { initialChildNavigation = nil }
         extensionNavigation = navigation
@@ -208,6 +225,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard observedView === webView else { return }
+        imageGesture = nil
         pageEpoch.invalidate()
         currentNavigation = nil
         selectedController(for: webView)?.resetNavigationTelemetry()
@@ -216,6 +234,16 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
         initialChildHistory.item = nil
         bridge?.invalidateDocument()
         controller?.poolRef?.clearNavigationState(for: tab.id)
+        needsProcessRestore = true
+        restoreAfterTermination(webView)
+    }
+
+    func restoreAfterTermination(_ webView: WKWebView) {
+        guard needsProcessRestore, selectedController(for: webView) != nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let previous = lastProcessRestore, now - previous < 30 { return }
+        needsProcessRestore = false
+        lastProcessRestore = now
         webView.reload()
     }
 
@@ -250,7 +278,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
             }
         }
         if let store = bridge?.store, (!store.blockedAdDomains.isEmpty || !store.blockedMediaPatterns.isEmpty) {
-            webView.evaluateJavaScript(store.buildCustomCosmeticScript(), completionHandler: nil)
+            webView.evaluateJavaScript(store.customCosmeticScript(), completionHandler: nil)
         }
         syncLiveMetadata(from: webView)
 

@@ -117,6 +117,11 @@ struct StateRegression {
         if CommandLine.arguments.count == 2 {
             try files.copyItem(at: main, to: URL(fileURLWithPath: CommandLine.arguments[1]))
         }
+        for count in [800, 2_000] {
+            let persistence = dir.appendingPathComponent("persistence-\(count)")
+            try files.createDirectory(at: persistence, withIntermediateDirectories: false)
+            try verifyPersistence(in: persistence, tabCount: count)
+        }
         let dedupDirectory = dir.appendingPathComponent("dedup")
         try files.createDirectory(at: dedupDirectory, withIntermediateDirectories: false)
         try verifyDeduplication(in: dedupDirectory)
@@ -135,14 +140,114 @@ struct StateRegression {
         precondition(smartBack.smartBackParent(for: newChild) == mother.id)
         precondition(smartBack.consumeNewChild(newChild.id))
         precondition(!smartBack.consumeNewChild(newChild.id))
+        let standalone = smartBack.openNewTab(urlString: "https://example.org/adopted")
+        let adopted = smartBack.adoptStandaloneTab(standalone, into: mother.id)!
+        precondition(adopted.wasAdopted == true && !smartBack.isNewChild(adopted.id))
+        precondition(smartBack.smartBackParent(for: adopted) == mother.id)
         let backgroundChild = smartBack.openChildTab(urlString: "https://example.org/background", from: mother, activate: false)
         smartBack.flushSaveState()
         let restoredChildStore = BrowserStore(documents: smartBackDirectory)
         precondition(!restoredChildStore.isNewChild(backgroundChild.id))
         precondition(restoredChildStore.smartBackParent(for: backgroundChild) == mother.id)
+        precondition(restoredChildStore.tab(withID: adopted.id)?.wasAdopted == true)
+        precondition(!restoredChildStore.isNewChild(newChild.id))
         restoredChildStore.replaceTabs(restoredChildStore.tabs.filter { $0.id != mother.id })
         precondition(restoredChildStore.smartBackParent(for: backgroundChild) == nil)
         print("State regression passed")
+    }
+
+    private static func verifyPersistence(in directory: URL, tabCount: Int) throws {
+        let writerEntered = DispatchSemaphore(value: 0)
+        let releaseWriter = DispatchSemaphore(value: 0)
+        // Access these counters only on the writer, or on the owner after a sync flush.
+        var encodes = 0
+        let store = BrowserStore(documents: directory, beforeSnapshotEncoding: {
+            encodes += 1
+            if encodes == 3 {
+                writerEntered.signal()
+                precondition(releaseWriter.wait(timeout: .now() + 5) == .success)
+            }
+        })
+        let tabs = (0..<tabCount).map { BrowserTab(urlString: "https://example.org/item/\($0)", title: "Fixture") }
+        store.replaceTabs(tabs)
+        store.activeTabID = tabs[0].id
+        store.flushSaveState()
+        let main = directory.appendingPathComponent("minibrowser_state.json")
+        let backup = main.appendingPathExtension("bak")
+        let first = try Data(contentsOf: main)
+
+        let start = ProcessInfo.processInfo.systemUptime
+        for index in 0..<100 {
+            store.updateMetadata(tabID: tabs[0].id, url: tabs[0].urlString, title: "Burst \(index)")
+        }
+        for _ in 0..<10 { store.flushSaveState() }
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        precondition(encodes == 2)
+        let savedBackup = try Data(contentsOf: backup)
+        precondition(savedBackup == first)
+        print("P06 \(tabCount) tabs: burst + 10 flushes, 1 new encode, 1 main write, \(Int(elapsed * 1000)) ms")
+
+        store.updateMetadata(tabID: tabs[0].id, url: tabs[0].urlString, title: "In flight")
+        var firstFinished = false
+        store.finishTabClosesAndSave { firstFinished = true }
+        precondition(writerEntered.wait(timeout: .now() + 5) == .success)
+        store.updateMetadata(tabID: tabs[0].id, url: tabs[0].urlString, title: "Newest")
+        releaseWriter.signal()
+        store.flushSaveState()
+        let afterFlight = BrowserStore(documents: directory)
+        precondition(afterFlight.tabs.first?.title == "Newest" && encodes == 4)
+        precondition(BrowserStore(documents: directory).tabs.count == tabCount)
+        let flightDeadline = Date().addingTimeInterval(2)
+        while !firstFinished && Date() < flightDeadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        precondition(firstFinished)
+
+        // A continuous stream faster than the quiet delay still reaches disk.
+        let deadline = Date().addingTimeInterval(2.7)
+        var index = 0
+        var wroteWhileBusy = false
+        while Date() < deadline && !wroteWhileBusy {
+            store.updateMetadata(tabID: tabs[0].id, url: tabs[0].urlString, title: "Continuous \(index)")
+            RunLoop.current.run(until: Date().addingTimeInterval(0.07))
+            wroteWhileBusy = BrowserStore(documents: directory).tabs.first?.title.hasPrefix("Continuous") == true
+            index += 1
+        }
+        precondition(wroteWhileBusy)
+        store.flushSaveState()
+        precondition(BrowserStore(documents: directory).tabs == store.tabs)
+
+        let list = store.tabListSnapshot()
+        let results = list.search("item/")
+        _ = list.search("item/1")
+        precondition(list.search("item/").map(\.id) == results.map(\.id))
+        _ = store.requestTabClose(tabs[1].id, staged: true)
+        precondition(store.tabListSnapshot().search("item/").count == tabCount - 1)
+        store.undoPendingTabClose()
+        precondition(store.tabListSnapshot().search("item/").map(\.id) == results.map(\.id))
+        store.flushSaveState()
+
+        // Block backup rotation through a real filesystem error, then let the
+        // single automatic retry reattempt the same still-dirty revision.
+        try FileManager.default.removeItem(at: backup)
+        try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: false)
+        let beforeError = try Data(contentsOf: main)
+        store.updateMetadata(tabID: tabs[0].id, url: tabs[0].urlString, title: "Retry")
+        let errorDeadline = Date().addingTimeInterval(3)
+        while !store.saveFailed && Date() < errorDeadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        let retained = try Data(contentsOf: main)
+        precondition(store.saveFailed && retained == beforeError)
+        try FileManager.default.removeItem(at: backup)
+        let retryDeadline = Date().addingTimeInterval(3)
+        while store.saveFailed && Date() < retryDeadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        let recoveredBackup = try Data(contentsOf: backup)
+        precondition(!store.saveFailed && recoveredBackup == beforeError)
+        precondition(BrowserStore(documents: directory).tabs.first?.title == "Retry")
+
     }
 
     private static func verifyTabClose(in directory: URL) throws {

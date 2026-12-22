@@ -18,3 +18,25 @@ struct InitialChildHistory<Item: AnyObject> {
         return current === item
     }
 }
+
+struct PiPSource: Hashable {
+    let tabID: UUID
+    let document: String
+    let video: Int
+}
+
+struct PiPOwnership {
+    private(set) var source: PiPSource?
+
+    mutating func update(_ candidate: PiPSource, active: Bool) {
+        if active {
+            source = candidate
+        } else if source == candidate {
+            source = nil
+        }
+    }
+
+    mutating func clear(tabID: UUID) {
+        if source?.tabID == tabID { source = nil }
+    }
+}

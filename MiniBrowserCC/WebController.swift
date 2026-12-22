@@ -55,6 +55,7 @@ final class WebController: ObservableObject {
     weak var poolRef: WebViewPool?
     private(set) var activeTabID: UUID?
     private var selection = CallbackEpoch()
+    var selectionEpoch: UUID { selection.value }
     private var navigation = CallbackEpoch()
     private var stall = CallbackEpoch()
     var isSelected: ((UUID) -> Bool)?
@@ -98,6 +99,7 @@ final class WebController: ObservableObject {
     @Published var redirectChain: [String] = []
     var lastNavStartAt: Date? = nil
     var onStatusToast: ((String, Bool) -> Void)?
+    var onAuthPopupClosed: ((WKWebView) -> Void)?
     var onAuthPopup: ((WKWebView?) -> Void)?
     private var lastDiagnoseAt: [String: Date] = [:]
     private var stallWorkItem: DispatchWorkItem? = nil
@@ -232,16 +234,6 @@ final class WebController: ObservableObject {
         return list.reversed().map { item in
             let title = (item.title?.isEmpty == false) ? item.title! : item.url.absoluteString
             return HistoryEntry(title: title, urlString: item.url.absoluteString, item: item)
-        }
-    }
-
-    func applyAdBlock(mode: AdBlockMode) {
-        guard let wv = webView else { return }
-        if currentMode != mode {
-            currentMode = mode
-        }
-        AdBlockManager.shared.apply(mode: mode, to: wv.configuration.userContentController) { [weak wv] in
-            wv?.reload()
         }
     }
 
