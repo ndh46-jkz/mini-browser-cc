@@ -18,6 +18,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      - name: Test extension origin grants
+        run: |
+          swiftc -O MiniBrowserCC/ExtensionOrigin.swift Tests/ExtensionTrustRegression.swift -o "$RUNNER_TEMP/extension-trust-tests"
+          "$RUNNER_TEMP/extension-trust-tests"
+
       - name: Test browser state
         run: |
           swiftc -O MiniBrowserCC/Models.swift MiniBrowserCC/BrowserStore+Branch.swift Tests/StateRegression.swift -o "$RUNNER_TEMP/state-tests"
