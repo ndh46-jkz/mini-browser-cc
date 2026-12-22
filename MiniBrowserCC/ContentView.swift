@@ -610,7 +610,7 @@ struct ContentView: View {
                 }
             }
         }
-        .sheet(isPresented: $showTabs, onDismiss: { store.finishTabClosesAndFlush() }) {
+        .sheet(isPresented: $showTabs, onDismiss: { store.finishTabClosesAndSave() }) {
             TabsSheet(store: store, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
         }
         .sheet(isPresented: $showSettings) {
@@ -786,7 +786,6 @@ struct ContentView: View {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 store.activeTabID = parentID
                 if store.isNewChild(tab.id) && tab.wasAdopted != true { store.closeTransientTab(tab.id) }
-                store.saveState()
             }
             return
         }
@@ -798,7 +797,6 @@ struct ContentView: View {
             let mayClose = tab.wasAdopted != true && webPool.isAtInitialChildItem(for: tab.id)
             store.activeTabID = parentID
             if mayClose { store.closeTransientTab(tab.id) }
-            store.saveState()
         }
     }
 

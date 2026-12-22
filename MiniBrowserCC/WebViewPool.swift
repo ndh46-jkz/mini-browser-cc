@@ -132,7 +132,8 @@ final class WebViewPool: ObservableObject {
         }
         bridge.onShareFile = onShareFile
         config.userContentController.add(bridge, name: BridgeManager.handlerName)
-        let imgTrackerScript = WKUserScript(source: WebViewScripts.imgTrackerJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
+        let imgTrackerScript = WKUserScript(source: WebViewScripts.imgTrackerJS, injectionTime: .atDocumentStart,
+                                            forMainFrameOnly: false, in: TabWebCoordinator.imageWorld)
         config.userContentController.addUserScript(imgTrackerScript)
 
         // v0.2.17: Chèn CSS chặn cục bộ ngay từ .atDocumentStart để không thoáng hiện ~1s khi tải trang / F5
@@ -161,6 +162,8 @@ final class WebViewPool: ObservableObject {
             onShareFile: onShareFile,
             onBlockPopup: onBlockPopup
         )
+        config.userContentController.add(coord, contentWorld: TabWebCoordinator.imageWorld,
+                                         name: TabWebCoordinator.imageGestureHandler)
         wv.navigationDelegate = coord
         wv.uiDelegate = coord
         coord.attachObservers(to: wv)
@@ -313,6 +316,8 @@ final class WebViewPool: ObservableObject {
             wv.stopLoading()
             wv.configuration.userContentController.removeScriptMessageHandler(forName: BridgeManager.handlerName)
             wv.configuration.userContentController.removeScriptMessageHandler(forName: PiPMessageHandler.handlerName, contentWorld: PiPMessageHandler.world)
+            wv.configuration.userContentController.removeScriptMessageHandler(
+                forName: TabWebCoordinator.imageGestureHandler, contentWorld: TabWebCoordinator.imageWorld)
             wv.navigationDelegate = nil
             wv.uiDelegate = nil
             wv.removeFromSuperview()

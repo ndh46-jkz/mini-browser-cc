@@ -355,7 +355,7 @@ final class TabListSnapshot {
     private let childrenByRoot: [UUID: [BrowserTab]]
     private let rootsByID: [UUID: UUID]
     private var lastFilter: (section: TabFilterSection, chip: String, root: UUID?, clusters: [Cluster])?
-    private var lastSearch: (query: String, tabs: [BrowserTab])?
+    private var recentSearches: [(query: String, tabs: [BrowserTab])] = []
 
     init(tabs: [BrowserTab], groups: [String], domainByID: [UUID: String]) {
         self.tabs = tabs
@@ -410,13 +410,14 @@ final class TabListSnapshot {
     }
 
     func search(_ query: String) -> [BrowserTab] {
-        if let lastSearch, lastSearch.query == query { return lastSearch.tabs }
+        if let cached = recentSearches.first(where: { $0.query == query }) { return cached.tabs }
         let matches = tabsByRecency.filter {
             $0.title.localizedCaseInsensitiveContains(query) ||
             $0.urlString.localizedCaseInsensitiveContains(query) ||
             ($0.groupTag?.localizedCaseInsensitiveContains(query) == true)
         }
-        lastSearch = (query, matches)
+        recentSearches.append((query, matches))
+        if recentSearches.count > 4 { recentSearches.removeFirst() }
         return matches
     }
 }
@@ -476,9 +477,9 @@ final class BrowserStore: ObservableObject {
     }
 
     @Published private(set) var pendingDeletedIDs: Set<UUID> = []
-    private var pendingTabCloses: [PendingTabClose] = []
+    private var pendingTabCloses: [PendingTabClose] = [] { didSet { markStateDirty(urgent: true) } }
 
-    @Published private(set) var tabs: [BrowserTab] = []
+    @Published private(set) var tabs: [BrowserTab] = [] { didSet { markStateDirty() } }
     private var positions: [UUID: Int] = [:]
     private var childrenByRoot: [UUID: [UUID]] = [:]
     private var urlIndex = TabURLIndex()
@@ -492,7 +493,7 @@ final class BrowserStore: ObservableObject {
             if let id = activeTabID, let index = positions[id] {
                 tabs[index].lastAccessedAt = Date()
             }
-            saveState()
+            markStateDirty()
         }
     }
 
@@ -543,7 +544,6 @@ final class BrowserStore: ObservableObject {
             }
             invalidateTabList(closePlan: previous.createdAt != tab.createdAt)
         }
-        saveState()
     }
 
     @discardableResult
@@ -560,50 +560,50 @@ final class BrowserStore: ObservableObject {
         cachedTabList = nil
         if closePlan { cachedClosePlan = nil }
     }
-    @Published var checkedEntries: [CheckedEntry] = []
-    @Published var bookmarks: [BookmarkItem] = []
-    @Published var customGroups: [String] = []
+    @Published var checkedEntries: [CheckedEntry] = [] { didSet { if oldValue != checkedEntries { markStateDirty() } } }
+    @Published var bookmarks: [BookmarkItem] = [] { didSet { if oldValue != bookmarks { markStateDirty() } } }
+    @Published var customGroups: [String] = [] { didSet { if oldValue != customGroups { markStateDirty() } } }
     @Published var adBlockMode: AdBlockMode = .light {
-        didSet { saveState() }
+        didSet { if oldValue != adBlockMode { markStateDirty() } }
     }
     @Published var searchEngine: SearchEngine = .google {
-        didSet { saveState() }
+        didSet { if oldValue != searchEngine { markStateDirty() } }
     }
     /// Mặc định TẮT ở v0.2.1; giữ code scanMedia() để bật lại khi ccclb ghi được vào Basecore ở v0.3.
     @Published var showMediaFloatingButton: Bool = false {
-        didSet { saveState() }
+        didSet { if oldValue != showMediaFloatingButton { markStateDirty() } }
     }
     /// v0.2.7: Mặc định TẮT khi còn đang xếp lại URL từ Cốc Cốc/Safari. Khi TẮT sẽ ngừng ghi luôn vào kho phụ `seen_closed_hashes.json`.
     @Published var trackClosedHistory: Bool = false {
-        didSet { saveState() }
+        didSet { if oldValue != trackClosedHistory { markStateDirty() } }
     }
     /// v0.2.8: Công tắc 2 pha khi đóng tab đang mở (mặc định: tab vừa xem gần đây).
     @Published var closeTabJumpMode: CloseTabJumpMode = .recent {
-        didSet { saveState() }
+        didSet { if oldValue != closeTabJumpMode { markStateDirty() } }
     }
     /// v0.2.8: Công tắc 2 pha tự chuyển sang PiP khi vào trình phát mặc định iOS (mặc định: tắt).
     @Published var autoPiPOnFullscreen: Bool = false {
-        didSet { saveState() }
+        didSet { if oldValue != autoPiPOnFullscreen { markStateDirty() } }
     }
     /// v0.2.14: Công tắc 2 pha tốc độ PiP (false = 1x, true = 2x).
     @Published var pipSpeed2x: Bool = false {
-        didSet { saveState() }
+        didSet { if oldValue != pipSpeed2x { markStateDirty() } }
     }
     /// v0.2.15: Công tắc 3 pha cho pill lưu lượng mạng (mặc định tắt).
     @Published var networkOverlayMode: NetworkOverlayMode = .off {
-        didSet { saveState() }
+        didSet { if oldValue != networkOverlayMode { markStateDirty() } }
     }
     /// v0.2.16: Công tắc bật/tắt nút "Chặn tên miền này" trong menu nhấn giữ link (mặc định TẮT để tránh bấm nhầm).
     @Published var showBlockDomainMenu: Bool = false {
-        didSet { saveState() }
+        didSet { if oldValue != showBlockDomainMenu { markStateDirty() } }
     }
     /// v0.2.16: Danh sách tên miền banner bị ẩn cục bộ trên máy (CSS `a[href*="..."]`).
     @Published var blockedAdDomains: [String] = [] {
-        didSet { saveState() }
+        didSet { if oldValue != blockedAdDomains { markStateDirty() } }
     }
     /// v0.2.16: Danh sách mẫu đường dẫn media rác cục bộ trên máy (lọc `scanMedia()` & ẩn/dừng `<video>`).
     @Published var blockedMediaPatterns: [String] = [] {
-        didSet { saveState() }
+        didSet { if oldValue != blockedMediaPatterns { markStateDirty() } }
     }
     @Published var closedHistoryCount: Int = 0
     @Published var pendingMediaURLs: [String] = []
@@ -626,7 +626,18 @@ final class BrowserStore: ObservableObject {
     private let maxClosedHistoryCount = 2000
     private let closedHistoryTTL: TimeInterval = 90 * 24 * 3600
     private let saveQueue = DispatchQueue(label: "local.minibrowser.cc.save", qos: .utility)
+    // Scheduling and model mutations are main-thread owned. Only the writer queue
+    // advances the durable revision or updates the last known good bytes.
     private var pendingSaveWork: DispatchWorkItem?
+    private var saveDeadline: DispatchTime?
+    private var urgentSaveDeadline: DispatchTime?
+    private var saveTicket: UInt64 = 0
+    private var dirtyRevision: UInt64 = 0
+    private var acknowledgedRevision: UInt64 = 0
+    private var submittedRevision: UInt64 = 0
+    private var savesInFlight = 0
+    private var persistedRevision: UInt64 = 0
+    private let beforeSnapshotEncoding: (() -> Void)?
     private var isLoadingState = true
     @Published private(set) var recoveryRequired = false
     @Published private(set) var backupTabCount: Int?
@@ -722,9 +733,7 @@ final class BrowserStore: ObservableObject {
         }
         var tab = tabs[index]
         let group = trimmed.isEmpty ? nil : trimmed
-        if tab.groupTag == group {
-            saveState()
-        } else {
+        if tab.groupTag != group {
             tab.groupTag = group
             replaceTab(tab, at: index)
         }
@@ -732,8 +741,10 @@ final class BrowserStore: ObservableObject {
 
     var duplicateTabCount: Int { urlIndex.duplicateCount }
 
-    init(documents: URL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]) {
+    init(documents: URL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0],
+         beforeSnapshotEncoding: (() -> Void)? = nil) {
         self.documents = documents
+        self.beforeSnapshotEncoding = beforeSnapshotEncoding
         loadState()
     }
 
@@ -875,7 +886,6 @@ final class BrowserStore: ObservableObject {
         if !activate {
             showOpenedToast(tabID: tab.id, label: groupRootID == nil ? "Đã mở tab ngoài" : "Đã mở tab trong nhóm")
         }
-        saveState()
         return tab
     }
 
@@ -988,14 +998,12 @@ final class BrowserStore: ObservableObject {
         pendingTabCloses.append(batch)
         pendingDeletedIDs.formUnion(batch.ids)
         invalidateTabList(closePlan: true)
-        saveState()
     }
 
     func undoPendingTabClose() {
-        guard let batch = pendingTabCloses.popLast() else { return }
-        pendingDeletedIDs.subtract(batch.ids)
+        guard pendingTabCloses.popLast() != nil else { return }
+        pendingDeletedIDs = Set(pendingTabCloses.flatMap(\.ids))
         invalidateTabList(closePlan: true)
-        saveState()
     }
 
     private func pendingClosePlan() -> TabClosePlan {
@@ -1049,7 +1057,6 @@ final class BrowserStore: ObservableObject {
         pendingDeletedIDs.removeAll()
         invalidateTabList(closePlan: true)
         applyClosePlan(plan)
-        if plan.closing.isEmpty { saveState() }
     }
 
     func finishTabClosesAndFlush() {
@@ -1081,7 +1088,6 @@ final class BrowserStore: ObservableObject {
         recordClosedTabs(closing)
         for tab in closing { onTabClosed?(tab.id) }
         if let entry = entries.last { showCheckedToast(for: entry) }
-        saveState()
     }
 
     var tabListActiveRootID: UUID? {
@@ -1138,7 +1144,6 @@ final class BrowserStore: ObservableObject {
         guard let idx = checkedEntries.firstIndex(where: { $0.id == entryID }) else { return }
         checkedEntries[idx].note = note.trimmingCharacters(in: .whitespacesAndNewlines)
         checkedEntries[idx].checkedAt = Date()
-        saveState()
     }
 
     func showCheckedToast(for entry: CheckedEntry) {
@@ -1328,7 +1333,6 @@ final class BrowserStore: ObservableObject {
         guard coerced != URLNormalizer.homeURL else { return }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         bookmarks.append(BookmarkItem(title: cleanTitle.isEmpty ? coerced : cleanTitle, urlString: coerced))
-        saveState()
     }
 
     func updateBookmark(_ item: BookmarkItem, title: String, urlString: String) {
@@ -1337,12 +1341,10 @@ final class BrowserStore: ObservableObject {
         guard coerced.lowercased() != URLNormalizer.homeURL else { return }
         bookmarks[idx].title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         bookmarks[idx].urlString = coerced
-        saveState()
     }
 
     func removeBookmark(_ id: UUID) {
         bookmarks.removeAll { $0.id == id }
-        saveState()
     }
 
     @discardableResult
@@ -1432,7 +1434,6 @@ final class BrowserStore: ObservableObject {
         let selection = nextActive.flatMap { survivorIDs.contains($0) ? $0 : kept.first?.id }
         replaceTabs(kept, selecting: selection)
         for id in closed { onTabClosed?(id) }
-        saveState()
         return closed.count
     }
 
@@ -1454,7 +1455,6 @@ final class BrowserStore: ObservableObject {
         }
         guard !added.isEmpty else { return 0 }
         replaceTabs(tabs + added, selecting: activeTabID ?? tabs.first?.id ?? added.first?.id)
-        saveState()
         return added.count
     }
 
@@ -1492,7 +1492,6 @@ final class BrowserStore: ObservableObject {
         pendingMediaURLs.removeAll()
         let fresh = BrowserTab(urlString: URLNormalizer.homeURL, title: "Trang chủ")
         replaceTabs([fresh], selecting: fresh.id)
-        saveState()
     }
 
     // MARK: - Security-Scoped Bookmark cho thư mục Basecore / Scriptable (chỉ đọc)
@@ -1602,52 +1601,108 @@ final class BrowserStore: ObservableObject {
         }
     }
 
-    func saveState() {
+    private func markStateDirty(urgent: Bool = false) {
         guard !isLoadingState, !recoveryRequired else { return }
-        let snap = snapshot()
-        pendingSaveWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.write(snap) }
+        dirtyRevision += 1
+        if urgent, urgentSaveDeadline == nil { urgentSaveDeadline = .now() + 0.15 }
+        saveState()
+    }
+
+    func saveState() {
+        guard !isLoadingState, !recoveryRequired, dirtyRevision > submittedRevision else { return }
+        let now = DispatchTime.now()
+        let limit = saveDeadline ?? now + 1.5
+        saveDeadline = limit
+        let deadline = min(now + 0.35, limit, urgentSaveDeadline ?? limit)
+        cancelScheduledSave()
+        let ticket = saveTicket
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.saveTicket == ticket else { return }
+            self.pendingSaveWork = nil
+            if self.savesInFlight == 0 { self.enqueueSave(retry: true) }
+        }
         pendingSaveWork = work
-        saveQueue.asyncAfter(deadline: .now() + 0.15, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: deadline, execute: work)
+    }
+
+    private func cancelScheduledSave() {
+        pendingSaveWork?.cancel()
+        pendingSaveWork = nil
+        saveTicket += 1
+    }
+
+    private func takeSave() -> (Snapshot, UInt64)? {
+        cancelScheduledSave()
+        saveDeadline = nil
+        urgentSaveDeadline = nil
+        guard !isLoadingState, !recoveryRequired, dirtyRevision > acknowledgedRevision else { return nil }
+        submittedRevision = dirtyRevision
+        return (snapshot(), dirtyRevision)
+    }
+
+    private func enqueueSave(retry: Bool, completion: (() -> Void)? = nil) {
+        guard let (snap, revision) = takeSave() else { completion?(); return }
+        savesInFlight += 1
+        saveQueue.async { [self] in
+            let saved = write(snap, revision: revision)
+            DispatchQueue.main.async {
+                self.savesInFlight -= 1
+                self.finishSave(revision, saved: saved)
+                if self.savesInFlight == 0, self.pendingSaveWork == nil { self.saveState() }
+                if !saved, retry, revision == self.dirtyRevision, self.acknowledgedRevision < revision {
+                    let ticket = self.saveTicket
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self] in
+                        guard let self, self.saveTicket == ticket, self.acknowledgedRevision < revision else { return }
+                        self.enqueueSave(retry: false)
+                    }
+                }
+                completion?()
+            }
+        }
     }
 
     func flushSaveState() {
-        guard !isLoadingState, !recoveryRequired else { return }
-        pendingSaveWork?.cancel()
-        pendingSaveWork = nil
-        let snap = snapshot()
-        saveQueue.sync { write(snap) }
+        guard let (snap, revision) = takeSave() else { return }
+        let saved = saveQueue.sync { write(snap, revision: revision) }
+        finishSave(revision, saved: saved)
     }
 
-    private func write(_ snap: Snapshot) {
+    func finishTabClosesAndSave(completion: (() -> Void)? = nil) {
+        commitPendingTabCloses()
+        enqueueSave(retry: false, completion: completion)
+    }
+
+    private func write(_ snap: Snapshot, revision: UInt64) -> Bool {
+        guard revision > persistedRevision else { return true }
         do {
             try Self.validate(snap)
+            beforeSnapshotEncoding?()
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
             let data = try encoder.encode(snap)
             // Refuse to rotate a file changed outside this writer, including after launch.
             guard try readIfPresent(stateURL) == lastValidData else { throw StateError.changed }
-            if data == lastValidData {
-                reportSaveFailure(false)
-                return
+            if data != lastValidData {
+                if let previous = lastValidData {
+                    try previous.write(to: backupURL, options: .atomic)
+                } else if try readIfPresent(backupURL) != nil {
+                    throw StateError.changed
+                }
+                try data.write(to: stateURL, options: .atomic)
+                lastValidData = data
             }
-            if let previous = lastValidData {
-                try previous.write(to: backupURL, options: .atomic)
-            } else if try readIfPresent(backupURL) != nil {
-                throw StateError.changed
-            }
-            try data.write(to: stateURL, options: .atomic)
-            lastValidData = data
-            reportSaveFailure(false)
+            persistedRevision = revision
+            return true
         } catch {
-            reportSaveFailure(true)
+            return false
         }
     }
 
-    private func reportSaveFailure(_ failed: Bool) {
-        DispatchQueue.main.async { [weak self] in
-            if self?.saveFailed != failed { self?.saveFailed = failed }
-        }
+    private func finishSave(_ revision: UInt64, saved: Bool) {
+        if saved { acknowledgedRevision = max(acknowledgedRevision, revision) }
+        guard revision == submittedRevision else { return }
+        let failed = !saved && acknowledgedRevision < revision
+        if saveFailed != failed { saveFailed = failed }
     }
 
     func retryLoad() {
@@ -1675,6 +1730,7 @@ final class BrowserStore: ObservableObject {
             recoveryRequired = false
             backupTabCount = nil
             recoveryBackup = nil
+            if lastValidData == nil { markStateDirty() }
             if !pendingTabCloses.isEmpty { finishTabClosesAndFlush() }
         } catch {
             recoveryRequired = true
@@ -1690,7 +1746,8 @@ final class BrowserStore: ObservableObject {
         do {
             _ = try Self.decode(backup)
             guard try Data(contentsOf: backupURL) == backup else { throw StateError.changed }
-            if let current = try readIfPresent(stateURL) {
+            let original = try readIfPresent(stateURL)
+            if let current = original {
                 if (try? Self.decode(current)) != nil {
                     loadState()
                     return
@@ -1699,6 +1756,7 @@ final class BrowserStore: ObservableObject {
                 try current.write(to: archive, options: .withoutOverwriting)
                 guard try Data(contentsOf: archive) == current else { throw StateError.changed }
             }
+            guard try readIfPresent(stateURL) == original else { throw StateError.changed }
             try backup.write(to: stateURL, options: .atomic)
             loadState()
             restoreFailed = recoveryRequired

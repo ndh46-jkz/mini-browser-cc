@@ -41,9 +41,15 @@ struct MiniBrowserCCApp: App {
         }
         .onChange(of: scenePhase) { phase in
             guard phase == .background else { return }
-            let task = UIApplication.shared.beginBackgroundTask(withName: "Save browser state", expirationHandler: nil)
-            store.finishTabClosesAndFlush()
-            if task != .invalid { UIApplication.shared.endBackgroundTask(task) }
+            let application = UIApplication.shared
+            var task = UIBackgroundTaskIdentifier.invalid
+            func endTask() {
+                guard task != .invalid else { return }
+                application.endBackgroundTask(task)
+                task = .invalid
+            }
+            task = application.beginBackgroundTask(withName: "Save browser state", expirationHandler: endTask)
+            store.finishTabClosesAndSave(completion: endTask)
         }
     }
 }

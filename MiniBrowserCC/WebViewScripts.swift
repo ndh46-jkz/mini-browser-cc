@@ -4,34 +4,36 @@ import Foundation
 enum WebViewScripts {
     static let imgTrackerJS = """
     (function() {
-        if (window.__miniccImgTrackerInstalled) return;
-        window.__miniccImgTrackerInstalled = true;
-        window.__miniccLastImageURL = "";
-        function captureImage(ev) {
-            try {
-                var el = ev.target;
-                if (!el || !el.closest) { window.__miniccLastImageURL = ""; return; }
-                var img = el.closest('img');
-                if (!img) {
-                    var t = ev.touches && ev.touches[0];
-                    if (t) {
-                        var hit = document.elementFromPoint(t.clientX, t.clientY);
-                        img = hit && hit.closest ? hit.closest('img') : null;
-                    }
-                }
-                var src = img ? (img.currentSrc || img.src || "") : "";
-                if (src && (src.indexOf("http://") === 0 || src.indexOf("https://") === 0)) {
-                    window.__miniccLastImageURL = src;
-                    window.__miniccLastImageAt = Date.now();
-                } else {
-                    window.__miniccLastImageURL = "";
-                }
-            } catch (_) {
-                window.__miniccLastImageURL = "";
+        if (window.__miniccImageAtGesture) return;
+        var token = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+        var gesture = null;
+        var sequence = 0;
+        function remember(event) {
+            var touch = event.touches && event.touches[0];
+            var point = touch || event;
+            var path = event.composedPath ? event.composedPath() : [event.target];
+            var image = path.find(function(node) { return node && node.localName === 'img'; });
+            // WebKit can retarget the gesture to a wrapper. Hit-test only the
+            // top element at that point so overlays don't expose obscured images.
+            if (!image && Number.isFinite(point.clientX) && Number.isFinite(point.clientY)) {
+                var hit = document.elementFromPoint(point.clientX, point.clientY);
+                image = hit && hit.closest ? hit.closest('img') : null;
             }
+            gesture = { image: image, at: performance.now(), token: token + ':' + (++sequence) };
+            try { window.webkit.messageHandlers.miniccImageGesture.postMessage(gesture.token); } catch (_) {}
         }
-        document.addEventListener('touchstart', captureImage, { passive: true, capture: true });
-        document.addEventListener('contextmenu', captureImage, { passive: true, capture: true });
+        window.__miniccImageAtGesture = function() {
+            if (!gesture || performance.now() - gesture.at > 3000) return null;
+            var image = gesture.image;
+            if (!image || !image.isConnected) return null;
+            var source = image.currentSrc || image.src || '';
+            if (!/^https?:[/][/]/i.test(source)) return null;
+            var anchor = image.closest('a[href]');
+            return { token: gesture.token, src: source, link: anchor ? anchor.href : '' };
+        };
+        document.addEventListener('touchstart', remember, { passive: true, capture: true });
+        document.addEventListener('contextmenu', remember, { passive: true, capture: true });
+        window.addEventListener('pagehide', function() { gesture = null; });
     })();
     """
 

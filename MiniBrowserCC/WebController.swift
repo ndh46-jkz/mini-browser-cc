@@ -55,6 +55,7 @@ final class WebController: ObservableObject {
     weak var poolRef: WebViewPool?
     private(set) var activeTabID: UUID?
     private var selection = CallbackEpoch()
+    var selectionEpoch: UUID { selection.value }
     private var navigation = CallbackEpoch()
     private var stall = CallbackEpoch()
     var isSelected: ((UUID) -> Bool)?
