@@ -22,8 +22,18 @@ def gh(*args):
     return subprocess.check_output(["gh", *args], text=True, timeout=45)
 
 
-def api(path, *args):
-    return json.loads(gh("api", f"repos/{REPO}/{path}", *args))
+def api(path, *args, allow_missing=False):
+    endpoint = f"repos/{REPO}/{path}"
+    if not allow_missing:
+        return json.loads(gh("api", endpoint, *args))
+    response = subprocess.run(["gh", "api", endpoint, *args], text=True,
+                              capture_output=True, timeout=45)
+    if response.returncode and response.stderr.strip().endswith("(HTTP 404)"):
+        return None
+    if response.returncode:
+        print(response.stderr, file=sys.stderr, end="")
+        response.check_returncode()
+    return json.loads(response.stdout)
 
 
 def require(condition, message):
@@ -96,10 +106,6 @@ def coordinate():
     def launch(runner):
         runs[runner] = (dispatch(runner, sha, parent), time.monotonic())
 
-    def wait_for_job(run_id):
-        jobs = api(f"actions/runs/{run_id}/jobs")["jobs"]
-        return next((job for job in jobs if job["name"] == "macOS worker"), {})
-
     try:
         launch("arm" if strategy == "auto" else strategy)
         while time.monotonic() < deadline:
@@ -107,9 +113,16 @@ def coordinate():
             for runner, (run_id, requested) in list(runs.items()):
                 if runner in finished:
                     continue
-                run = api(f"actions/runs/{run_id}")
+                # GitHub can return the dispatch ID before the run or its jobs are visible.
+                initializing = runner not in started and time.monotonic() - requested < 30
+                run = api(f"actions/runs/{run_id}", allow_missing=initializing)
+                if run is None:
+                    continue
                 require(run["head_sha"] == sha, "Branch advanced during dispatch; rerun for current SHA")
-                job = wait_for_job(run_id)
+                jobs = api(f"actions/runs/{run_id}/jobs", allow_missing=initializing)
+                if jobs is None:
+                    continue
+                job = next((job for job in jobs["jobs"] if job["name"] == "macOS worker"), {})
                 if job.get("runner_id") or job.get("steps"):
                     started.add(runner)
                 if run["status"] == "completed":
