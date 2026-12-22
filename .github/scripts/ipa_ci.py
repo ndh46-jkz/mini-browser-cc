@@ -191,6 +191,7 @@ def publish():
     manifest = validate(DIST, sha)
     require(manifest["coordinator"] == f"{run_id}.{run['run_attempt']}"
             and manifest["version"] == version, "Release version or coordinator mismatch")
+    require(manifest["ipa_sha256"] == os.environ["APPROVED_IPA_SHA256"], "IPA was not accepted for release")
     tag = f"minicc-{sha}"
     releases = json.loads(gh("release", "list", "--repo", REPO, "--limit", "100",
                              "--json", "tagName,isDraft"))

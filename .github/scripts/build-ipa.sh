@@ -37,6 +37,9 @@ keys = ("ARCHS", "SWIFT_OPTIMIZATION_LEVEL", "SWIFT_COMPILATION_MODE",
 ipa = pathlib.Path("dist/MiniBrowserCC.ipa")
 with open("Payload/MiniBrowserCC.app/Info.plist", "rb") as source:
     plist = plistlib.load(source)
+if (plist["CFBundleShortVersionString"] != settings["MARKETING_VERSION"]
+        or plist["CFBundleVersion"] != settings["CURRENT_PROJECT_VERSION"]):
+    raise ValueError("IPA version differs from project build settings")
 manifest = {
     "sha": os.environ["GITHUB_SHA"], "worker": os.environ["GITHUB_RUN_ID"],
     "worker_attempt": os.environ["GITHUB_RUN_ATTEMPT"],

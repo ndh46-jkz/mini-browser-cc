@@ -7,6 +7,10 @@ on:
         description: Successful main coordinator run ID
         type: string
         required: true
+      ipa_sha256:
+        description: SHA-256 of the device-accepted IPA
+        type: string
+        required: true
       version:
         description: Expected CFBundleShortVersionString
         type: string
@@ -35,5 +39,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_RUN: ${{ inputs.source_run }}
+          APPROVED_IPA_SHA256: ${{ inputs.ipa_sha256 }}
           RELEASE_VERSION: ${{ inputs.version }}
         run: python3 .github/scripts/ipa_ci.py publish
