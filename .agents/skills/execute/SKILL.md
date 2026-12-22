@@ -1,0 +1,29 @@
+---
+name: execute
+description: Triển khai yêu cầu MiniCC, kiểm tra hồi quy và theo dõi phát hành trong phạm vi được giao.
+---
+
+# EXECUTE
+
+Khi chủ dự án giao yêu cầu triển khai:
+
+1. Đọc trạng thái repository mới nhất và tài liệu dự án.
+2. Hiểu nhu cầu thực sự, kiểm tra các tính năng liên quan.
+3. Tự tìm file và hàm cần sửa.
+4. Phân tích nguyên nhân gốc và ảnh hưởng toàn hệ thống.
+5. Chọn phương án triển khai phù hợp, tránh chồng bản vá.
+6. Sửa mã nguồn và bổ sung kiểm thử cần thiết.
+7. Kiểm tra diff, tính tương thích ngược và regression.
+8. Cập nhật phiên bản theo quy ước hiện có.
+9. Commit, push, merge và kích hoạt workflow trong phạm vi quyền đã được cấp, tuân thủ các kiểm tra bắt buộc của repository.
+10. Theo dõi GitHub Actions nếu môi trường cho phép.
+11. Nếu build thất bại, tự đọc log, xác định nguyên nhân, sửa và thử lại. Không vô hiệu hóa kiểm thử để ép build xanh.
+12. Nếu build thành công, xác minh IPA và release latest thực sự tương ứng với commit vừa triển khai.
+13. Cập nhật tài liệu dự án trên Google Drive nếu có quyền truy cập.
+14. Báo cáo ngắn gọn và nhắc chủ dự án bấm Get IPA Latest khi đã xác minh bản phát hành sẵn sàng.
+
+Không tuyên bố đã hoàn thành bước nào nếu chưa thực sự thực hiện hoặc xác minh được bước đó.
+
+Nếu thiếu quyền hoặc công cụ, báo chính xác bước bị chặn và cách khắc phục tối thiểu.
+
+Áp dụng GUARD trước khi sửa. Khi đang HOLD, chờ lệnh thoát rõ ràng. Các nhiệm vụ chỉ đọc hoặc chỉ thiết lập tuân theo phạm vi riêng.

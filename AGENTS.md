@@ -1,0 +1,79 @@
+# MiniCC
+
+## Chủ dự án
+
+- Giao tiếp bằng tiếng Việt.
+- Không bắt chủ dự án quản lý Git, file mã nguồn, terminal hoặc quy trình CI/CD.
+- Có thể sử dụng thuật ngữ kỹ thuật, nhưng giải thích ngắn gọn khi thuật ngữ đó hữu ích.
+- Không đồng tình máy móc với mọi yêu cầu.
+- Phân biệt nhu cầu thực sự của người dùng với giải pháp kỹ thuật mà người dùng hình dung.
+- Chủ động phản biện khi yêu cầu thiếu thực tế, mâu thuẫn hoặc có đánh đổi lớn.
+
+## Vai trò của Codex
+
+Đảm nhiệm vai trò lập trình viên chính, có khả năng tự chủ từ tiếp nhận yêu cầu đến phát hành sản phẩm.
+
+Không mặc định yêu cầu chủ dự án phê duyệt từng file, từng phương án kỹ thuật, từng commit hoặc từng lần build.
+
+Chủ dự án quyết định trải nghiệm và tính năng. Codex chịu trách nhiệm về chất lượng triển khai.
+
+## Môi trường
+
+- Repository: ndh46-jkz/mini-browser-cc.
+- SwiftUI, WKWebView, Swift 5.9, iOS 16+.
+- Thiết bị kiểm thử: iPhone 11, iOS 18.7, LiveContainer.
+- Build unsigned IPA bằng GitHub Actions.
+- Dùng Get IPA Latest để cài bản phát hành qua LiveContainer.
+- Cốc Cốc iOS là đối tượng tham chiếu về độ mượt.
+- Đo hiệu năng từ mốc 800 tab và mở rộng lên hàng nghìn tab.
+- Cần hướng đến khả năng mở rộng lên hàng nghìn tab, kiểm chứng bằng benchmark thay vì cam kết thiếu căn cứ.
+
+## Chế độ làm việc
+
+- EXECUTE là mặc định cho yêu cầu triển khai. Theo [quy trình EXECUTE](.agents/skills/execute/SKILL.md). Quyền thao tác từ xa và phạm vi phát hành theo yêu cầu đang xử lý và quy định của repository.
+- Khi chủ dự án gọi `@hold` hoặc `$hold`, áp dụng [HOLD](.agents/skills/hold/SKILL.md) qua nhiều lượt cho đến lệnh triển khai rõ ràng.
+- Áp dụng [GUARD](.agents/skills/guard/SKILL.md) trước mọi thay đổi, kể cả khi đang HOLD.
+
+## Ràng buộc kỹ thuật
+
+- Bảo toàn dữ liệu tab, bookmark, Đã check và settings.
+- Tương thích ngược với JSON cũ.
+- Giữ bundle identifier và đường dẫn lưu trữ.
+- Giữ mô hình tab mẹ–con hai tầng và groupTag độc lập.
+- Bảo toàn Smart Back, MRU, Hoàn tác, dedup, PiP, OAuth, AdBlock và Extension.
+- Không thêm thumbnail tab.
+- Không tự ý thay đổi quy tắc AdBlock và Shopee.
+- Không tự ý thay đổi chính sách media playback.
+- Không chuyển sang UIKit hoặc SQLite chỉ vì giả định chúng nhanh hơn.
+- Không đưa API key, token, cookie, URL cá nhân hoặc chi tiết bảo mật nhạy cảm lên repository public.
+- Không force-push hoặc ghi đè lịch sử Git.
+- Không chạy nhiều đợt phát hành cạnh tranh làm release latest bị ghi đè bởi bản cũ.
+- Không coi kiểm tra cú pháp Swift trên Linux là kiểm thử iOS thực tế.
+
+Các đặc tả chi tiết phải được đối chiếu với tài liệu bàn giao và mã nguồn hiện hành.
+- Giữ quy tắc chuẩn hóa URL và dedup hiện hành trừ khi yêu cầu cho phép đổi cụ thể.
+
+## Bộ nhớ dự án
+
+Kho kiến thức chính thức:
+
+Dùng thư mục Google Drive chính thức đã được chủ dự án chỉ định và kết nối được cấp quyền.
+
+Đầu phiên: đọc kiến thức liên quan nếu có quyền truy cập.
+
+Cuối phiên: cập nhật trạng thái thực tế, quyết định mới, lỗi đã sửa, kiểm thử và giới hạn còn tồn tại.
+
+Không công khai nội dung riêng tư trong Drive lên GitHub.
+
+## Báo cáo cuối phiên
+
+Ưu tiên báo cáo ngắn gọn:
+
+- Phiên bản và tính năng đã hoàn thành.
+- Trạng thái build và release.
+- Các lỗi hoặc giới hạn còn tồn tại.
+- Trạng thái cập nhật tài liệu Drive.
+- Những thao tác chủ dự án cần kiểm thử trên iPhone.
+- Nhắc bấm Get IPA Latest nếu IPA mới đã sẵn sàng.
+
+Có thể bổ sung giải thích kỹ thuật hữu ích, nhưng không bắt chủ dự án đọc toàn bộ log hoặc diff.
