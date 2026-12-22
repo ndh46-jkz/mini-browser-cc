@@ -93,7 +93,7 @@ struct ContentView: View {
         guard let tab = store.activeTab else { return false }
         if isSmartHomeFromHold { return true }
         guard !tab.isHome else { return false }
-        return tab.groupRootID != nil && !webController.canGoBack
+        return store.smartBackParent(for: tab) != nil && webPool.mountedWebView(for: tab.id)?.canGoBack != true
     }
 
     /// Ưu tiên URL thật trực tiếp từ WKWebView để menu thanh URL không dùng nhầm link cũ.
@@ -787,33 +787,23 @@ struct ContentView: View {
                     store.activeTabID = prevID
                 }
                 store.closeTransientTab(holdID)
-            } else if let parentID = tab.groupRootID, store.childTabs(of: tab.id).isEmpty {
+            } else if let parentID = store.smartBackParent(for: tab) {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                let childID = tab.id
-                if store.tabs.contains(where: { $0.id == parentID }) {
-                    store.activeTabID = parentID
-                }
-                store.closeTransientTab(childID)
+                store.activeTabID = parentID
+                if store.isNewChild(tab.id) && tab.wasAdopted != true { store.closeTransientTab(tab.id) }
+                store.saveState()
             }
             return
         }
-        if webController.canGoBack {
-            webController.goBack()
-        } else if let parentID = tab.groupRootID {
+        guard let view = webPool.mountedWebView(for: tab.id) else { return }
+        if view.canGoBack {
+            view.goBack()
+        } else if !view.isLoading, let parentID = store.smartBackParent(for: tab) {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            if tab.wasAdopted == true {
-                // D1 (F-02): Tab được đưa vào từ tab lẻ -> chỉ quay về tab mẹ, KHÔNG đóng tab
-                if store.tabs.contains(where: { $0.id == parentID }) {
-                    store.activeTabID = parentID
-                }
-            } else {
-                // Smart Back: ở trang đầu của tab con mới -> đóng tab con và quay về đúng tab mẹ
-                let childID = tab.id
-                if store.tabs.contains(where: { $0.id == parentID }) {
-                    store.activeTabID = parentID
-                }
-                store.closeTransientTab(childID)
-            }
+            let mayClose = tab.wasAdopted != true && webPool.isAtInitialChildItem(for: tab.id)
+            store.activeTabID = parentID
+            if mayClose { store.closeTransientTab(tab.id) }
+            store.saveState()
         }
     }
 

@@ -4,6 +4,14 @@ import WebKit
 
 final class TabWebCoordinator: NSObject, WKNavigationDelegate {
     var tab: BrowserTab
+    var initialChildNavigation: WKNavigation?
+    private var initialChildItem: WKBackForwardListItem?
+
+    func isAtInitialChildItem(_ view: WKWebView) -> Bool {
+        guard !view.isLoading, let initialChildItem else { return false }
+        return view.backForwardList.currentItem === initialChildItem
+    }
+
     weak var bridge: BridgeManager?
     private weak var extensionNavigation: WKNavigation?
     weak var controller: WebController?
@@ -121,6 +129,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        if initialChildNavigation !== navigation { initialChildNavigation = nil }
         extensionNavigation = navigation
         bridge?.beginNavigation()
         DispatchQueue.main.async { [weak self] in
@@ -218,12 +227,18 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         extensionNavigation = nil
+        initialChildNavigation = nil
+        initialChildItem = nil
         bridge?.invalidateDocument()
         controller?.poolRef?.clearNavigationState(for: tab.id)
         webView.reload()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if let navigation, initialChildNavigation === navigation {
+            initialChildItem = webView.backForwardList.currentItem
+            initialChildNavigation = nil
+        }
         let finalURL = webView.url?.absoluteString ?? tab.urlString
         let title = (webView.title?.isEmpty == false) ? (webView.title ?? finalURL) : finalURL
         if let ctrl = controller, ctrl.activeTabID == tab.id {

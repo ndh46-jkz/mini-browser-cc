@@ -308,6 +308,17 @@ struct PendingTabClose: Codable {
 }
 
 final class BrowserStore: ObservableObject {
+    private var newChildIDs: Set<UUID> = []
+
+    func consumeNewChild(_ id: UUID) -> Bool { newChildIDs.remove(id) != nil }
+    func isNewChild(_ id: UUID) -> Bool { newChildIDs.contains(id) }
+
+    func smartBackParent(for tab: BrowserTab) -> UUID? {
+        guard let parent = tab.groupRootID,
+              tabs.contains(where: { $0.id == parent && $0.groupRootID == nil }) else { return nil }
+        return parent
+    }
+
     @Published private(set) var pendingDeletedIDs: Set<UUID> = []
     private var pendingTabCloses: [PendingTabClose] = []
 
@@ -648,6 +659,7 @@ final class BrowserStore: ObservableObject {
             isHomeFromHold: isHomeFromHold ? true : nil,
             prevTabID: prevTabID
         )
+        if groupRootID != nil { newChildIDs.insert(tab.id) }
         tabs.insert(tab, at: 0)
         if activate {
             activeTabID = tab.id
@@ -837,6 +849,7 @@ final class BrowserStore: ObservableObject {
             tabs = [fresh]
             activeTabID = fresh.id
         }
+        newChildIDs.subtract(ids)
         recordClosedTabs(closing)
         for tab in closing { onTabClosed?(tab.id) }
         if let entry { showCheckedToast(for: entry) }
@@ -1173,6 +1186,7 @@ final class BrowserStore: ObservableObject {
 
         let nextActive = activeTabID.map { loserToWinner[$0] ?? $0 }
         let closed = tabs.map(\.id).filter { loserToWinner[$0] != nil }
+        newChildIDs.subtract(loserToWinner.keys)
         tabs = kept
         if let nextActive {
             activeTabID = survivorIDs.contains(nextActive) ? nextActive : kept.first?.id
@@ -1233,6 +1247,7 @@ final class BrowserStore: ObservableObject {
         for tab in tabs { onTabClosed?(tab.id) }
         pendingTabCloses.removeAll()
         pendingDeletedIDs.removeAll()
+        newChildIDs.removeAll()
         checkedEntries.removeAll()
         clearClosedHistory()
         pendingMediaURLs.removeAll()

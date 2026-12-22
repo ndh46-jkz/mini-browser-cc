@@ -112,6 +112,22 @@ struct StateRegression {
         let closeDirectory = dir.appendingPathComponent("close")
         try files.createDirectory(at: closeDirectory, withIntermediateDirectories: false)
         try verifyTabClose(in: closeDirectory)
+        let smartBackDirectory = dir.appendingPathComponent("smart-back")
+        try files.createDirectory(at: smartBackDirectory, withIntermediateDirectories: false)
+        let smartBack = BrowserStore(documents: smartBackDirectory)
+        let mother = smartBack.activeTab!
+        let newChild = smartBack.openChildTab(urlString: "https://example.org/child", from: mother)
+        precondition(smartBack.isNewChild(newChild.id))
+        precondition(smartBack.smartBackParent(for: newChild) == mother.id)
+        precondition(smartBack.consumeNewChild(newChild.id))
+        precondition(!smartBack.consumeNewChild(newChild.id))
+        let backgroundChild = smartBack.openChildTab(urlString: "https://example.org/background", from: mother, activate: false)
+        smartBack.flushSaveState()
+        let restoredChildStore = BrowserStore(documents: smartBackDirectory)
+        precondition(!restoredChildStore.isNewChild(backgroundChild.id))
+        precondition(restoredChildStore.smartBackParent(for: backgroundChild) == mother.id)
+        restoredChildStore.tabs.removeAll { $0.id == mother.id }
+        precondition(restoredChildStore.smartBackParent(for: backgroundChild) == nil)
         print("State regression passed")
     }
 

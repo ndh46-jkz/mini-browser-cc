@@ -46,6 +46,13 @@ final class WebViewPool: ObservableObject {
         wv.load(URLRequest(url: url))
     }
 
+    func mountedWebView(for tabID: UUID) -> WKWebView? { entries[tabID] }
+
+    func isAtInitialChildItem(for tabID: UUID) -> Bool {
+        guard let view = entries[tabID] else { return false }
+        return coordinators[tabID]?.isAtInitialChildItem(view) == true
+    }
+
     func setAppliedMode(tabID: UUID, mode: AdBlockMode) {
         appliedModes[tabID] = mode
     }
@@ -159,10 +166,15 @@ final class WebViewPool: ObservableObject {
         appliedModes[tab.id] = adBlockMode
         controller.attachIfNeeded(webView: wv, tabID: tab.id, mode: adBlockMode)
 
-        AdBlockManager.shared.apply(mode: adBlockMode, to: config.userContentController) {
-            let resolved = URLNormalizer.coerceInputToURL(tab.urlString, engine: searchEngine)
-            if resolved != URLNormalizer.homeURL, let url = URL(string: resolved) {
-                wv.load(URLRequest(url: url))
+        let newChild = store.consumeNewChild(tab.id)
+        AdBlockManager.shared.apply(mode: adBlockMode, to: config.userContentController) { [weak self, weak wv, weak coord, weak store] in
+            guard let self, let wv, self.entries[tab.id] === wv, let store,
+                  let current = store.tabs.first(where: { $0.id == tab.id }), !current.isHome,
+                  wv.url == nil, !wv.isLoading else { return }
+            let resolved = URLNormalizer.coerceInputToURL(current.urlString, engine: searchEngine)
+            if let url = URL(string: resolved) {
+                let navigation = wv.load(URLRequest(url: url))
+                if newChild { coord?.initialChildNavigation = navigation }
             }
         }
         return wv
