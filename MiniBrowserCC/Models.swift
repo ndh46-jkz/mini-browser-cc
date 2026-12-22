@@ -370,17 +370,24 @@ final class BrowserStore: ObservableObject {
     private let closedHistoryTTL: TimeInterval = 90 * 24 * 3600
     private let saveQueue = DispatchQueue(label: "local.minibrowser.cc.save", qos: .utility)
     private var pendingSaveWork: DispatchWorkItem?
-    private var isLoadingState = false
+    private var isLoadingState = true
+    @Published private(set) var recoveryRequired = false
+    @Published private(set) var backupTabCount: Int?
+    @Published private(set) var saveFailed = false
+    private let documents: URL
+    // Only accessed during startup/recovery and on the serial save queue.
+    private var lastValidData: Data?
+    private var recoveryBackup: Data?
+    @Published private(set) var clearBackupFailed = false
+    private var backupURL: URL { stateURL.appendingPathExtension("bak") }
     private let basecoreBookmarkKey = "minicc_basecore_folder_bookmark"
 
     private var stateURL: URL {
-        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return dir.appendingPathComponent("minibrowser_state.json")
+        documents.appendingPathComponent("minibrowser_state.json")
     }
 
     private var closedHistoryURL: URL {
-        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return dir.appendingPathComponent("seen_closed_hashes.json")
+        documents.appendingPathComponent("seen_closed_hashes.json")
     }
 
     var activeTab: BrowserTab? {
@@ -472,26 +479,19 @@ final class BrowserStore: ObservableObject {
         return dupes
     }
 
-    init() {
+    init(documents: URL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]) {
+        self.documents = documents
         loadState()
-        loadClosedHistory()
-        basecoreBookmarkName = resolveBasecoreFolderURL()?.lastPathComponent
-        if bookmarks.isEmpty {
-            bookmarks = [
-                BookmarkItem(title: "YouTube", urlString: "https://m.youtube.com"),
-                BookmarkItem(title: "GitHub", urlString: "https://github.com"),
-                BookmarkItem(title: "Reddit", urlString: "https://www.reddit.com"),
-                BookmarkItem(title: "AI Studio", urlString: "https://aistudio.google.com"),
-                BookmarkItem(title: "OpenRouter", urlString: "https://openrouter.ai"),
-                BookmarkItem(title: "Drive", urlString: "https://drive.google.com")
-            ]
-        }
-        if tabs.isEmpty {
-            let first = BrowserTab(urlString: URLNormalizer.homeURL, title: "Trang chủ")
-            tabs = [first]
-            activeTabID = first.id
-        }
     }
+
+    private static let defaultBookmarks = [
+        BookmarkItem(title: "YouTube", urlString: "https://m.youtube.com"),
+        BookmarkItem(title: "GitHub", urlString: "https://github.com"),
+        BookmarkItem(title: "Reddit", urlString: "https://www.reddit.com"),
+        BookmarkItem(title: "AI Studio", urlString: "https://aistudio.google.com"),
+        BookmarkItem(title: "OpenRouter", urlString: "https://openrouter.ai"),
+        BookmarkItem(title: "Drive", urlString: "https://drive.google.com")
+    ]
 
     /// Đánh giá mức độ ưu tiên giữ lại khi trùng URL:
     /// 1) Nằm trong hệ thống (là tab con có mẹ hoặc tab mẹ có con)
@@ -1161,6 +1161,20 @@ final class BrowserStore: ObservableObject {
     }
 
     func clearAllData() {
+        guard !isLoadingState, !recoveryRequired else { return }
+        let beforeClear = snapshot()
+        do {
+            try saveQueue.sync {
+                try Self.validate(beforeClear)
+                guard try readIfPresent(stateURL) == lastValidData else { throw StateError.changed }
+                let data = try JSONEncoder().encode(beforeClear)
+                try data.write(to: stateURL.appendingPathExtension("before-clear"), options: .atomic)
+            }
+            clearBackupFailed = false
+        } catch {
+            clearBackupFailed = true
+            return
+        }
         for tab in tabs { onTabClosed?(tab.id) }
         checkedEntries.removeAll()
         clearClosedHistory()
@@ -1221,9 +1235,8 @@ final class BrowserStore: ObservableObject {
         var blockedMediaPatterns: [String]?
     }
 
-    /// Ghi JSON nền có debounce để đóng/sửa tab không bị khựng trên luồng chính.
-    func saveState() {
-        let snap = Snapshot(
+    private func snapshot() -> Snapshot {
+        Snapshot(
             tabs: tabs,
             activeTabID: activeTabID,
             checkedEntries: checkedEntries,
@@ -1241,59 +1254,149 @@ final class BrowserStore: ObservableObject {
             blockedAdDomains: blockedAdDomains,
             blockedMediaPatterns: blockedMediaPatterns
         )
-        let targetURL = stateURL
-        pendingSaveWork?.cancel()
-        let work = DispatchWorkItem {
-            if let data = try? JSONEncoder().encode(snap) {
-                try? data.write(to: targetURL, options: .atomic)
-            }
+    }
+
+    private enum StateError: Error { case invalid, changed }
+
+    private static func validate(_ snap: Snapshot) throws {
+        let ids = Set(snap.tabs.map(\.id))
+        let roots = Set(snap.tabs.lazy.filter { $0.groupRootID == nil }.map(\.id))
+        guard !ids.isEmpty, ids.count == snap.tabs.count,
+              snap.tabs.allSatisfy({ $0.groupRootID.map(roots.contains) ?? true }),
+              snap.activeTabID.map(ids.contains) ?? true,
+              Set(snap.checkedEntries.map(\.id)).count == snap.checkedEntries.count else {
+            throw StateError.invalid
         }
+        if let bookmarks = snap.bookmarks, Set(bookmarks.map(\.id)).count != bookmarks.count {
+            throw StateError.invalid
+        }
+    }
+
+    private static func decode(_ data: Data) throws -> Snapshot {
+        let snap = try JSONDecoder().decode(Snapshot.self, from: data)
+        try validate(snap)
+        return snap
+    }
+
+    private func readIfPresent(_ url: URL) throws -> Data? {
+        do {
+            return try Data(contentsOf: url)
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        }
+    }
+
+    func saveState() {
+        guard !isLoadingState, !recoveryRequired else { return }
+        let snap = snapshot()
+        pendingSaveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.write(snap) }
         pendingSaveWork = work
         saveQueue.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
-    /// Ghi ngay state đang chờ debounce (dùng khi app chuyển sang nền).
     func flushSaveState() {
-        guard !isLoadingState else { return }
+        guard !isLoadingState, !recoveryRequired else { return }
         pendingSaveWork?.cancel()
         pendingSaveWork = nil
-        let snapshot = Snapshot(
-            tabs: tabs,
-            activeTabID: activeTabID,
-            checkedEntries: checkedEntries,
-            adBlockMode: adBlockMode,
-            searchEngine: searchEngine,
-            bookmarks: bookmarks,
-            showMediaFloatingButton: showMediaFloatingButton,
-            customGroups: customGroups,
-            trackClosedHistory: trackClosedHistory,
-            closeTabJumpMode: closeTabJumpMode,
-            autoPiPOnFullscreen: autoPiPOnFullscreen,
-            pipSpeed2x: pipSpeed2x,
-            networkOverlayMode: networkOverlayMode,
-            showBlockDomainMenu: showBlockDomainMenu,
-            blockedAdDomains: blockedAdDomains,
-            blockedMediaPatterns: blockedMediaPatterns
-        )
-        let targetURL = stateURL
-        saveQueue.sync {
-            if let data = try? JSONEncoder().encode(snapshot) {
-                try? data.write(to: targetURL, options: .atomic)
+        let snap = snapshot()
+        saveQueue.sync { write(snap) }
+    }
+
+    private func write(_ snap: Snapshot) {
+        do {
+            try Self.validate(snap)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            let data = try encoder.encode(snap)
+            // Refuse to rotate a file changed outside this writer, including after launch.
+            guard try readIfPresent(stateURL) == lastValidData else { throw StateError.changed }
+            if data == lastValidData {
+                reportSaveFailure(false)
+                return
             }
+            if let previous = lastValidData {
+                try previous.write(to: backupURL, options: .atomic)
+            } else if try readIfPresent(backupURL) != nil {
+                throw StateError.changed
+            }
+            try data.write(to: stateURL, options: .atomic)
+            lastValidData = data
+            reportSaveFailure(false)
+        } catch {
+            reportSaveFailure(true)
         }
     }
 
+    private func reportSaveFailure(_ failed: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            if self?.saveFailed != failed { self?.saveFailed = failed }
+        }
+    }
+
+    func retryLoad() {
+        guard recoveryRequired else { return }
+        loadState()
+    }
+
     private func loadState() {
-        guard let data = try? Data(contentsOf: stateURL),
-              let snap = try? JSONDecoder().decode(Snapshot.self, from: data) else { return }
-        isLoadingState = true
-        defer { isLoadingState = false }
+        do {
+            if let data = try readIfPresent(stateURL) {
+                apply(try Self.decode(data))
+                lastValidData = data
+            } else {
+                guard try readIfPresent(backupURL) == nil, !recoveryRequired else {
+                    throw StateError.invalid
+                }
+                bookmarks = Self.defaultBookmarks
+                let first = BrowserTab(urlString: URLNormalizer.homeURL, title: "Trang chủ")
+                tabs = [first]
+                activeTabID = first.id
+            }
+            loadClosedHistory()
+            basecoreBookmarkName = resolveBasecoreFolderURL()?.lastPathComponent
+            isLoadingState = false
+            recoveryRequired = false
+            backupTabCount = nil
+            recoveryBackup = nil
+        } catch {
+            recoveryRequired = true
+            recoveryBackup = try? Data(contentsOf: backupURL)
+            backupTabCount = recoveryBackup.flatMap { try? Self.decode($0).tabs.count }
+        }
+    }
+
+    @Published private(set) var restoreFailed = false
+
+    func restoreBackup() {
+        guard recoveryRequired, let backup = recoveryBackup else { return }
+        do {
+            _ = try Self.decode(backup)
+            guard try Data(contentsOf: backupURL) == backup else { throw StateError.changed }
+            if let current = try readIfPresent(stateURL) {
+                if (try? Self.decode(current)) != nil {
+                    loadState()
+                    return
+                }
+                let archive = stateURL.appendingPathExtension("damaged-" + UUID().uuidString)
+                try current.write(to: archive, options: .withoutOverwriting)
+                guard try Data(contentsOf: archive) == current else { throw StateError.changed }
+            }
+            try backup.write(to: stateURL, options: .atomic)
+            loadState()
+            restoreFailed = recoveryRequired
+        } catch {
+            restoreFailed = true
+        }
+    }
+
+    private func apply(_ snap: Snapshot) {
         tabs = snap.tabs
         activeTabID = snap.activeTabID ?? snap.tabs.first?.id
         checkedEntries = snap.checkedEntries
         adBlockMode = snap.adBlockMode
         searchEngine = snap.searchEngine ?? .google
-        bookmarks = snap.bookmarks ?? []
+        bookmarks = snap.bookmarks ?? Self.defaultBookmarks
         showMediaFloatingButton = snap.showMediaFloatingButton ?? false
         customGroups = snap.customGroups ?? []
         trackClosedHistory = snap.trackClosedHistory ?? false

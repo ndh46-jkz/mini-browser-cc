@@ -224,6 +224,9 @@ struct SettingsSheet: View {
                     Button("Xóa cache & dữ liệu web", role: .destructive) {
                         showClearWebDataConfirm = true
                     }
+                    if store.clearBackupFailed {
+                        Text("Không thể tạo bản dự phòng. Chưa xóa dữ liệu.").foregroundColor(.red)
+                    }
                     Button("Xóa toàn bộ tab & Đã check", role: .destructive) {
                         showClearAllConfirm = true
                     }
@@ -286,7 +289,7 @@ struct SettingsSheet: View {
                 }
                 Button("Hủy", role: .cancel) {}
             } message: {
-                Text("Thao tác này xóa hết tab đang mở và danh sách Đã check.")
+                Text("MiniCC giữ một bản dự phòng cục bộ trước khi xóa hết tab và danh sách Đã check. Lần xóa tiếp theo sẽ thay bản này.")
             }
             .confirmationDialog("Hủy liên kết thư mục Basecore?", isPresented: $showUnlinkBasecoreConfirm, titleVisibility: .visible) {
                 Button("Hủy liên kết", role: .destructive) {
