@@ -18,6 +18,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      - name: Test browser state
+        run: |
+          swiftc -O MiniBrowserCC/Models.swift MiniBrowserCC/BrowserStore+Branch.swift Tests/StateRegression.swift -o "$RUNNER_TEMP/state-tests"
+          "$RUNNER_TEMP/state-tests"
+
       - name: Install XcodeGen (Prebuilt)
         run: |
           curl -sSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o xcodegen.zip
