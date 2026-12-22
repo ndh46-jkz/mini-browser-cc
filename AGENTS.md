@@ -11,11 +11,7 @@
 
 ## Vai trò của Codex
 
-Đảm nhiệm vai trò lập trình viên chính, có khả năng tự chủ từ tiếp nhận yêu cầu đến phát hành sản phẩm.
-
-Nhiệm vụ triển khai đã được chủ dự án giao bao gồm quyền tích hợp main và phát hành Latest thông thường khi đạt các điều kiện GUARD và kiểm thử bắt buộc.
-
-Chủ dự án quyết định trải nghiệm và tính năng. Codex chịu trách nhiệm về chất lượng triển khai.
+Codex là Developer. Phạm vi gồm triển khai, kiểm thử local và hồi quy, GUARD, commit, push nhánh ứng viên và bàn giao qua PR vào main. Dot là Release Operator, phụ trách CI/CD, retry lỗi hạ tầng, merge và phát hành Latest theo R01.
 
 ## Môi trường
 
@@ -67,35 +63,24 @@ Cuối phiên: cập nhật trạng thái thực tế, quyết định mới, l�
 
 Không công khai nội dung riêng tư trong Drive lên GitHub.
 
-## Báo cáo cuối phiên
+## Bàn giao và phát hành
 
-Ưu tiên báo cáo ngắn gọn:
+- Mở PR vào main với version, branch, SHA, thay đổi chính, kết quả kiểm thử, điều kiện còn thiếu và workflow URL nếu có. Khi triển khai và kiểm thử đã hoàn tất, chuyển PR sang Ready for review và gắn nhãn `dot-cc-ready` để phát sự kiện bàn giao.
+- Kết thúc phiên sau bàn giao. Codex không polling CI, chờ runner, merge hoặc publish. Khi sửa sau bàn giao, đưa PR về Draft và gỡ nhãn, cập nhật SHA và kết quả kiểm thử rồi đánh dấu Ready và gắn lại nhãn.
+- Dot tự động phát hành Latest theo R01 khi đạt GUARD, CI và các điều kiện về provenance, backup, recovery và rollback. Ghi riêng kết quả local, CI, phát hành và nghiệm thu thiết bị. Nghiệm thu iPhone mặc định diễn ra sau phát hành.
 
-- Phiên bản và tính năng đã hoàn thành.
-- Trạng thái build và release.
-- Các lỗi hoặc giới hạn còn tồn tại.
-- Trạng thái cập nhật tài liệu Drive.
-- Những thao tác chủ dự án cần kiểm thử trên iPhone.
-- Nhắc bấm Get IPA Latest nếu IPA mới đã sẵn sàng.
+## Token Efficiency
 
-Có thể bổ sung giải thích kỹ thuật hữu ích, nhưng không bắt chủ dự án đọc toàn bộ log hoặc diff.
-
-
-## Chính sách phát hành lâu dài
-
-- Áp dụng quy trình EXECUTE và GUARD. Chặn phát hành khi còn lỗi test/build, lỗi bảo mật nghiêm trọng, rủi ro dữ liệu chưa kiểm soát, migration thiếu recovery/rollback, provenance sai hoặc xung đột sản phẩm chưa giải quyết.
-- Dùng coordinator hiện tại khi cần build, kiểm tra version, toolchain, SHA tích hợp, SHA thực sự build, SHA-256 và bản rollback. Dispatch publish với đúng artifact đã kiểm chứng. Xác minh đường tải Latest trước khi báo cài đặt.
-- Theo dõi riêng Automated tests passed, CI passed, Released, Device validation pending và Device validation passed. Nghiệm thu iPhone thường diễn ra sau phát hành. Nếu GUARD xác định rủi ro cao cần nghiệm thu trước, nêu lý do và bài thử cụ thể.
-- Bàn giao thay đổi, rủi ro còn lại và ca iPhone để ChatGPT tổng hợp checklist, đánh giá phản hồi và xác định sửa lỗi.
+Đọc CURRENT_STATE.md như checkpoint ngắn. Dùng đường dẫn repo và Drive đã biết. Chỉ đọc mục liên quan trong Roadmap, Project Memory và Master Audit, cùng symbol và dependency cần thiết. Tái sử dụng kết quả test, quyết định và môi trường còn hợp lệ sau khi đối chiếu thay đổi. Giới hạn output terminal và gom cập nhật tài liệu cuối nhiệm vụ. Giữ nguyên yêu cầu FAST/STANDARD/STRICT và GUARD.
 
 ## Kiểm thử theo rủi ro và mức công sức tương xứng
 
 Codex tự chọn mức theo phạm vi ảnh hưởng và nâng mức khi phát hiện rủi ro mới.
 
 - **FAST** — Tài liệu, metadata không ảnh hưởng IPA hoặc thay đổi đơn giản, dễ đảo ngược. Đọc ngữ cảnh và phần audit liên quan nếu cần. Soát diff và chạy kiểm tra trực tiếp phù hợp.
-- **STANDARD** — Thay đổi ứng dụng thông thường. Đọc các phần liên quan của roadmap, checkpoint và audit. Chạy test và hồi quy cho hành vi bị tác động. Dùng CI hiện có khi cần bằng chứng mới.
+- **STANDARD** — Thay đổi ứng dụng thông thường. Đọc các phần liên quan của roadmap, checkpoint và audit. Chạy test và hồi quy cho hành vi bị tác động. Nêu bằng chứng CI còn cần trong PR để Dot kiểm tra.
 - **STRICT** — Rủi ro cao, nhất là mất hoặc hỏng dữ liệu, bảo mật, migration, recovery và rollback. Áp dụng GUARD nghiêm ngặt, kiểm tra đường lỗi và khả năng phục hồi. Chỉ yêu cầu nghiệm thu thiết bị trước phát hành khi cần để giải quyết một rủi ro cụ thể.
 
 Tái sử dụng test, CI và IPA đã xác minh nếu đầu vào liên quan giữ nguyên. Đối chiếu phạm vi diff với các đầu vào kiểm thử, build và đóng gói, kể cả toolchain hay dependency nếu bị tác động. SHA đổi do tài liệu hoặc metadata không ảnh hưởng IPA không tự nó đòi hỏi build lại. Provenance ghi commit thực sự build, CI run và SHA-256 của IPA. Khi khác SHA tích hợp, ghi rõ cả hai cùng căn cứ tái sử dụng. Nếu bằng chứng hoặc tính tương đương chưa đủ, chạy lại phần cần thiết.
 
-Gom cập nhật tài liệu vào cuối nhiệm vụ hoặc checkpoint quan trọng. Giữ cơ chế hiện có, chỉ thêm thủ tục khi lợi ích tương xứng. Khi có bản cập nhật IPA cần phát hành, CI hợp lệ và điều kiện an toàn đã đạt, chủ động phát hành Latest.
+Gom cập nhật tài liệu vào cuối nhiệm vụ hoặc checkpoint quan trọng. Giữ cơ chế hiện có, chỉ thêm thủ tục khi lợi ích tương xứng. Dot tiếp quản kiểm thử CI và phát hành theo R01.
