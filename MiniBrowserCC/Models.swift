@@ -1051,6 +1051,7 @@ final class BrowserStore: ObservableObject {
     @discardableResult
     func removeDuplicateTabs(liveTabIDs: Set<UUID> = [], activePiPTabID: UUID? = nil) -> Int {
         let allIDs = Set(tabs.map { $0.id })
+        guard allIDs.count == tabs.count else { return 0 }
         let counts = childCountMap()
 
         // Gom các tab không phải Trang chủ & không thuộc diện ngoại lệ tìm kiếm theo URL chuẩn hóa
@@ -1083,48 +1084,69 @@ final class BrowserStore: ObservableObject {
 
         guard !loserToWinner.isEmpty else { return 0 }
 
-        // Ánh xạ nếu tab đang mở nằm trong nhóm bị loại -> nhảy thẳng về tab chiến thắng
-        if let currentID = activeTabID, let redirectID = loserToWinner[currentID] {
-            activeTabID = redirectID
+        let survivors = tabs.filter { loserToWinner[$0.id] == nil }
+        let survivorIDs = Set(survivors.map(\.id))
+        guard survivorIDs.count == survivors.count else { return 0 }
+
+        // Map old parent IDs to surviving tabs before resolving any root.
+        let parentByID = Dictionary(uniqueKeysWithValues: survivors.compactMap { tab in
+            tab.groupRootID.map { (tab.id, loserToWinner[$0] ?? $0) }
+        })
+        let survivorByID = Dictionary(uniqueKeysWithValues: survivors.map { ($0.id, $0) })
+        var rootByID: [UUID: UUID] = [:]
+
+        for tab in survivors where rootByID[tab.id] == nil {
+            var path: [UUID] = []
+            var position: [UUID: Int] = [:]
+            var cursor = tab.id
+            let root: UUID
+            while true {
+                if let resolved = rootByID[cursor] {
+                    root = resolved
+                    break
+                }
+                if let cycleStart = position[cursor] {
+                    // Give every member of the cycle the same root, using the existing priority.
+                    root = path[cycleStart...].compactMap { survivorByID[$0] }.min {
+                        isHigherPriority($0, than: $1, childCounts: counts, allIDs: allIDs,
+                                         liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID)
+                    }?.id ?? cursor
+                    break
+                }
+                position[cursor] = path.count
+                path.append(cursor)
+                guard let next = parentByID[cursor], survivorIDs.contains(next) else {
+                    root = cursor
+                    break
+                }
+                cursor = next
+            }
+            for id in path { rootByID[id] = root }
         }
 
-        let loserIDs = Set(loserToWinner.keys)
-        let tabByID = Dictionary(uniqueKeysWithValues: tabs.map { ($0.id, $0) })
-
-        func resolveSurvivingRoot(_ startID: UUID, seen: inout Set<UUID>) -> UUID? {
-            guard seen.insert(startID).inserted else { return nil }
-            if let next = loserToWinner[startID] {
-                return resolveSurvivingRoot(next, seen: &seen)
+        let kept = survivors.map { tab in
+            var tab = tab
+            if let tag = winnerInheritedTag[tab.id] { tab.groupTag = tag }
+            let root = rootByID[tab.id]
+            if root == tab.id {
+                if tab.groupRootID != nil { tab.wasAdopted = nil }
+                tab.groupRootID = nil
+            } else {
+                tab.groupRootID = root
             }
-            guard let candidate = tabByID[startID], !loserIDs.contains(candidate.id) else { return nil }
-            if let parent = candidate.groupRootID {
-                return resolveSurvivingRoot(parent, seen: &seen) ?? candidate.id
-            }
-            return candidate.id
+            return tab
         }
+        guard Self.validTabGraph(kept) else { return 0 }
 
-        var kept: [BrowserTab] = []
-        for var tab in tabs {
-            if loserIDs.contains(tab.id) {
-                onTabClosed?(tab.id)
-                continue
-            }
-            if let tag = winnerInheritedTag[tab.id] {
-                tab.groupTag = tag
-            }
-            if let parentID = tab.groupRootID {
-                var seen = Set<UUID>([tab.id])
-                tab.groupRootID = resolveSurvivingRoot(parentID, seen: &seen)
-            }
-            kept.append(tab)
-        }
-
+        let nextActive = activeTabID.map { loserToWinner[$0] ?? $0 }
+        let closed = tabs.map(\.id).filter { loserToWinner[$0] != nil }
         tabs = kept
-        if let id = activeTabID, !tabs.contains(where: { $0.id == id }) {
-            activeTabID = tabs.first?.id
+        if let nextActive {
+            activeTabID = survivorIDs.contains(nextActive) ? nextActive : kept.first?.id
         }
+        for id in closed { onTabClosed?(id) }
         saveState()
-        return loserIDs.count
+        return closed.count
     }
 
     func importURLsFromText(_ text: String) -> Int {
@@ -1258,12 +1280,16 @@ final class BrowserStore: ObservableObject {
 
     private enum StateError: Error { case invalid, changed }
 
+    private static func validTabGraph(_ tabs: [BrowserTab]) -> Bool {
+        let ids = Set(tabs.map(\.id))
+        let roots = Set(tabs.lazy.filter { $0.groupRootID == nil }.map(\.id))
+        return !ids.isEmpty && ids.count == tabs.count
+            && tabs.allSatisfy { $0.groupRootID.map(roots.contains) ?? true }
+    }
+
     private static func validate(_ snap: Snapshot) throws {
-        let ids = Set(snap.tabs.map(\.id))
-        let roots = Set(snap.tabs.lazy.filter { $0.groupRootID == nil }.map(\.id))
-        guard !ids.isEmpty, ids.count == snap.tabs.count,
-              snap.tabs.allSatisfy({ $0.groupRootID.map(roots.contains) ?? true }),
-              snap.activeTabID.map(ids.contains) ?? true,
+        guard validTabGraph(snap.tabs),
+              snap.activeTabID.map({ id in snap.tabs.contains { $0.id == id } }) ?? true,
               Set(snap.checkedEntries.map(\.id)).count == snap.checkedEntries.count else {
             throw StateError.invalid
         }
