@@ -101,7 +101,7 @@ def coordinate():
     finished = set()
     started = set()
     winner = None
-    deadline = time.monotonic() + 25 * 60
+    deadline = time.monotonic() + 40 * 60
 
     def launch(runner):
         runs[runner] = (dispatch(runner, sha, parent), time.monotonic())
@@ -137,10 +137,10 @@ def coordinate():
                         raise ValueError(f"{runner}: worker was skipped or cancelled")
                     else:
                         print(f"{runner}: runner allocation failed before checkout", flush=True)
-                elif (runner not in started and time.monotonic() - requested >= 300
+                elif (runner not in started and time.monotonic() - requested >= 900
                       and job.get("status", run["status"]) in PENDING):
                     finished.add(runner)
-                    print(f"{runner}: runner allocation exceeded 300 seconds", flush=True)
+                    print(f"{runner}: runner allocation exceeded 900 seconds", flush=True)
 
             for _, runner, run in sorted(successes):
                 try:
@@ -165,10 +165,6 @@ def coordinate():
             if strategy == "auto" and "intel" not in runs and not started:
                 if "arm" in finished or now - runs["arm"][1] >= 75:
                     launch("intel")
-            if (strategy == "auto" and larger and "intel" in runs and "larger" not in runs
-                    and not started and all(now - requested >= 75 or runner in finished
-                                            for runner, (_, requested) in runs.items())):
-                launch("larger")
             if finished == runs.keys():
                 break
             time.sleep(5)

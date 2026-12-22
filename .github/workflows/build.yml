@@ -26,7 +26,7 @@ jobs:
   coordinate:
     if: inputs.expected_sha == '' && inputs.parent == ''
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     concurrency:
       group: ipa-candidate-${{ github.sha }}
       cancel-in-progress: false
