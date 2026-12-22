@@ -109,7 +109,94 @@ struct StateRegression {
         let dedupDirectory = dir.appendingPathComponent("dedup")
         try files.createDirectory(at: dedupDirectory, withIntermediateDirectories: false)
         try verifyDeduplication(in: dedupDirectory)
+        let closeDirectory = dir.appendingPathComponent("close")
+        try files.createDirectory(at: closeDirectory, withIntermediateDirectories: false)
+        try verifyTabClose(in: closeDirectory)
         print("State regression passed")
+    }
+
+    private static func verifyTabClose(in directory: URL) throws {
+        let store = BrowserStore(documents: directory)
+        let root = BrowserTab(urlString: "https://example.org/root", title: "Root", groupTag: "root")
+        let first = BrowserTab(urlString: "https://example.org/first", title: "First", groupRootID: root.id,
+                               groupTag: "first", wasAdopted: true)
+        let second = BrowserTab(urlString: "https://example.org/second", title: "Second", groupRootID: root.id,
+                                groupTag: "second")
+        let extra = BrowserTab(urlString: "https://example.org/extra", title: "Extra", groupRootID: root.id)
+        store.tabs = [root, first, second]
+        store.activeTabID = first.id
+
+        let request = store.requestTabClose(root.id, checkedURL: root.urlString)!
+        precondition(request.childIDs == [first.id, second.id])
+        precondition(store.tabs.count == 3 && store.checkedEntries.isEmpty)
+        store.tabs.append(extra)
+        precondition(!store.confirmTabClose(request, choice: .branch))
+        precondition(store.tabs.count == 4 && store.checkedEntries.isEmpty)
+        store.tabs.removeLast()
+
+        _ = store.requestTabClose(first.id, staged: true)
+        let stagedRoot = store.requestTabClose(root.id, staged: true)!
+        precondition(stagedRoot.childIDs == [second.id])
+        precondition(store.confirmTabClose(stagedRoot, choice: .branch))
+        precondition(store.pendingDeletedIDs.count == 3)
+        store.undoPendingTabClose()
+        precondition(store.pendingDeletedIDs == [first.id])
+        store.undoPendingTabClose()
+        precondition(store.pendingDeletedIDs.isEmpty && store.tabs.count == 3)
+
+        let promote = store.requestTabClose(root.id, staged: true)!
+        precondition(store.confirmTabClose(promote, choice: .promote))
+        store.tabs.append(extra)
+        store.finishTabClosesAndFlush()
+        precondition(store.tabs.count == 4 && store.pendingDeletedIDs.isEmpty)
+        store.tabs.removeLast()
+
+        var closed: [UUID] = []
+        store.onTabClosed = { closed.append($0) }
+        precondition(store.confirmTabClose(store.requestTabClose(root.id, staged: true)!, choice: .promote))
+        store.finishTabClosesAndFlush()
+        store.finishTabClosesAndFlush()
+        precondition(closed == [root.id])
+        precondition(store.tabs[0].groupRootID == nil && store.tabs[0].wasAdopted == nil)
+        precondition(store.tabs[1].groupRootID == first.id)
+        precondition(store.tabs.map(\.groupTag) == ["first", "second"])
+        precondition(store.activeTabID == first.id)
+
+        store.tabs = [root, first, second]
+        store.activeTabID = root.id
+        store.checkedEntries = [CheckedEntry(normalizedURL: root.normalizedKey, displayURL: root.urlString, note: "keep")]
+        precondition(store.confirmTabClose(store.requestTabClose(root.id, checkedURL: root.urlString)!, choice: .dissolve))
+        precondition(store.tabs.map(\.id) == [first.id, second.id])
+        precondition(store.tabs.allSatisfy { $0.groupRootID == nil })
+        precondition(store.checkedEntries.count == 1 && store.checkedEntries[0].note == "keep")
+
+        let leaves = (0..<20).map { BrowserTab(urlString: "https://example.org/\($0)", title: "Tab") }
+        store.tabs = [root] + leaves
+        store.activeTabID = leaves[0].id
+        for tab in leaves { _ = store.requestTabClose(tab.id, staged: true) }
+        store.undoPendingTabClose()
+        precondition(store.pendingDeletedIDs.count == 19 && store.tabs.count == 21)
+        store.flushSaveState() // Persist the journal without committing, as before an interrupted session.
+        let stateURL = directory.appendingPathComponent("minibrowser_state.json")
+        let backupURL = stateURL.appendingPathExtension("bak")
+        let journal = try Data(contentsOf: stateURL)
+        let files = FileManager.default
+        try files.removeItem(at: backupURL)
+        try files.createDirectory(at: backupURL, withIntermediateDirectories: false)
+        store.finishTabClosesAndFlush()
+        let afterFailedWrite = try Data(contentsOf: stateURL)
+        precondition(afterFailedWrite == journal)
+        try files.removeItem(at: backupURL)
+        let reopened = BrowserStore(documents: directory)
+        precondition(reopened.tabs.map(\.id) == [root.id, leaves.last!.id])
+        precondition(reopened.pendingDeletedIDs.isEmpty && reopened.activeTab != nil)
+        precondition(BrowserStore(documents: directory).tabs == reopened.tabs)
+
+        _ = reopened.requestTabClose(root.id, staged: true)
+        _ = reopened.requestTabClose(leaves.last!.id, staged: true)
+        reopened.finishTabClosesAndFlush()
+        precondition(reopened.tabs.count == 1 && reopened.tabs[0].isHome)
+        precondition(BrowserStore(documents: directory).activeTab?.isHome == true)
     }
 
     private static func verifyDeduplication(in directory: URL) throws {

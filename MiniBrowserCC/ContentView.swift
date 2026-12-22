@@ -38,7 +38,6 @@ struct ContentView: View {
     @StateObject private var webPool = WebViewPool()
     @StateObject private var networkMonitor = NetworkMonitor()
 
-    @Environment(\.scenePhase) private var scenePhase
     private struct ExtensionApproval: Identifiable {
         let tabID: UUID
         let document: ExtensionDocument
@@ -52,6 +51,7 @@ struct ContentView: View {
     @State private var focusHomeSearch = false
     @State private var focusBottomURL = false
     @State private var showTabs = false
+    @State private var closeConfirmation: TabCloseConfirmation?
     @State private var showSettings = false
     @State private var showBasecore = false
     @State private var showMediaSheet = false
@@ -594,11 +594,7 @@ struct ContentView: View {
             networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: false)
             clearBlockedPopups()
         }
-        .onChange(of: scenePhase) { phase in
-            if phase == .background {
-                store.flushSaveState()
-            }
-        }
+        .tabCloseDialog($closeConfirmation, store: store)
         .onChange(of: store.autoPiPOnFullscreen) { enabled in
             webPool.syncAutoPiP(enabled: enabled)
         }
@@ -624,7 +620,7 @@ struct ContentView: View {
                 }
             }
         }
-        .sheet(isPresented: $showTabs) {
+        .sheet(isPresented: $showTabs, onDismiss: { store.finishTabClosesAndFlush() }) {
             TabsSheet(store: store, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
         }
         .sheet(isPresented: $showSettings) {
@@ -925,14 +921,13 @@ struct ContentView: View {
                     }
                     Button("Đóng", systemImage: "xmark.circle", role: .destructive) {
                         if let tab = store.activeTab {
-                            store.closeTab(tab.id)
+                            closeConfirmation = store.requestTabClose(tab.id)
                         }
                     }
                     Button("Đóng & Đã check", systemImage: "checkmark.circle") {
-                        if var tab = store.activeTab {
-                            let live = currentLiveURL()
-                            tab.urlString = live
-                            store.closeAndMarkCheckedImmediate(tab)
+                        if let tab = store.activeTab {
+                            let live = webController.activeTabID == tab.id ? currentLiveURL() : tab.urlString
+                            closeConfirmation = store.requestTabClose(tab.id, checkedURL: live)
                         }
                     }
                 }

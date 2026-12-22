@@ -25,7 +25,7 @@ jobs:
 
       - name: Test browser state
         run: |
-          swiftc -O MiniBrowserCC/Models.swift MiniBrowserCC/BrowserStore+Branch.swift Tests/StateRegression.swift -o "$RUNNER_TEMP/state-tests"
+          swiftc -O MiniBrowserCC/Models.swift Tests/StateRegression.swift -o "$RUNNER_TEMP/state-tests"
           "$RUNNER_TEMP/state-tests" "$RUNNER_TEMP/state.json"
 
       - name: Check out v0.3.5 for rollback test

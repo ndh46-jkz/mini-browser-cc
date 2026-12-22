@@ -1,8 +1,10 @@
 import SwiftUI
+import UIKit
 
 @main
 struct MiniBrowserCCApp: App {
     @StateObject private var store = BrowserStore()
+    @Environment(\.scenePhase) private var scenePhase
     @State private var confirmRestore = false
 
     var body: some Scene {
@@ -36,6 +38,12 @@ struct MiniBrowserCCApp: App {
                         }
                     }
             }
+        }
+        .onChange(of: scenePhase) { phase in
+            guard phase == .background else { return }
+            let task = UIApplication.shared.beginBackgroundTask(withName: "Save browser state", expirationHandler: nil)
+            store.finishTabClosesAndFlush()
+            if task != .invalid { UIApplication.shared.endBackgroundTask(task) }
         }
     }
 }

@@ -293,7 +293,24 @@ enum URLNormalizer {
     }
 }
 
+struct TabCloseConfirmation {
+    let tabID: UUID
+    let childIDs: Set<UUID>
+    let checkedURL: String?
+    let staged: Bool
+}
+
+enum TabBranchClose { case branch, promote, dissolve }
+
+struct PendingTabClose: Codable {
+    let ids: [UUID]
+    let confirmedChildren: Set<UUID>
+}
+
 final class BrowserStore: ObservableObject {
+    @Published private(set) var pendingDeletedIDs: Set<UUID> = []
+    private var pendingTabCloses: [PendingTabClose] = []
+
     @Published var tabs: [BrowserTab] = []
     @Published var activeTabID: UUID? {
         didSet {
@@ -702,100 +719,126 @@ final class BrowserStore: ObservableObject {
         return tabs.max(by: { ($0.lastAccessedAt ?? $0.createdAt) < ($1.lastAccessedAt ?? $1.createdAt) })?.id
     }
 
+    // Internal close for placeholders and Smart Back.
     func closeTab(_ id: UUID) {
-        let closingTabs = tabs.filter { $0.id == id }
-        let children = tabs.filter { $0.groupRootID == id }
-        tabs.removeAll { $0.id == id }
-        recordClosedTabs(closingTabs)
-        onTabClosed?(id)
-        // Nếu đóng Tab mẹ mà còn Tab con, đôn Tab con đầu tiên lên làm Tab mẹ mới
-        if let firstChild = children.first, let idx = tabs.firstIndex(where: { $0.id == firstChild.id }) {
-            let newRootID = firstChild.id
-            tabs[idx].groupRootID = nil
-            tabs[idx].wasAdopted = nil
-            for child in children.dropFirst() {
-                if let cIdx = tabs.firstIndex(where: { $0.id == child.id }) {
-                    tabs[cIdx].groupRootID = newRootID
-                }
-            }
-        }
-        if activeTabID == id {
-            activeTabID = nextActiveTabID(afterClosing: closingTabs)
-        }
-        if tabs.isEmpty {
-            let fresh = BrowserTab(urlString: URLNormalizer.homeURL, title: "Trang chủ")
-            tabs = [fresh]
-            activeTabID = fresh.id
-        }
-        saveState()
+        closeTabs([id])
     }
 
-    /// Đóng hàng loạt tab trong 1 lần (dùng khi rời TabsSheet hoặc app xuống nền) — chỉ ghi file 1 lần.
-    func closeTabsBatch(_ ids: [UUID]) {
-        let idSet = Set(ids)
-        guard !idSet.isEmpty else { return }
-
-        // Gom con của các tab mẹ bị đóng (chỉ giữ con KHÔNG nằm trong idSet)
-        var survivingChildrenByParent: [UUID: [UUID]] = [:]
-        for tab in tabs where !idSet.contains(tab.id) {
-            if let pid = tab.groupRootID, idSet.contains(pid) {
-                survivingChildrenByParent[pid, default: []].append(tab.id)
-            }
+    func requestTabClose(_ id: UUID, checkedURL: String? = nil, staged: Bool = false) -> TabCloseConfirmation? {
+        guard tabs.contains(where: { $0.id == id }), !pendingDeletedIDs.contains(id) else { return nil }
+        var children = visibleChildIDs(of: id)
+        if !staged && children.isEmpty && !childTabs(of: id).isEmpty {
+            commitPendingTabCloses()
+            guard tabs.contains(where: { $0.id == id }) else { return nil }
+            children = visibleChildIDs(of: id)
         }
-
-        // Xóa tất cả tab trong idSet và giải phóng WKWebView
-        let closingTabs = tabs.filter { idSet.contains($0.id) }
-        tabs.removeAll { idSet.contains($0.id) }
-        recordClosedTabs(closingTabs)
-        for id in idSet {
-            onTabClosed?(id)
+        if !children.isEmpty {
+            return TabCloseConfirmation(tabID: id, childIDs: children, checkedURL: checkedURL, staged: staged)
         }
-
-        // Đôn con đầu tiên lên làm tab mẹ mới cho các nhánh mất mẹ
-        for (_, childIDs) in survivingChildrenByParent {
-            guard let firstID = childIDs.first,
-                  let firstIdx = tabs.firstIndex(where: { $0.id == firstID }) else { continue }
-            tabs[firstIdx].groupRootID = nil
-            tabs[firstIdx].wasAdopted = nil
-            for otherID in childIDs.dropFirst() {
-                if let cIdx = tabs.firstIndex(where: { $0.id == otherID }) {
-                    tabs[cIdx].groupRootID = firstID
-                }
-            }
-        }
-
-        if let active = activeTabID, !tabs.contains(where: { $0.id == active }) {
-            activeTabID = nextActiveTabID(afterClosing: closingTabs)
-        }
-        if tabs.isEmpty {
-            let fresh = BrowserTab(urlString: URLNormalizer.homeURL, title: "Trang chủ")
-            tabs = [fresh]
-            activeTabID = fresh.id
-        }
-        saveState()
-    }
-
-    func closeGroup(rootID: UUID, markChecked: Bool = false) {
-        let groupTabs = tabs.filter { $0.id == rootID || $0.groupRootID == rootID }
-        if markChecked {
-            for tab in groupTabs where !tab.isHome {
-                upsertCheckedEntry(for: tab, note: nil)
-            }
+        if staged {
+            stageTabClose([id], confirmedChildren: [])
         } else {
-            recordClosedTabs(groupTabs)
+            closeTabs([id], checkedID: checkedURL == nil ? nil : id, checkedURL: checkedURL)
         }
-        for tab in groupTabs {
-            onTabClosed?(tab.id)
+        return nil
+    }
+
+    func confirmTabClose(_ request: TabCloseConfirmation, choice: TabBranchClose) -> Bool {
+        let id = request.tabID
+        guard !pendingDeletedIDs.contains(id), tabs.contains(where: { $0.id == id }),
+              visibleChildIDs(of: id) == request.childIDs else { return false }
+        let ids = choice == .branch ? [id] + Array(request.childIDs) : [id]
+        if request.staged && choice != .dissolve {
+            stageTabClose(ids, confirmedChildren: request.childIDs)
+        } else {
+            commitPendingTabCloses()
+            guard visibleChildIDs(of: id) == request.childIDs else { return false }
+            closeTabs(Set(ids), dissolve: choice == .dissolve, checkedID: request.checkedURL == nil ? nil : id,
+                      checkedURL: request.checkedURL)
         }
-        tabs.removeAll { $0.id == rootID || $0.groupRootID == rootID }
-        if let active = activeTabID, !tabs.contains(where: { $0.id == active }) {
-            activeTabID = nextActiveTabID(afterClosing: groupTabs)
+        return true
+    }
+
+    private func visibleChildIDs(of id: UUID) -> Set<UUID> {
+        Set(tabs.lazy.filter { $0.groupRootID == id }.map(\.id)).subtracting(pendingDeletedIDs)
+    }
+
+    private func stageTabClose(_ ids: [UUID], confirmedChildren: Set<UUID>) {
+        pendingTabCloses.append(PendingTabClose(ids: ids, confirmedChildren: confirmedChildren))
+        pendingDeletedIDs.formUnion(ids)
+        saveState()
+    }
+
+    func undoPendingTabClose() {
+        guard let batch = pendingTabCloses.popLast() else { return }
+        pendingDeletedIDs.subtract(batch.ids)
+        saveState()
+    }
+
+    func commitPendingTabCloses() {
+        guard !pendingTabCloses.isEmpty else { return }
+        var childrenByRoot: [UUID: Set<UUID>] = [:]
+        for tab in tabs {
+            if let root = tab.groupRootID { childrenByRoot[root, default: []].insert(tab.id) }
+        }
+        var closing = Set<UUID>()
+        // Process batches in order so a previously staged child remains covered.
+        for batch in pendingTabCloses {
+            guard let target = batch.ids.first else { continue }
+            let allowed = batch.confirmedChildren.union(closing)
+            guard childrenByRoot[target, default: []].isSubset(of: allowed) else { continue }
+            closing.insert(target)
+            for id in batch.ids.dropFirst()
+                where childrenByRoot[target, default: []].contains(id) && childrenByRoot[id, default: []].isEmpty {
+                closing.insert(id)
+            }
+        }
+        pendingTabCloses.removeAll()
+        pendingDeletedIDs.removeAll()
+        closeTabs(closing)
+        // Even if every pending close was skipped, persist removal of the journal.
+        saveState()
+    }
+
+    func finishTabClosesAndFlush() {
+        commitPendingTabCloses()
+        flushSaveState()
+    }
+
+    private func closeTabs(_ ids: Set<UUID>, dissolve: Bool = false,
+                           checkedID: UUID? = nil, checkedURL: String? = nil) {
+        let closing = tabs.filter { ids.contains($0.id) }
+        guard !closing.isEmpty else { return }
+        var entry: CheckedEntry?
+        if var tab = closing.first(where: { $0.id == checkedID }) {
+            if let checkedURL { tab.urlString = checkedURL }
+            if !tab.isHome { entry = upsertCheckedEntry(for: tab, note: nil) }
+        }
+        var promoted: [UUID: UUID] = [:]
+        tabs = tabs.compactMap { tab in
+            guard !ids.contains(tab.id) else { return nil }
+            guard let root = tab.groupRootID, ids.contains(root) else { return tab }
+            var updated = tab
+            if !dissolve, let newRoot = promoted[root] {
+                updated.groupRootID = newRoot
+            } else {
+                promoted[root] = tab.id
+                updated.groupRootID = nil
+                updated.wasAdopted = nil
+            }
+            return updated
+        }
+        if let active = activeTabID, ids.contains(active) {
+            activeTabID = nextActiveTabID(afterClosing: closing)
         }
         if tabs.isEmpty {
             let fresh = BrowserTab(urlString: URLNormalizer.homeURL, title: "Trang chủ")
             tabs = [fresh]
             activeTabID = fresh.id
         }
+        recordClosedTabs(closing)
+        for tab in closing { onTabClosed?(tab.id) }
+        if let entry { showCheckedToast(for: entry) }
         saveState()
     }
 
@@ -804,17 +847,6 @@ final class BrowserStore: ObservableObject {
             .filter { ($0.id == rootID || $0.groupRootID == rootID) && !$0.isHome }
             .map { $0.urlString }
             .joined(separator: "\n")
-    }
-
-    /// Đóng & đánh dấu "Đã check" NGAY (không popup chặn). Hiện toast bút chì 2s trên cao gắn đúng entryID.
-    func closeAndMarkCheckedImmediate(_ tab: BrowserTab) {
-        guard !tab.isHome else {
-            closeTab(tab.id)
-            return
-        }
-        let entry = upsertCheckedEntry(for: tab, note: nil)
-        closeTab(tab.id)
-        showCheckedToast(for: entry)
     }
 
     @discardableResult
@@ -1198,6 +1230,8 @@ final class BrowserStore: ObservableObject {
             return
         }
         for tab in tabs { onTabClosed?(tab.id) }
+        pendingTabCloses.removeAll()
+        pendingDeletedIDs.removeAll()
         checkedEntries.removeAll()
         clearClosedHistory()
         pendingMediaURLs.removeAll()
@@ -1255,6 +1289,7 @@ final class BrowserStore: ObservableObject {
         var showBlockDomainMenu: Bool?
         var blockedAdDomains: [String]?
         var blockedMediaPatterns: [String]?
+        var pendingTabCloses: [PendingTabClose]?
     }
 
     private func snapshot() -> Snapshot {
@@ -1274,7 +1309,8 @@ final class BrowserStore: ObservableObject {
             networkOverlayMode: networkOverlayMode,
             showBlockDomainMenu: showBlockDomainMenu,
             blockedAdDomains: blockedAdDomains,
-            blockedMediaPatterns: blockedMediaPatterns
+            blockedMediaPatterns: blockedMediaPatterns,
+            pendingTabCloses: pendingTabCloses.isEmpty ? nil : pendingTabCloses
         )
     }
 
@@ -1385,6 +1421,7 @@ final class BrowserStore: ObservableObject {
             recoveryRequired = false
             backupTabCount = nil
             recoveryBackup = nil
+            if !pendingTabCloses.isEmpty { finishTabClosesAndFlush() }
         } catch {
             recoveryRequired = true
             recoveryBackup = try? Data(contentsOf: backupURL)
@@ -1418,6 +1455,8 @@ final class BrowserStore: ObservableObject {
 
     private func apply(_ snap: Snapshot) {
         tabs = snap.tabs
+        pendingTabCloses = snap.pendingTabCloses ?? []
+        pendingDeletedIDs = Set(pendingTabCloses.flatMap(\.ids))
         activeTabID = snap.activeTabID ?? snap.tabs.first?.id
         checkedEntries = snap.checkedEntries
         adBlockMode = snap.adBlockMode
