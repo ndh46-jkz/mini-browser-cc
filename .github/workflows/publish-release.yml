@@ -1,70 +1,39 @@
-name: Publish Latest IPA Release
+name: Publish validated IPA
 
 on:
-  workflow_run:
-    workflows: ["Build Unsigned IPA"]
-    types:
-      - completed
-    branches: [ main ]
   workflow_dispatch:
+    inputs:
+      source_run:
+        description: Successful main coordinator run ID
+        type: string
+        required: true
+      version:
+        description: Expected CFBundleShortVersionString
+        type: string
+        required: true
 
-permissions:
-  contents: write
-  actions: read
+permissions: {}
+
+concurrency:
+  group: minicc-release
+  cancel-in-progress: false
 
 jobs:
   publish:
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: github.ref == 'refs/heads/main' && vars.MINICC_RELEASE_GATE_SHA == github.sha
+    environment: minicc-release
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
     steps:
-      - name: Download IPA artifact
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Publish verified candidate
         env:
           GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-        run: |
-          if [ -z "$RUN_ID" ]; then
-            RUN_ID=$(gh run list \
-              --repo "${{ github.repository }}" \
-              --workflow "Build Unsigned IPA" \
-              --branch main \
-              --status success \
-              --limit 1 \
-              --json databaseId \
-              --jq '.[0].databaseId')
-          fi
-          echo "Using Build Unsigned IPA run: $RUN_ID"
-          mkdir -p dist
-          gh run download "$RUN_ID" \
-            --repo "${{ github.repository }}" \
-            --name MiniBrowserCC-ipa \
-            --dir dist
-          ls -lh dist
-          test -f dist/MiniBrowserCC.ipa
-
-      - name: Create or update 'latest' GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          COMMIT_SHA="${{ github.event.workflow_run.head_sha }}"
-          if [ -z "$COMMIT_SHA" ]; then
-            COMMIT_SHA="${{ github.sha }}"
-          fi
-          NOTES="Bản build mới nhất của MiniBrowserCC (commit ${COMMIT_SHA:0:7}). Tải trực tiếp file MiniBrowserCC.ipa để cài qua LiveContainer."
-          if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload latest dist/MiniBrowserCC.ipa \
-              --repo "${{ github.repository }}" \
-              --clobber
-            gh release edit latest \
-              --repo "${{ github.repository }}" \
-              --title "MiniBrowserCC Latest" \
-              --notes "$NOTES" \
-              --target main \
-              --latest
-          else
-            gh release create latest dist/MiniBrowserCC.ipa \
-              --repo "${{ github.repository }}" \
-              --title "MiniBrowserCC Latest" \
-              --notes "$NOTES" \
-              --target main \
-              --latest
-          fi
+          SOURCE_RUN: ${{ inputs.source_run }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: python3 .github/scripts/ipa_ci.py publish

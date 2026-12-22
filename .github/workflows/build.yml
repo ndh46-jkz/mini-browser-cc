@@ -1,23 +1,85 @@
 name: Build Unsigned IPA
+run-name: IPA ${{ inputs.expected_sha != '' && format('worker {0} {1}', inputs.parent, inputs.runner) || format('candidate {0}', github.sha) }}
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
     paths-ignore:
       - '**.md'
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Runner strategy
+        type: choice
+        options: [auto, arm, intel, larger]
+        default: auto
+      expected_sha:
+        description: Internal worker SHA
+        type: string
+      parent:
+        description: Internal coordinator run and attempt
+        type: string
 
-concurrency:
-  group: build-ipa-${{ github.ref }}
-  cancel-in-progress: true
+permissions: {}
 
 jobs:
+  coordinate:
+    if: inputs.expected_sha == '' && inputs.parent == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: ipa-candidate-${{ github.sha }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Select and verify IPA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STRATEGY: ${{ inputs.runner || 'auto' }}
+          LARGER_RUNNER_ENABLED: ${{ vars.MINICC_LARGER_RUNNER_ENABLED }}
+        run: python3 .github/scripts/ipa_ci.py coordinate
+      - uses: actions/upload-artifact@v6
+        with:
+          name: MiniBrowserCC-ipa-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+
   build:
-    runs-on: macos-15
+    name: macOS worker
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.expected_sha == github.sha && inputs.parent != '' &&
+      (inputs.runner == 'arm' || inputs.runner == 'intel' ||
+       (inputs.runner == 'larger' && vars.MINICC_LARGER_RUNNER_ENABLED == 'true'))
+    runs-on: ${{ fromJSON('{"arm":"macos-15","intel":"macos-15-intel","larger":"macos-15-xlarge"}')[inputs.runner] }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      BUILD_RUNNER: ${{ inputs.runner }}
+      COORDINATOR: ${{ inputs.parent }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.expected_sha }}
+          persist-credentials: false
 
+      - name: Verify toolchain
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(xcodebuild -version)" = "$(printf 'Xcode 16.4\nBuild version 16F6')"
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 18.5
+          xcrun swiftc --version | tee "$RUNNER_TEMP/swift-version"
+          grep -E '^Apple Swift version 6\.1\.2 ' "$RUNNER_TEMP/swift-version"
+          xcrun swiftc --version
       - name: Test extension origin grants
         run: |
           swiftc -O MiniBrowserCC/ExtensionOrigin.swift Tests/ExtensionTrustRegression.swift -o "$RUNNER_TEMP/extension-trust-tests"
@@ -42,43 +104,20 @@ jobs:
           swiftc -parse-as-library "$RUNNER_TEMP/Legacy.swift" baseline/MiniBrowserCC/BrowserStore+Branch.swift -o "$RUNNER_TEMP/read-state"
           "$RUNNER_TEMP/read-state" "$RUNNER_TEMP/state.json"
 
-      - name: Install XcodeGen (Prebuilt)
+      - name: Install XcodeGen 2.44.1
         run: |
-          curl -sSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o xcodegen.zip
-          unzip -q xcodegen.zip
-          sudo ./xcodegen/install.sh
-          rm -rf xcodegen xcodegen.zip
+          curl --fail --silent --show-error --location https://github.com/yonaskolb/XcodeGen/releases/download/2.44.1/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip"
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          sudo "$RUNNER_TEMP/xcodegen/install.sh"
 
       - name: Generate Xcode project
         run: xcodegen generate
 
-      - name: Build app (unsigned)
-        run: |
-          xcodebuild build \
-            -project MiniBrowserCC.xcodeproj \
-            -scheme MiniBrowserCC \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build \
-            ONLY_ACTIVE_ARCH=YES \
-            DEBUG_INFORMATION_FORMAT=dwarf \
-            ENABLE_BITCODE=NO \
-            COMPILER_INDEX_STORE_ENABLE=NO \
-            SWIFT_COMPILATION_MODE=singlefile \
-            SWIFT_OPTIMIZATION_LEVEL=-O \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
+      - name: Build and record unsigned IPA
+        run: bash .github/scripts/build-ipa.sh
 
-      - name: Package IPA
-        run: |
-          mkdir -p Payload
-          cp -r build/Build/Products/Release-iphoneos/MiniBrowserCC.app Payload/
-          zip -qr -1 MiniBrowserCC.ipa Payload
-
-      - name: Upload IPA Artifact
-        uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v6
         with:
-          name: MiniBrowserCC-ipa
-          path: MiniBrowserCC.ipa
+          name: MiniBrowserCC-worker-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
