@@ -20,7 +20,41 @@ struct HistoryEntry: Identifiable {
 final class WebController: ObservableObject {
     weak var webView: WKWebView?
     weak var poolRef: WebViewPool?
-    var activeTabID: UUID?
+    private(set) var activeTabID: UUID?
+    private var selection = CallbackEpoch()
+    private var navigation = CallbackEpoch()
+    private var stall = CallbackEpoch()
+    var isSelected: ((UUID) -> Bool)?
+
+    func presents(_ view: WKWebView, tabID: UUID) -> Bool {
+        webView === view && activeTabID == tabID && isSelected?(tabID) == true
+    }
+
+    func detach() {
+        webView = nil
+        activeTabID = nil
+        selection.invalidate()
+        clearPresentation()
+        canGoBack = false
+        canGoForward = false
+        loadProgress = 0
+        isLoadingPage = false
+    }
+
+    private func clearPresentation() {
+        navigation.invalidate()
+        cancelStallTimer()
+        detectedMediaURLs = []
+        lastHTTPStatus = nil
+        lastErrorText = nil
+        redirectChain = []
+        lastLoadDuration = nil
+        lastNavStartAt = nil
+        isVideoPlaying = false
+        lastVideoWaiting = false
+        lastVideoBuffered = nil
+        lastVideoHost = ""
+    }
 
     @Published var canGoBack = false
     @Published var canGoForward = false
@@ -45,19 +79,18 @@ final class WebController: ObservableObject {
     private var stallWorkItem: DispatchWorkItem? = nil
 
     func resetNavigationTelemetry() {
-        lastHTTPStatus = nil
-        lastErrorText = nil
-        redirectChain = []
-        lastLoadDuration = nil
+        clearPresentation()
         lastNavStartAt = Date()
         startStallTimer()
     }
 
     func startStallTimer() {
-        stallWorkItem?.cancel()
-        isStalledWaitingResponse = false
+        cancelStallTimer()
+        let epoch = stall.value
         let work = DispatchWorkItem { [weak self] in
-            guard let self = self, self.isLoadingPage, self.lastHTTPStatus == nil else { return }
+            guard let self, self.stall.value == epoch, let view = self.webView,
+                  let tabID = self.activeTabID, self.presents(view, tabID: tabID),
+                  view.isLoading, self.lastHTTPStatus == nil else { return }
             self.isStalledWaitingResponse = true
         }
         stallWorkItem = work
@@ -65,6 +98,7 @@ final class WebController: ObservableObject {
     }
 
     func cancelStallTimer() {
+        stall.invalidate()
         stallWorkItem?.cancel()
         stallWorkItem = nil
         if isStalledWaitingResponse {
@@ -73,6 +107,8 @@ final class WebController: ObservableObject {
     }
 
     func diagnoseVideoLatency(completion: @escaping (String) -> Void) {
+        let epoch = selection.value
+        let page = navigation.value
         let host = lastVideoHost.isEmpty ? (webView?.url?.host ?? "") : lastVideoHost
         guard !host.isEmpty, let url = URL(string: "https://\(host)/") else {
             completion("Không có host để đo")
@@ -90,7 +126,7 @@ final class WebController: ObservableObject {
         let delegate = LatencyMetricsDelegate()
         let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         let start = Date()
-        session.dataTask(with: req) { _, resp, err in
+        session.dataTask(with: req) { [weak self] _, resp, err in
             defer { session.finishTasksAndInvalidate() }
             let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
             let code = (resp as? HTTPURLResponse)?.statusCode
@@ -115,6 +151,8 @@ final class WebController: ObservableObject {
                 result = "Phản hồi ~\(elapsedMs)ms"
             }
             DispatchQueue.main.async {
+                guard let self, self.selection.value == epoch, self.navigation.value == page,
+                      let view = self.webView, let id = self.activeTabID, self.presents(view, tabID: id) else { return }
                 completion(result)
             }
         }.resume()
@@ -122,22 +160,26 @@ final class WebController: ObservableObject {
 
     /// CHỈ cập nhật @Published khi giá trị thực sự thay đổi và luôn chạy async để cắt đứt vòng lặp render SwiftUI.
     func attachIfNeeded(webView: WKWebView, tabID: UUID, mode: AdBlockMode) {
-        let alreadyAttached = (self.webView === webView && self.activeTabID == tabID)
+        let changed = self.webView !== webView || activeTabID != tabID
         self.webView = webView
-        self.activeTabID = tabID
-
-        let nextBack = webView.canGoBack
-        let nextForward = webView.canGoForward
-        if alreadyAttached && self.currentMode == mode && self.canGoBack == nextBack && self.canGoForward == nextForward {
-            return
-        }
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+        activeTabID = tabID
+        if changed { selection.invalidate() }
+        let epoch = selection.value
+        DispatchQueue.main.async { [weak self, weak webView] in
+            guard let self, let webView, self.selection.value == epoch,
+                  self.presents(webView, tabID: tabID) else { return }
+            if changed { self.clearPresentation() }
             if self.currentMode != mode { self.currentMode = mode }
-            if self.canGoBack != nextBack { self.canGoBack = nextBack }
-            if self.canGoForward != nextForward { self.canGoForward = nextForward }
+            self.refreshPresentation(from: webView)
+            if changed && webView.isLoading { self.startStallTimer() }
         }
+    }
+
+    func refreshPresentation(from view: WKWebView) {
+        if canGoBack != view.canGoBack { canGoBack = view.canGoBack }
+        if canGoForward != view.canGoForward { canGoForward = view.canGoForward }
+        if loadProgress != view.estimatedProgress { loadProgress = view.estimatedProgress }
+        if isLoadingPage != view.isLoading { isLoadingPage = view.isLoading }
     }
 
     func load(urlString: String, searchEngine: SearchEngine = .google) {
@@ -186,7 +228,11 @@ final class WebController: ObservableObject {
             return Array.from(urls);
         })();
         """
-        webView?.evaluateJavaScript(js) { [weak self] result, _ in
+        guard let webView, let tabID = activeTabID, presents(webView, tabID: tabID) else { return }
+        let epoch = selection.value
+        let page = navigation.value
+        let url = webView.url
+        webView.evaluateJavaScript(js) { [weak self, weak webView] result, _ in
             if let list = result as? [String] {
                 let lowerPatterns = blockedPatterns.map { $0.lowercased() }.filter { !$0.isEmpty }
                 let filtered = lowerPatterns.isEmpty ? list : list.filter { url in
@@ -194,8 +240,11 @@ final class WebController: ObservableObject {
                     return !lowerPatterns.contains { lower.contains($0) }
                 }
                 DispatchQueue.main.async {
-                    if self?.detectedMediaURLs != filtered {
-                        self?.detectedMediaURLs = filtered
+                    guard let self, let webView, self.selection.value == epoch,
+                          self.navigation.value == page, webView.url == url,
+                          self.presents(webView, tabID: tabID) else { return }
+                    if self.detectedMediaURLs != filtered {
+                        self.detectedMediaURLs = filtered
                     }
                 }
             }

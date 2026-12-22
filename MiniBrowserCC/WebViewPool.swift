@@ -230,32 +230,21 @@ final class WebViewPool: ObservableObject {
     }
 
     func recordVideoFrame(_ frame: WKFrameInfo, for tabID: UUID, reason: String = "scan") {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            if reason == "play" || self.videoFrames[tabID] == nil {
-                self.videoFrames[tabID] = frame
-            }
+        if reason == "play" || videoFrames[tabID] == nil {
+            videoFrames[tabID] = frame
         }
     }
 
     func clearNavigationState(for tabID: UUID) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.videoFrames.removeValue(forKey: tabID)
-            if self.activePiPTabID == tabID {
-                self.activePiPTabID = nil
-            }
-        }
+        videoFrames.removeValue(forKey: tabID)
+        setPiPActive(false, for: tabID)
     }
 
     func setPiPActive(_ active: Bool, for tabID: UUID) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            if active {
-                self.activePiPTabID = tabID
-            } else if self.activePiPTabID == tabID {
-                self.activePiPTabID = nil
-            }
+        if active {
+            activePiPTabID = tabID
+        } else if activePiPTabID == tabID {
+            activePiPTabID = nil
         }
     }
 

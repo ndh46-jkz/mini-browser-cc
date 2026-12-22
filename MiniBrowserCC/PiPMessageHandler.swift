@@ -24,7 +24,8 @@ final class PiPMessageHandler: NSObject, WKScriptMessageHandler {
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let body = message.body as? [String: Any],
+        guard let view = message.webView, let pool, pool.mountedWebView(for: tabID) === view,
+              let body = message.body as? [String: Any],
               let type = body["type"] as? String else { return }
         switch type {
         case "queryState":
@@ -36,11 +37,11 @@ final class PiPMessageHandler: NSObject, WKScriptMessageHandler {
             if let hasVideo = body["hasVideo"] as? Bool, hasVideo {
                 let reason = (body["reason"] as? String) ?? "scan"
                 let safeReason = (reason == "play" || reason == "scan") ? reason : "scan"
-                pool?.recordVideoFrame(message.frameInfo, for: tabID, reason: safeReason)
+                pool.recordVideoFrame(message.frameInfo, for: tabID, reason: safeReason)
             }
         case "pipState":
             let active = (body["active"] as? Bool) ?? false
-            pool?.setPiPActive(active, for: tabID)
+            pool.setPiPActive(active, for: tabID)
         case "log":
             break
         case "videoNet":
@@ -48,15 +49,12 @@ final class PiPMessageHandler: NSObject, WKScriptMessageHandler {
             let waiting = (body["waiting"] as? Bool) ?? false
             let buffered = body["buffered"] as? Double
             let host = (body["host"] as? String) ?? ""
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self, let pool = self.pool else { return }
-                pool.onVideoNetState?(self.tabID, playing, waiting, buffered, host)
-            }
+            pool.onVideoNetState?(tabID, playing, waiting, buffered, host)
         case "diag":
             if let code = body["code"] as? String,
                let msg = Self.diagMessages[code] {
                 if code != "auto_pip_failed" {
-                    pool?.emitDiagnostic(msg, for: tabID)
+                    pool.emitDiagnostic(msg, for: tabID)
                 }
             }
         default:

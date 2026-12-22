@@ -21,6 +21,9 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
     var onOpenDuplicate: (BrowserTab, String) -> Void
     var onShareFile: (URL) -> Void
     var onBlockPopup: (String) -> Void
+    private weak var observedView: WKWebView?
+    private var currentNavigation: WKNavigation?
+    private(set) var pageEpoch = CallbackEpoch()
     private var observations: [NSKeyValueObservation] = []
 
     deinit {
@@ -28,6 +31,8 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
     }
 
     func invalidateObservers() {
+        observedView = nil
+        pageEpoch.invalidate()
         observations.forEach { $0.invalidate() }
         observations.removeAll()
     }
@@ -35,61 +40,35 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
     /// Theo dõi trực tiếp `url`, `title`, `canGoBack`, `canGoForward` bằng KVO để bắt kịp redirect & SPA.
     func attachObservers(to webView: WKWebView) {
         invalidateObservers()
+        observedView = webView
         observations = [
-            webView.observe(\.url, options: [.new]) { [weak self, weak webView] _, _ in
-                guard let self = self, let wv = webView else { return }
-                self.syncLiveMetadata(from: wv)
-            },
-            webView.observe(\.title, options: [.new]) { [weak self, weak webView] _, _ in
-                guard let self = self, let wv = webView else { return }
-                self.syncLiveMetadata(from: wv)
-            },
-            webView.observe(\.canGoBack, options: [.new]) { [weak self, weak webView] _, _ in
-                guard let self = self, let wv = webView else { return }
-                DispatchQueue.main.async {
-                    if let ctrl = self.controller, ctrl.activeTabID == self.tab.id, ctrl.canGoBack != wv.canGoBack {
-                        ctrl.canGoBack = wv.canGoBack
-                    }
-                }
-            },
-            webView.observe(\.canGoForward, options: [.new]) { [weak self, weak webView] _, _ in
-                guard let self = self, let wv = webView else { return }
-                DispatchQueue.main.async {
-                    if let ctrl = self.controller, ctrl.activeTabID == self.tab.id, ctrl.canGoForward != wv.canGoForward {
-                        ctrl.canGoForward = wv.canGoForward
-                    }
-                }
-            },
-            webView.observe(\.estimatedProgress, options: [.new]) { [weak self, weak webView] _, _ in
-                guard let self = self, let wv = webView else { return }
-                let p = wv.estimatedProgress
-                DispatchQueue.main.async {
-                    if let ctrl = self.controller, ctrl.activeTabID == self.tab.id, abs(ctrl.loadProgress - p) > 0.01 || p == 0 || p >= 1 {
-                        ctrl.loadProgress = p
-                    }
-                }
-            },
-            webView.observe(\.isLoading, options: [.new]) { [weak self, weak webView] _, _ in
-                guard let self = self, let wv = webView else { return }
-                let loading = wv.isLoading
-                DispatchQueue.main.async {
-                    if let ctrl = self.controller, ctrl.activeTabID == self.tab.id, ctrl.isLoadingPage != loading {
-                        ctrl.isLoadingPage = loading
-                    }
-                }
-            }
+            webView.observe(\.url) { [weak self] view, _ in self?.scheduleSnapshot(view, metadata: true) },
+            webView.observe(\.title) { [weak self] view, _ in self?.scheduleSnapshot(view, metadata: true) },
+            webView.observe(\.canGoBack) { [weak self] view, _ in self?.scheduleSnapshot(view) },
+            webView.observe(\.canGoForward) { [weak self] view, _ in self?.scheduleSnapshot(view) },
+            webView.observe(\.estimatedProgress) { [weak self] view, _ in self?.scheduleSnapshot(view) },
+            webView.observe(\.isLoading) { [weak self] view, _ in self?.scheduleSnapshot(view) }
         ]
     }
 
-    private func syncLiveMetadata(from webView: WKWebView) {
-        guard let url = webView.url else { return }
-        let urlStr = url.absoluteString
-        guard !urlStr.isEmpty, urlStr != "about:blank" else { return }
-        let nextTitle = (webView.title?.isEmpty == false) ? (webView.title ?? urlStr) : (tab.title.isEmpty ? urlStr : tab.title)
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.onPageChange(self.tab.id, urlStr, nextTitle)
+    private func scheduleSnapshot(_ view: WKWebView, metadata: Bool = false) {
+        let epoch = pageEpoch.value
+        DispatchQueue.main.async { [weak self, weak view] in
+            guard let self, let view, self.observedView === view, self.pageEpoch.value == epoch else { return }
+            if let ctrl = self.selectedController(for: view) { ctrl.refreshPresentation(from: view) }
+            if metadata { self.syncLiveMetadata(from: view) }
         }
+    }
+
+    func selectedController(for view: WKWebView) -> WebController? {
+        guard observedView === view, let controller, controller.presents(view, tabID: tab.id) else { return nil }
+        return controller
+    }
+
+    private func syncLiveMetadata(from view: WKWebView) {
+        guard let url = view.url?.absoluteString, !url.isEmpty, url != "about:blank" else { return }
+        let title = (view.title?.isEmpty == false) ? (view.title ?? url) : url
+        onPageChange(tab.id, url, title)
     }
 
     init(tab: BrowserTab,
@@ -129,41 +108,34 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        guard observedView === webView else { return }
+        currentNavigation = navigation
+        pageEpoch.invalidate()
         if initialChildNavigation !== navigation { initialChildNavigation = nil }
         extensionNavigation = navigation
         bridge?.beginNavigation()
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self, let ctrl = self.controller, ctrl.activeTabID == self.tab.id else { return }
-            ctrl.resetNavigationTelemetry()
-        }
+        selectedController(for: webView)?.resetNavigationTelemetry()
     }
 
     func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
-        let target = webView.url?.host ?? webView.url?.absoluteString ?? ""
-        guard !target.isEmpty else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self, let ctrl = self.controller, ctrl.activeTabID == self.tab.id else { return }
-            if ctrl.redirectChain.last != target {
-                ctrl.redirectChain.append(target)
-                if ctrl.redirectChain.count > 6 { ctrl.redirectChain.removeFirst() }
-            }
-        }
+        guard let navigation, currentNavigation === navigation,
+              let ctrl = selectedController(for: webView),
+              let target = webView.url?.host, ctrl.redirectChain.last != target else { return }
+        ctrl.redirectChain.append(target)
+        if ctrl.redirectChain.count > 6 { ctrl.redirectChain.removeFirst() }
     }
 
     func webView(_ webView: WKWebView,
                  decidePolicyFor navigationResponse: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        if navigationResponse.isForMainFrame, let http = navigationResponse.response as? HTTPURLResponse {
-            let code = http.statusCode
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self, let ctrl = self.controller, ctrl.activeTabID == self.tab.id else { return }
-                ctrl.lastHTTPStatus = code
-            }
+        if currentNavigation != nil, navigationResponse.isForMainFrame,
+           let http = navigationResponse.response as? HTTPURLResponse {
+            selectedController(for: webView)?.lastHTTPStatus = http.statusCode
         }
         decisionHandler(.allow)
     }
 
-    private func handleNavigationError(_ error: Error) {
+    private func handleNavigationError(_ error: Error, in view: WKWebView) {
         let nsErr = error as NSError
         // Bỏ qua hủy có chủ đích (-999) và WebKit policy-change interruption (102)
         guard nsErr.code != NSURLErrorCancelled,
@@ -189,43 +161,47 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
             msg = "Không tải được (\(nsErr.code))"
             isSevere = true
         }
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self, let ctrl = self.controller, ctrl.activeTabID == self.tab.id else { return }
-            ctrl.cancelStallTimer()
-            ctrl.lastErrorText = msg
-            ctrl.onStatusToast?(msg, isSevere)
-        }
+        guard let ctrl = selectedController(for: view) else { return }
+        ctrl.cancelStallTimer()
+        ctrl.lastErrorText = msg
+        ctrl.onStatusToast?(msg, isSevere)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard observedView === webView, let navigation, currentNavigation === navigation else { return }
+        currentNavigation = nil
         if extensionNavigation === navigation {
             extensionNavigation = nil
             // A failed provisional load leaves the previous document displayed.
             bridge?.resumePreviousPage()
         }
-        handleNavigationError(error)
+        handleNavigationError(error, in: webView)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard observedView === webView, let navigation, currentNavigation === navigation else { return }
+        currentNavigation = nil
         if extensionNavigation === navigation {
             extensionNavigation = nil
             bridge?.invalidateDocument()
         }
-        handleNavigationError(error)
+        handleNavigationError(error, in: webView)
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard observedView === webView, let navigation, currentNavigation === navigation else { return }
         bridge?.invalidateDocument()
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self, let ctrl = self.controller, ctrl.activeTabID == self.tab.id else { return }
-            ctrl.cancelStallTimer()
-        }
+        selectedController(for: webView)?.cancelStallTimer()
         if let pool = controller?.poolRef {
             pool.clearNavigationState(for: tab.id)
         }
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard observedView === webView else { return }
+        pageEpoch.invalidate()
+        currentNavigation = nil
+        selectedController(for: webView)?.resetNavigationTelemetry()
         extensionNavigation = nil
         initialChildNavigation = nil
         initialChildItem = nil
@@ -235,13 +211,13 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if let navigation, initialChildNavigation === navigation {
+        guard observedView === webView, let navigation, currentNavigation === navigation else { return }
+        currentNavigation = nil
+        if initialChildNavigation === navigation {
             initialChildItem = webView.backForwardList.currentItem
             initialChildNavigation = nil
         }
-        let finalURL = webView.url?.absoluteString ?? tab.urlString
-        let title = (webView.title?.isEmpty == false) ? (webView.title ?? finalURL) : finalURL
-        if let ctrl = controller, ctrl.activeTabID == tab.id {
+        if let ctrl = selectedController(for: webView) {
             ctrl.cancelStallTimer()
             if let code = ctrl.lastHTTPStatus, code >= 400 {
                 let msg: String
@@ -270,9 +246,9 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate {
         if let store = bridge?.store, (!store.blockedAdDomains.isEmpty || !store.blockedMediaPatterns.isEmpty) {
             webView.evaluateJavaScript(store.buildCustomCosmeticScript(), completionHandler: nil)
         }
-        onPageChange(tab.id, finalURL, title)
+        syncLiveMetadata(from: webView)
 
-        if let navigation, extensionNavigation === navigation {
+        if extensionNavigation === navigation {
             extensionNavigation = nil
             bridge?.pageDidFinish()
         }

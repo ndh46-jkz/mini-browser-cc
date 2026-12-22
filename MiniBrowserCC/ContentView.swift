@@ -46,6 +46,7 @@ struct ContentView: View {
 
     @State private var extensionApproval: ExtensionApproval?
 
+    @State private var addressDraftTabID: UUID?
     @State private var addressText: String = ""
     @State private var isURLEditing = false
     @State private var focusHomeSearch = false
@@ -98,7 +99,7 @@ struct ContentView: View {
 
     /// Ưu tiên URL thật trực tiếp từ WKWebView để menu thanh URL không dùng nhầm link cũ.
     private func currentLiveURL() -> String {
-        if !activeTabIsHome, let live = webController.webView?.url?.absoluteString, !live.isEmpty, live != "about:blank" {
+        if let tab = store.activeTab, !tab.isHome, let live = webPool.mountedWebView(for: tab.id)?.url?.absoluteString, !live.isEmpty, live != "about:blank" {
             return live
         }
         return store.activeTab?.urlString ?? URLNormalizer.homeURL
@@ -273,12 +274,12 @@ struct ContentView: View {
                                 controller: webController,
                                 pool: webPool,
                                 onPageChange: { changedID, newURL, newTitle in
-                                    if let idx = store.tabs.firstIndex(where: { $0.id == changedID }) {
-                                        if store.tabs[idx].urlString != newURL || store.tabs[idx].title != newTitle {
-                                            store.tabs[idx].urlString = newURL
-                                            store.tabs[idx].title = newTitle
-                                            store.saveState()
-                                        }
+                                    guard let idx = store.tabs.firstIndex(where: { $0.id == changedID }),
+                                          !store.tabs[idx].isHome else { return }
+                                    if store.tabs[idx].urlString != newURL || store.tabs[idx].title != newTitle {
+                                        store.tabs[idx].urlString = newURL
+                                        store.tabs[idx].title = newTitle
+                                        store.saveState()
                                     }
                                     if store.activeTabID == changedID && !isURLEditing && addressText != newURL {
                                         addressText = newURL
@@ -554,6 +555,9 @@ struct ContentView: View {
             }
         }
         .onAppear {
+            webController.isSelected = { [weak store] id in
+                store?.activeTabID == id && store?.activeTab?.isHome == false
+            }
             addressText = store.activeTab?.urlString ?? URLNormalizer.homeURL
             store.onTabClosed = { closedID in
                 webPool.remove(tabID: closedID)
@@ -578,21 +582,19 @@ struct ContentView: View {
             networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: webController.isVideoPlaying)
         }
         .onChange(of: store.activeTabID) { _ in
-            if !isURLEditing {
-                URLTextField.dismissKeyboard()
-                addressText = store.activeTab?.urlString ?? URLNormalizer.homeURL
-            }
-            webController.detectedMediaURLs = []
-            webController.lastHTTPStatus = nil
-            webController.lastErrorText = nil
-            webController.redirectChain = []
-            webController.lastLoadDuration = nil
-            webController.isVideoPlaying = false
-            webController.lastVideoWaiting = false
-            webController.lastVideoBuffered = nil
-            webController.lastVideoHost = ""
+            addressDraftTabID = nil
+            isURLEditing = false
+            addressText = currentLiveURL()
+            URLTextField.dismissKeyboard()
+            if store.activeTab?.isHome != false { webController.detach() }
             networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: false)
             clearBlockedPopups()
+        }
+        .onChange(of: activeTabIsHome) { home in
+            if home {
+                if let id = store.activeTabID { webPool.remove(tabID: id) }
+                webController.detach()
+            }
         }
         .tabCloseDialog($closeConfirmation, store: store)
         .onChange(of: store.autoPiPOnFullscreen) { enabled in
@@ -748,6 +750,7 @@ struct ContentView: View {
         tab.title = target == URLNormalizer.homeURL ? "Trang chủ" : "Đang tải…"
         tab.isHomeFromHold = nil
         tab.prevTabID = nil
+        if tab.isHome { webPool.remove(tabID: tab.id) }
         store.activeTab = tab
         addressText = target
         clearBlockedPopups()
@@ -853,8 +856,14 @@ struct ContentView: View {
                     textAlignment: .center,
                     onEditingChanged: { editing in
                         isURLEditing = editing
+                        if editing { addressDraftTabID = store.activeTabID }
                     }
                 ) {
+                    guard let draftID = addressDraftTabID, draftID == store.activeTabID else {
+                        addressText = currentLiveURL()
+                        return
+                    }
+                    addressDraftTabID = nil
                     navigateActiveTab(to: addressText)
                 }
             }

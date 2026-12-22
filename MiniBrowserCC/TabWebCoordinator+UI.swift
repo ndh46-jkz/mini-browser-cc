@@ -62,8 +62,10 @@ extension TabWebCoordinator: WKUIDelegate {
             let popup = WKWebView(frame: .zero, configuration: configuration)
             popup.customUserAgent = webView.customUserAgent
             popup.uiDelegate = self
-            DispatchQueue.main.async { [weak self] in
-                self?.controller?.onAuthPopup?(popup)
+            let epoch = pageEpoch.value
+            DispatchQueue.main.async { [weak self, weak webView] in
+                guard let self, let webView, self.pageEpoch.value == epoch else { return }
+                self.selectedController(for: webView)?.onAuthPopup?(popup)
             }
             return popup
         }
@@ -77,9 +79,7 @@ extension TabWebCoordinator: WKUIDelegate {
 
             if (isCrossDomain && isScriptOrRedirect) || (url.host != nil && Self.looksLikePopupRedirect(url)) {
                 let blockedURL = url.absoluteString
-                DispatchQueue.main.async { [weak self] in
-                    self?.onBlockPopup(blockedURL)
-                }
+                if selectedController(for: webView) != nil { onBlockPopup(blockedURL) }
                 return nil
             }
         }
