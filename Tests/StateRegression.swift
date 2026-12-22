@@ -89,6 +89,23 @@ struct StateRegression {
         let restored = BrowserStore(documents: dir)
         try check(restored.tabs.count == 2 && restored.tabs[0].title == "retry")
         try check(restored.checkedEntries == store.checkedEntries)
+        var large: [BrowserTab] = []
+        for index in 0..<400 {
+            let root = BrowserTab(urlString: "https://example.org/root/\(index)", title: "Root", groupTag: "root")
+            let leaf = BrowserTab(urlString: "https://example.org/child/\(index)", title: "Child", groupRootID: root.id, groupTag: "child")
+            large.append(contentsOf: [root, leaf])
+        }
+        restored.tabs = large
+        restored.activeTabID = large.last?.id
+        restored.bookmarks = [BookmarkItem(title: "Example", urlString: "https://example.org")]
+        restored.autoPiPOnFullscreen = true
+        restored.flushSaveState()
+        let reopened = BrowserStore(documents: dir)
+        try check(reopened.tabs == restored.tabs && reopened.bookmarks == restored.bookmarks)
+        try check(reopened.checkedEntries == restored.checkedEntries && reopened.autoPiPOnFullscreen)
+        if CommandLine.arguments.count == 2 {
+            try files.copyItem(at: main, to: URL(fileURLWithPath: CommandLine.arguments[1]))
+        }
         print("State regression passed")
     }
 }

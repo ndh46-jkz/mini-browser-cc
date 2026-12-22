@@ -21,7 +21,21 @@ jobs:
       - name: Test browser state
         run: |
           swiftc -O MiniBrowserCC/Models.swift MiniBrowserCC/BrowserStore+Branch.swift Tests/StateRegression.swift -o "$RUNNER_TEMP/state-tests"
-          "$RUNNER_TEMP/state-tests"
+          "$RUNNER_TEMP/state-tests" "$RUNNER_TEMP/state.json"
+
+      - name: Check out v0.3.5 for rollback test
+        uses: actions/checkout@v5
+        with:
+          ref: 2cc94aeb29e7c99eaa5f15d6655a589b2b309ae9
+          path: baseline
+          persist-credentials: false
+          sparse-checkout: MiniBrowserCC
+
+      - name: Verify saved state with v0.3.5 decoder
+        run: |
+          cat baseline/MiniBrowserCC/Models.swift Tests/LegacySnapshotReader.swift > "$RUNNER_TEMP/Legacy.swift"
+          swiftc -parse-as-library "$RUNNER_TEMP/Legacy.swift" baseline/MiniBrowserCC/BrowserStore+Branch.swift -o "$RUNNER_TEMP/read-state"
+          "$RUNNER_TEMP/read-state" "$RUNNER_TEMP/state.json"
 
       - name: Install XcodeGen (Prebuilt)
         run: |
