@@ -1,0 +1,20 @@
+name: macOS 26 runner probe
+run-name: macOS 26 allocation probe (no IPA)
+on:
+  push:
+    branches: [dot/runner-probe-macos26-20261223]
+    paths: ['.github/workflows/runner-probe.yml']
+permissions: {}
+jobs:
+  probe:
+    runs-on: macos-26
+    timeout-minutes: 3
+    steps:
+      - name: Confirm runner and installed toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun swiftc --version
+          echo 'Runner probe succeeded; no application built or published.'
