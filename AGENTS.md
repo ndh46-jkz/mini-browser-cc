@@ -84,6 +84,18 @@ Có thể bổ sung giải thích kỹ thuật hữu ích, nhưng không bắt c
 ## Chính sách phát hành lâu dài
 
 - Áp dụng quy trình EXECUTE và GUARD. Chặn phát hành khi còn lỗi test/build, lỗi bảo mật nghiêm trọng, rủi ro dữ liệu chưa kiểm soát, migration thiếu recovery/rollback, provenance sai hoặc xung đột sản phẩm chưa giải quyết.
-- Dùng coordinator hiện tại, kiểm tra version, toolchain, commit main, SHA-256 và bản rollback. Dispatch publish với đúng artifact đã kiểm chứng. Xác minh đường tải Latest trước khi báo cài đặt.
+- Dùng coordinator hiện tại khi cần build, kiểm tra version, toolchain, SHA tích hợp, SHA thực sự build, SHA-256 và bản rollback. Dispatch publish với đúng artifact đã kiểm chứng. Xác minh đường tải Latest trước khi báo cài đặt.
 - Theo dõi riêng Automated tests passed, CI passed, Released, Device validation pending và Device validation passed. Nghiệm thu iPhone thường diễn ra sau phát hành. Nếu GUARD xác định rủi ro cao cần nghiệm thu trước, nêu lý do và bài thử cụ thể.
 - Bàn giao thay đổi, rủi ro còn lại và ca iPhone để ChatGPT tổng hợp checklist, đánh giá phản hồi và xác định sửa lỗi.
+
+## Kiểm thử theo rủi ro và mức công sức tương xứng
+
+Codex tự chọn mức theo phạm vi ảnh hưởng và nâng mức khi phát hiện rủi ro mới.
+
+- **FAST** — Tài liệu, metadata không ảnh hưởng IPA hoặc thay đổi đơn giản, dễ đảo ngược. Đọc ngữ cảnh và phần audit liên quan nếu cần. Soát diff và chạy kiểm tra trực tiếp phù hợp.
+- **STANDARD** — Thay đổi ứng dụng thông thường. Đọc các phần liên quan của roadmap, checkpoint và audit. Chạy test và hồi quy cho hành vi bị tác động. Dùng CI hiện có khi cần bằng chứng mới.
+- **STRICT** — Rủi ro cao, nhất là mất hoặc hỏng dữ liệu, bảo mật, migration, recovery và rollback. Áp dụng GUARD nghiêm ngặt, kiểm tra đường lỗi và khả năng phục hồi. Chỉ yêu cầu nghiệm thu thiết bị trước phát hành khi cần để giải quyết một rủi ro cụ thể.
+
+Tái sử dụng test, CI và IPA đã xác minh nếu đầu vào liên quan giữ nguyên. Đối chiếu phạm vi diff với các đầu vào kiểm thử, build và đóng gói, kể cả toolchain hay dependency nếu bị tác động. SHA đổi do tài liệu hoặc metadata không ảnh hưởng IPA không tự nó đòi hỏi build lại. Provenance ghi commit thực sự build, CI run và SHA-256 của IPA. Khi khác SHA tích hợp, ghi rõ cả hai cùng căn cứ tái sử dụng. Nếu bằng chứng hoặc tính tương đương chưa đủ, chạy lại phần cần thiết.
+
+Gom cập nhật tài liệu vào cuối nhiệm vụ hoặc checkpoint quan trọng. Giữ cơ chế hiện có, chỉ thêm thủ tục khi lợi ích tương xứng. Khi có bản cập nhật IPA cần phát hành, CI hợp lệ và điều kiện an toàn đã đạt, chủ động phát hành Latest.

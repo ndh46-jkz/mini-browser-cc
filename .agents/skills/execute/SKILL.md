@@ -7,7 +7,7 @@ description: Triển khai yêu cầu MiniCC, kiểm tra hồi quy và theo dõi 
 
 Khi chủ dự án giao yêu cầu triển khai:
 
-1. Kiểm tra trạng thái và độ mới của checkout theo AGENTS.md, rồi đọc tài liệu dự án.
+1. Kiểm tra trạng thái và độ mới của checkout theo AGENTS.md, chọn FAST, STANDARD hoặc STRICT theo AGENTS.md và chỉ đọc ngữ cảnh liên quan.
 2. Hiểu nhu cầu thực sự, kiểm tra các tính năng liên quan.
 3. Tự tìm file và hàm cần sửa.
 4. Phân tích nguyên nhân gốc và ảnh hưởng toàn hệ thống.
@@ -15,11 +15,11 @@ Khi chủ dự án giao yêu cầu triển khai:
 6. Sửa mã nguồn và bổ sung kiểm thử cần thiết.
 7. Kiểm tra diff, tính tương thích ngược và regression.
 8. Cập nhật phiên bản theo quy ước hiện có.
-9. Commit, chạy coordinator, tích hợp main và chủ động dispatch phát hành thông thường khi đạt AGENTS.md và GUARD. Giữ SHA nếu có thể; khi SHA đổi, kiểm thử và xác minh lại IPA của SHA mới.
+9. Commit và tích hợp main theo phạm vi đã giao. Tái sử dụng test, CI và IPA đã xác minh khi đầu vào tương ứng giữ nguyên; chạy coordinator khi cần build mới. Ghi SHA thực sự build và SHA tích hợp nếu khác nhau. Với bản cập nhật IPA, chủ động phát hành Latest khi CI hợp lệ và đủ điều kiện AGENTS.md và GUARD.
 10. Theo dõi GitHub Actions nếu môi trường cho phép.
 11. Nếu build thất bại, tự đọc log, xác định nguyên nhân, sửa và thử lại. Không vô hiệu hóa kiểm thử để ép build xanh.
 12. Xác minh IPA mới từ đường tải Latest, giữ đường rollback và ghi trạng thái nghiệm thu thiết bị riêng.
-13. Cập nhật tài liệu dự án trên Google Drive nếu có quyền truy cập.
+13. Gom cập nhật tài liệu trên Drive vào cuối nhiệm vụ hoặc checkpoint quan trọng.
 14. Báo cáo ngắn gọn và nhắc chủ dự án bấm Get IPA Latest khi đã xác minh bản phát hành sẵn sàng.
 
 ## Đọc log build thất bại
