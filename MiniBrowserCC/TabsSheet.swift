@@ -157,8 +157,10 @@ struct TabsSheet: View {
     private func requestClose(_ tab: BrowserTab, markChecked: Bool = false, dismissOnClose: Bool = false) {
         guard let live = store.tab(withID: tab.id) else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        closeConfirmation = store.requestTabClose(tab.id, checkedURL: markChecked ? live.urlString : nil,
-                                                  staged: !markChecked)
+        withAnimation(.easeOut(duration: 0.16)) {
+            closeConfirmation = store.requestTabClose(tab.id, checkedURL: markChecked ? live.urlString : nil,
+                                                     staged: !markChecked)
+        }
         dismissAfterClose = dismissOnClose
         if dismissOnClose && closeConfirmation == nil { dismiss() }
     }
@@ -240,7 +242,9 @@ struct TabsSheet: View {
                         Spacer()
                         Button("Hoàn tác") {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            store.undoPendingTabClose()
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                                store.undoPendingTabClose()
+                            }
                         }
                         .font(.subheadline.bold())
                         .foregroundColor(.yellow)
@@ -252,6 +256,7 @@ struct TabsSheet: View {
                     .shadow(color: .black.opacity(0.25), radius: 10, y: 4)
                     .padding(.horizontal, 14)
                     .padding(.bottom, 8)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
             .tabCloseDialog($closeConfirmation, store: store) { choice in
