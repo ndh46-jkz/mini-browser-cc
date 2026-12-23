@@ -217,6 +217,35 @@ struct StateRegression {
 
         compare(fixture)
         let initial = store.tabListSnapshot()
+        func visibleRows(_ snapshot: TabListSnapshot, filter: TabFilterSection = .all,
+                         chip: String = "", collapsed: Set<UUID> = []) -> [TabListSnapshot.RowItem] {
+            let clusters = snapshot.clusters(filter: filter, chip: chip,
+                                             activeRootID: store.tabListActiveRootID(in: snapshot))
+            let rows = TabListSnapshot.flatRows(in: clusters, collapsed: collapsed)
+            // Candidate A's Section content, in List order.
+            let expected = clusters.flatMap { cluster in
+                [cluster.root] + (collapsed.contains(cluster.id) ? [] : cluster.children)
+            }
+            precondition(rows.map(\.tab) == expected)
+            precondition(rows.map(\.id) == expected.map(\.id))
+            precondition(Set(rows.map(\.id)).count == rows.count)
+            for row in rows {
+                let isChild = row.tab.groupRootID != nil
+                precondition(row.isChild == isChild)
+                precondition(row.childCount == (isChild ? 0 : snapshot.childCount(for: row.id)))
+                precondition(row.isExpanded == (!isChild && !collapsed.contains(row.id)))
+            }
+            return rows
+        }
+        let collapsed: Set<UUID> = [fixture[0].id]
+        precondition(visibleRows(initial).count == size)
+        precondition(visibleRows(initial, collapsed: collapsed).count == size - 79)
+        precondition(!visibleRows(initial, filter: .group, chip: "group 1").isEmpty)
+        precondition(!visibleRows(initial, filter: .domain, chip: "site1.example", collapsed: collapsed).isEmpty)
+        precondition(visibleRows(initial, filter: .group, chip: "missing").isEmpty)
+        let single = TabListSnapshot.flatRows(in: [initial.clusters.first { $0.children.isEmpty }!], collapsed: [])
+        precondition(single.only?.childCount == 0)
+
         store.bookmarks = []
         store.adBlockMode = .heavy
         precondition(signal.revision == revision && store.tabListSnapshot() === initial)
@@ -242,6 +271,7 @@ struct StateRegression {
         precondition(changed.search("Unique title").count == 3 && initial.search("Unique title").isEmpty)
         precondition(changed.domains.contains("fresh.example") && !initial.domains.contains("fresh.example"))
         compare(fixture)
+        precondition(visibleRows(changed).first { $0.id == leaf.id }?.tab.title == fixture[1].title)
 
         revision = signal.revision
         _ = store.requestTabClose(leaf.id, staged: true)
@@ -250,6 +280,7 @@ struct StateRegression {
         precondition(staged.layout !== changed.layout)
         compare(fixture.filter { $0.id != leaf.id })
         precondition(staged.search("Unique title").count == 2)
+        precondition(!visibleRows(staged, filter: .group, chip: "group 1").contains { $0.id == leaf.id })
 
         revision = signal.revision
         precondition(store.updateMetadata(tabID: leaf.id, url: fixture[1].urlString, title: "Hidden edit"))
@@ -257,8 +288,12 @@ struct StateRegression {
         precondition(signal.revision == revision && store.tabListSnapshot() === staged)
         store.undoPendingTabClose()
         precondition(signal.revision == revision + 1 && store.tabListSnapshot().search("Hidden edit").only?.id == leaf.id)
+        let restored = store.tabListSnapshot()
+        precondition(visibleRows(restored, filter: .group, chip: "group 1")
+            .first { $0.id == leaf.id }?.tab.title == "Hidden edit")
 
         let parent = fixture[0]
+        let beforePromotion = visibleRows(restored)
         let confirmation = store.requestTabClose(parent.id, staged: true)!
         revision = signal.revision
         precondition(store.confirmTabClose(confirmation, choice: .promote))
@@ -267,6 +302,15 @@ struct StateRegression {
         let promotedRoot = promoted.rootID(for: leaf.id)!
         precondition(promotedRoot != parent.id && promoted.childCount(for: promotedRoot) == 78)
         precondition(store.tabListActiveRootID(in: promoted) == promotedRoot)
+        precondition(beforePromotion.first { $0.id == promotedRoot }?.isChild == true)
+        precondition(visibleRows(promoted).first?.id == promotedRoot)
+        precondition(visibleRows(promoted, collapsed: collapsed).first?.isExpanded == true)
+        precondition(!visibleRows(promoted).contains { $0.id == parent.id })
+        store.undoPendingTabClose()
+        precondition(visibleRows(store.tabListSnapshot()).map(\.id) == beforePromotion.map(\.id))
+        precondition(visibleRows(store.tabListSnapshot(), collapsed: collapsed).count == size - 79)
+        let repeated = store.requestTabClose(parent.id, staged: true)!
+        precondition(store.confirmTabClose(repeated, choice: .promote))
         revision = signal.revision
         store.commitPendingTabCloses()
         precondition(signal.revision == revision + 1 && store.tabListSnapshot().childCount(for: promotedRoot) == 78)

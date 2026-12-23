@@ -177,8 +177,12 @@ struct TabsSheet: View {
         Diagnostics.shared.count(.tabsBody)
         let dupCount = store.duplicateTabCount
         let snapshot = store.tabListSnapshot()
-        let clusters = searchText.isEmpty
-            ? snapshot.clusters(filter: filterSection, chip: selectedChip, activeRootID: store.tabListActiveRootID(in: snapshot))
+        let flatRows = searchText.isEmpty
+            ? TabListSnapshot.flatRows(
+                in: snapshot.clusters(filter: filterSection, chip: selectedChip,
+                                      activeRootID: store.tabListActiveRootID(in: snapshot)),
+                collapsed: expansion.collapsed
+            )
             : []
         return NavigationView {
             List {
@@ -204,22 +208,17 @@ struct TabsSheet: View {
                             tabRow(tab, in: snapshot, isChild: tab.groupRootID != nil, childCount: snapshot.childCount(for: tab.id), isExpanded: false, canExpand: false)
                         }
                     }
-                } else if clusters.isEmpty {
+                } else if flatRows.isEmpty {
                     Text(filterSection == .group ? "Chưa có thẻ nào trong nhóm này." : "Không có thẻ nào khớp.")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.vertical, 20)
                 } else {
-                    ForEach(clusters) { cluster in
-                        let isExpanded = !expansion.collapsed.contains(cluster.root.id)
-                        Section {
-                            tabRow(cluster.root, in: snapshot, isChild: false, childCount: cluster.children.count, isExpanded: isExpanded)
-                            if isExpanded {
-                                ForEach(cluster.children) { child in
-                                    tabRow(child, in: snapshot, isChild: true, childCount: 0, isExpanded: false)
-                                }
-                            }
+                    Section {
+                        ForEach(flatRows) { row in
+                            tabRow(row.tab, in: snapshot, isChild: row.isChild,
+                                   childCount: row.childCount, isExpanded: row.isExpanded)
                         }
                     }
                 }

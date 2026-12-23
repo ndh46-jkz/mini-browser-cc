@@ -355,6 +355,30 @@ final class TabListSnapshot {
         var id: UUID { root.id }
     }
 
+    struct RowItem: Identifiable {
+        let tab: BrowserTab
+        let isChild: Bool
+        let childCount: Int
+        let isExpanded: Bool
+        var id: UUID { tab.id }
+    }
+
+    static func flatRows(in clusters: [Cluster], collapsed: Set<UUID>) -> [RowItem] {
+        var rows: [RowItem] = []
+        rows.reserveCapacity(clusters.count)
+        for cluster in clusters {
+            let isExpanded = !collapsed.contains(cluster.id)
+            rows.append(RowItem(tab: cluster.root, isChild: false,
+                                childCount: cluster.children.count, isExpanded: isExpanded))
+            if isExpanded {
+                for child in cluster.children {
+                    rows.append(RowItem(tab: child, isChild: true, childCount: 0, isExpanded: false))
+                }
+            }
+        }
+        return rows
+    }
+
     /// Indices refer to the projected array in existing storage order. Neither row metadata
     /// nor a filter choice affects this layout. A snapshot always owns its current tab values.
     final class Layout {
