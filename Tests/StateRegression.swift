@@ -19,7 +19,7 @@ struct StateRegression {
         let parent = BrowserTab(urlString: "https://example.org/a", title: "A", groupTag: "A")
         let child = BrowserTab(urlString: "https://example.org/b", title: "B", groupRootID: parent.id, groupTag: "B")
         store.replaceTabs([parent, child])
-        store.activeTabID = child.id
+        store.selectTab(child.id)
         store.bookmarks = []
         store.checkedEntries = [CheckedEntry(normalizedURL: "test", displayURL: "test", note: "note")]
         store.flushSaveState()
@@ -96,7 +96,7 @@ struct StateRegression {
             large.append(contentsOf: [root, leaf])
         }
         restored.replaceTabs(large)
-        restored.activeTabID = large.last?.id
+        restored.selectTab(large.last?.id)
         restored.bookmarks = [BookmarkItem(title: "Example", urlString: "https://example.org")]
         restored.autoPiPOnFullscreen = true
         restored.flushSaveState()
@@ -117,7 +117,7 @@ struct StateRegression {
         if CommandLine.arguments.count == 2 {
             try files.copyItem(at: main, to: URL(fileURLWithPath: CommandLine.arguments[1]))
         }
-        for count in [800, 2_000] {
+        for count in [800, 2_000, 5_000] {
             let persistence = dir.appendingPathComponent("persistence-\(count)")
             try files.createDirectory(at: persistence, withIntermediateDirectories: false)
             try verifyPersistence(in: persistence, tabCount: count)
@@ -170,7 +170,7 @@ struct StateRegression {
         })
         let tabs = (0..<tabCount).map { BrowserTab(urlString: "https://example.org/item/\($0)", title: "Fixture") }
         store.replaceTabs(tabs)
-        store.activeTabID = tabs[0].id
+        store.selectTab(tabs[0].id)
         store.flushSaveState()
         let main = directory.appendingPathComponent("minibrowser_state.json")
         let backup = main.appendingPathExtension("bak")
@@ -193,15 +193,11 @@ struct StateRegression {
         precondition(writerEntered.wait(timeout: .now() + 5) == .success)
         store.updateMetadata(tabID: tabs[0].id, url: tabs[0].urlString, title: "Newest")
         releaseWriter.signal()
-        store.flushSaveState()
+        awaitCondition { firstFinished }
         let afterFlight = BrowserStore(documents: directory)
         precondition(afterFlight.tabs.first?.title == "Newest" && encodes == 4)
-        precondition(BrowserStore(documents: directory).tabs.count == tabCount)
-        let flightDeadline = Date().addingTimeInterval(2)
-        while !firstFinished && Date() < flightDeadline {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
-        }
-        precondition(firstFinished)
+        precondition(afterFlight.tabs.count == tabCount)
+        store.resumeSaving()
 
         // A continuous stream faster than the quiet delay still reaches disk.
         let deadline = Date().addingTimeInterval(2.7)
@@ -248,6 +244,28 @@ struct StateRegression {
         precondition(!store.saveFailed && recoveredBackup == beforeError)
         precondition(BrowserStore(documents: directory).tabs.first?.title == "Retry")
 
+        // Background failure must remain dirty and recover on resume without mutation.
+        try FileManager.default.removeItem(at: backup)
+        try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: false)
+        store.updateMetadata(tabID: tabs[0].id, url: tabs[0].urlString, title: "Resume without mutation")
+        var backgroundFinished = 0
+        store.finishTabClosesAndSave { backgroundFinished += 1 }
+        store.finishTabClosesAndSave { backgroundFinished += 1 }
+        awaitCondition { backgroundFinished == 2 }
+        precondition(store.saveFailed)
+        precondition(BrowserStore(documents: directory).tabs.first?.title == "Retry")
+        try FileManager.default.removeItem(at: backup)
+        store.resumeSaving()
+        awaitCondition { !store.saveFailed }
+        precondition(BrowserStore(documents: directory).tabs.first?.title == "Resume without mutation")
+    }
+
+    private static func awaitCondition(_ condition: () -> Bool) {
+        let deadline = Date().addingTimeInterval(4)
+        while !condition(), Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        precondition(condition())
     }
 
     private static func verifyTabClose(in directory: URL) throws {
@@ -260,7 +278,7 @@ struct StateRegression {
                                 createdAt: Date(timeIntervalSince1970: 2), groupRootID: root.id, groupTag: "second")
         let extra = BrowserTab(urlString: "https://example.org/extra", title: "Extra", groupRootID: root.id)
         store.replaceTabs([root, second, first])
-        store.activeTabID = first.id
+        store.selectTab(first.id)
 
         store.closeTransientTab(root.id)
         precondition(store.tabs.count == 3)
@@ -285,6 +303,7 @@ struct StateRegression {
         let promote = store.requestTabClose(root.id, staged: true)!
         precondition(store.confirmTabClose(promote, choice: .promote))
         store.replaceTabs(store.tabs + [extra])
+        precondition(store.pendingDeletedIDs.isEmpty && store.tabListSnapshot().count == 4)
         store.finishTabClosesAndFlush()
         precondition(store.tabs.count == 4 && store.pendingDeletedIDs.isEmpty)
         store.replaceTabs(Array(store.tabs.dropLast()))
@@ -320,7 +339,7 @@ struct StateRegression {
         precondition(store.activeTabID == first.id)
 
         store.replaceTabs([root, first, second])
-        store.activeTabID = root.id
+        store.selectTab(root.id)
         store.checkedEntries = [CheckedEntry(normalizedURL: root.normalizedKey, displayURL: root.urlString, note: "keep")]
         precondition(store.confirmTabClose(store.requestTabClose(root.id, checkedURL: root.urlString)!, choice: .dissolve))
         precondition(store.tabs.map(\.id) == [first.id, second.id])
@@ -329,7 +348,7 @@ struct StateRegression {
 
         let leaves = (0..<20).map { BrowserTab(urlString: "https://example.org/\($0)", title: "Tab") }
         store.replaceTabs([root] + leaves)
-        store.activeTabID = leaves[0].id
+        store.selectTab(leaves[0].id)
         for tab in leaves { _ = store.requestTabClose(tab.id, staged: true) }
         store.undoPendingTabClose()
         precondition(store.pendingDeletedIDs.count == 19 && store.tabs.count == 21)
@@ -354,6 +373,32 @@ struct StateRegression {
         reopened.finishTabClosesAndFlush()
         precondition(reopened.tabs.count == 1 && reopened.tabs[0].isHome)
         precondition(BrowserStore(documents: directory).activeTab?.isHome == true)
+
+        reopened.replaceTabs([root, first, second])
+        precondition(reopened.selectTab(root.id))
+        reopened.showOpenedToast(tabID: root.id, label: "Background")
+        let stale = reopened.activeOpenedToast!
+        precondition(reopened.confirmTabClose(reopened.requestTabClose(root.id, staged: true)!, choice: .promote))
+        precondition(reopened.activeOpenedToast == nil)
+        precondition(!reopened.selectTab(root.id))
+        precondition(reopened.bestExistingTab(matching: root.urlString) == nil)
+        precondition(!reopened.tabListSnapshot().groups.contains("root"))
+        precondition(reopened.confirmTabClose(reopened.requestTabClose(first.id, staged: true)!, choice: .promote))
+        precondition(reopened.tabListSnapshot().clusters.only?.root.id == second.id)
+        reopened.undoPendingTabClose()
+        precondition(reopened.tabListSnapshot().clusters.only?.root.id == first.id)
+        // A late popup uses the promoted root and cannot be swept into an earlier approval.
+        let popup = reopened.openChildTab(urlString: extra.urlString, from: root, activate: false)
+        precondition(popup.groupRootID == first.id && reopened.pendingDeletedIDs.isEmpty)
+        let newToast = reopened.activeOpenedToast?.id
+        let selection = reopened.activeTabID
+        reopened.selectOpenedToast(stale)
+        precondition(reopened.activeOpenedToast?.id == newToast && reopened.activeTabID == selection)
+        reopened.selectOpenedToast(reopened.activeOpenedToast!)
+        precondition(reopened.activeTabID == popup.id)
+        reopened.flushSaveState()
+        let saved = BrowserStore(documents: directory)
+        precondition(saved.activeTabID == popup.id && saved.tab(withID: popup.id)?.groupRootID == first.id)
     }
 
     private static func verifyTabIndex(in directory: URL) {
@@ -379,7 +424,7 @@ struct StateRegression {
 
         verifyAgainstScan()
         let snapshot = store.tabListSnapshot()
-        store.activeTabID = original.id
+        store.selectTab(original.id)
         precondition(store.tabListSnapshot() === snapshot)
         precondition(snapshot.clusters(filter: .all, chip: "", activeRootID: store.tabListActiveRootID).first?.id == original.id)
         store.updateMetadata(tabID: duplicate.id, url: duplicate.urlString, title: "Updated title")
@@ -420,7 +465,7 @@ struct StateRegression {
         let secondChild = BrowserTab(urlString: first.urlString, title: "A child", groupRootID: second.id, groupTag: "right")
         let leaf = BrowserTab(urlString: "https://example.org/c", title: "C", groupRootID: second.id)
         store.replaceTabs([first, firstChild, second, secondChild, leaf])
-        store.activeTabID = first.id
+        store.selectTab(first.id)
         var closed: [UUID] = []
         store.onTabClosed = { [weak store] id in
             precondition(store?.tabs.contains { $0.id == id } == false)
@@ -440,7 +485,7 @@ struct StateRegression {
         let duplicateOfParent = BrowserTab(urlString: first.urlString, title: "Duplicate",
                                            groupRootID: first.id, groupTag: "promoted", wasAdopted: true)
         store.replaceTabs([first, duplicateOfParent])
-        store.activeTabID = first.id
+        store.selectTab(first.id)
         precondition(store.removeDuplicateTabs() == 1)
         precondition(store.activeTabID == duplicateOfParent.id)
         precondition(store.tabs.first?.groupRootID == nil && store.tabs.first?.wasAdopted == nil)
@@ -462,7 +507,7 @@ struct StateRegression {
             store.replaceTabs(roots + children)
             let before = store.tabs
             let pip = before[next(before.count)]
-            store.activeTabID = before[next(before.count)].id
+            store.selectTab(before[next(before.count)].id)
             let expected = Set(before.map(\.normalizedKey)).count
             precondition(store.removeDuplicateTabs(activePiPTabID: pip.id) == before.count - expected)
             precondition(store.tabs.count == expected && store.tabs.contains { $0.id == pip.id })

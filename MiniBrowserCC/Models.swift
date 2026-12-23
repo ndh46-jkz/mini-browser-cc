@@ -302,7 +302,7 @@ struct TabCloseConfirmation {
 
 enum TabBranchClose { case branch, promote, dissolve }
 
-struct PendingTabClose: Codable {
+struct PendingTabClose: Codable, Equatable {
     let ids: [UUID]
     let confirmedChildren: Set<UUID>
     var checkedURL: String? = nil
@@ -316,6 +316,7 @@ enum TabFilterSection: String, CaseIterable, Identifiable {
 }
 
 private struct TabClosePlan {
+    var acceptedBatches: [PendingTabClose] = []
     var closing: Set<UUID> = []
     var rootByTab: [UUID: UUID] = [:]
     var checkedURLs: [UUID: String] = [:]
@@ -410,7 +411,12 @@ final class TabListSnapshot {
     }
 
     func search(_ query: String) -> [BrowserTab] {
-        if let cached = recentSearches.first(where: { $0.query == query }) { return cached.tabs }
+        if let cached = recentSearches.first(where: { $0.query == query }) {
+            Diagnostics.shared.count(.searchHit)
+            return cached.tabs
+        }
+        let timing = Diagnostics.shared.begin()
+        defer { Diagnostics.shared.end(.searchBuild, timing) }
         let matches = tabsByRecency.filter {
             $0.title.localizedCaseInsensitiveContains(query) ||
             $0.urlString.localizedCaseInsensitiveContains(query) ||
@@ -487,7 +493,7 @@ final class BrowserStore: ObservableObject {
     private var cachedClosePlan: TabClosePlan?
     private var isReplacingSelection = false
 
-    @Published var activeTabID: UUID? {
+    @Published private(set) var activeTabID: UUID? {
         didSet {
             guard !isLoadingState, !isReplacingSelection, oldValue != activeTabID else { return }
             if let id = activeTabID, let index = positions[id] {
@@ -495,6 +501,20 @@ final class BrowserStore: ObservableObject {
             }
             markStateDirty()
         }
+    }
+
+    @discardableResult
+    func selectTab(_ id: UUID?) -> Bool {
+        guard let id, positions[id] != nil, !pendingDeletedIDs.contains(id) else { return false }
+        Diagnostics.shared.count(.tabSelect)
+        activeTabID = id
+        return true
+    }
+
+    func selectOpenedToast(_ toast: OpenedTabToast) {
+        guard activeOpenedToast?.id == toast.id else { return }
+        selectTab(toast.tabID)
+        dismissOpenedToast()
     }
 
     func tab(withID id: UUID) -> BrowserTab? {
@@ -515,7 +535,11 @@ final class BrowserStore: ObservableObject {
         self.positions = positions
         childrenByRoot = children
         urlIndex = urls
-        invalidateTabList(closePlan: true)
+        refreshPendingCloseProjection()
+        if !isReplacingSelection, !isLoadingState, activeTabID.flatMap(tab(withID:)) == nil {
+            activeTabID = updated.first?.id
+        }
+        discardUnavailableToasts()
     }
 
     private func replaceTabs(_ updated: [BrowserTab], selecting selected: UUID?) {
@@ -560,6 +584,23 @@ final class BrowserStore: ObservableObject {
         cachedTabList = nil
         if closePlan { cachedClosePlan = nil }
     }
+    @Published private(set) var diagnosticsMode = DiagnosticsMode(rawValue:
+        UserDefaults.standard.string(forKey: "minicc_diagnostics_mode") ?? "") == .light ? .light : DiagnosticsMode.off
+    private var diagnosticExpiry: DispatchWorkItem?
+
+    func setDiagnosticsMode(_ mode: DiagnosticsMode) {
+        diagnosticExpiry?.cancel()
+        diagnosticsMode = mode
+        Diagnostics.shared.setMode(mode)
+        UserDefaults.standard.set(mode == .trace ? DiagnosticsMode.light.rawValue : mode.rawValue,
+                                  forKey: "minicc_diagnostics_mode")
+        if mode == .trace {
+            let expiry = DispatchWorkItem { [weak self] in self?.setDiagnosticsMode(.light) }
+            diagnosticExpiry = expiry
+            DispatchQueue.main.asyncAfter(deadline: .now() + Diagnostics.traceDuration, execute: expiry)
+        }
+    }
+
     @Published var checkedEntries: [CheckedEntry] = [] { didSet { if oldValue != checkedEntries { markStateDirty() } } }
     @Published var bookmarks: [BookmarkItem] = [] { didSet { if oldValue != bookmarks { markStateDirty() } } }
     @Published var customGroups: [String] = [] { didSet { if oldValue != customGroups { markStateDirty() } } }
@@ -635,7 +676,10 @@ final class BrowserStore: ObservableObject {
     private var dirtyRevision: UInt64 = 0
     private var acknowledgedRevision: UInt64 = 0
     private var submittedRevision: UInt64 = 0
-    private var savesInFlight = 0
+    private var saveInFlight = false
+    private var savesSuspended = false
+    private var retryAvailable = true
+    private var backgroundSaveCompletions: [() -> Void] = []
     private var persistedRevision: UInt64 = 0
     private let beforeSnapshotEncoding: (() -> Void)?
     private var isLoadingState = true
@@ -712,7 +756,7 @@ final class BrowserStore: ObservableObject {
     }
 
     /// Các nhóm thẻ đang thực sự có ít nhất 1 tab mở.
-    var activeTabGroups: [String] {
+    private func activeTabGroups(in tabs: [BrowserTab]) -> [String] {
         var result: [String] = []
         var seen = Set<String>()
         for tab in tabs {
@@ -804,7 +848,7 @@ final class BrowserStore: ObservableObject {
               !URLNormalizer.isDedupExempt(resolved) else { return nil }
         let key = URLNormalizer.normalize(resolved)
         let candidates = urlIndex.byKey[key, default: []].compactMap(tab(withID:))
-        return candidates.lazy.filter { $0.id != excludedID }.min {
+        return candidates.lazy.filter { $0.id != excludedID && !self.pendingDeletedIDs.contains($0.id) }.min {
             isHigherPriority($0, than: $1, liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID)
         }
     }
@@ -852,15 +896,24 @@ final class BrowserStore: ObservableObject {
                     bypassDedup: Bool = false,
                     liveTabIDs: Set<UUID> = [],
                     activePiPTabID: UUID? = nil) -> BrowserTab {
+        var root = groupRootID
+        if let id = root, pendingDeletedIDs.contains(id) {
+            let plan = pendingClosePlan()
+            while let current = root, let promoted = plan.promotedByRoot[current] { root = promoted }
+            commitPendingTabCloses()
+        }
+        let targetRootID: UUID? = root.flatMap { id in
+            self.tab(withID: id).flatMap { $0.groupRootID == nil ? id : nil }
+        }
         let resolved = URLNormalizer.coerceInputToURL(urlString, engine: searchEngine)
         if !bypassDedup,
            resolved.lowercased() != URLNormalizer.homeURL,
            let existing = bestExistingTab(matching: resolved, liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID) {
             // Nếu mở làm tab con trong nhóm `targetRootID` và tab trùng đang đứng lẻ (chưa thuộc hệ thống),
             // kéo thẳng tab đó về làm tab con của nhóm hiện tại (giữ nguyên groupTag, lịch sử, WKWebView).
-            if let adopted = adoptStandaloneTab(existing, into: groupRootID) {
+            if let adopted = adoptStandaloneTab(existing, into: targetRootID) {
                 if activate {
-                    activeTabID = adopted.id
+                    selectTab(adopted.id)
                     showDuplicateToast(for: adopted, customMessage: "Đã đưa vào nhóm", isAdoption: true, canUndo: true)
                 } else {
                     showOpenedToast(tabID: adopted.id, label: "Đã đưa vào nhóm (nền)")
@@ -868,7 +921,7 @@ final class BrowserStore: ObservableObject {
                 return adopted
             }
             if activate {
-                activeTabID = existing.id
+                selectTab(existing.id)
             }
             showDuplicateToast(for: existing)
             return existing
@@ -877,14 +930,14 @@ final class BrowserStore: ObservableObject {
         let tab = BrowserTab(
             urlString: resolved,
             title: tabTitle,
-            groupRootID: groupRootID,
+            groupRootID: targetRootID,
             isHomeFromHold: isHomeFromHold ? true : nil,
             prevTabID: prevTabID
         )
-        if groupRootID != nil { newChildIDs.insert(tab.id) }
+        if targetRootID != nil { newChildIDs.insert(tab.id) }
         replaceTabs([tab] + tabs, selecting: activate ? tab.id : activeTabID)
         if !activate {
-            showOpenedToast(tabID: tab.id, label: groupRootID == nil ? "Đã mở tab ngoài" : "Đã mở tab trong nhóm")
+            showOpenedToast(tabID: tab.id, label: targetRootID == nil ? "Đã mở tab ngoài" : "Đã mở tab trong nhóm")
         }
         return tab
     }
@@ -893,7 +946,8 @@ final class BrowserStore: ObservableObject {
     /// Giữ nguyên `groupTag`, lịch sử và `WKWebView`. Trả về tab đã cập nhật nếu gom thành công.
     @discardableResult
     func adoptStandaloneTab(_ existing: BrowserTab, into targetRootID: UUID?) -> BrowserTab? {
-        guard let targetRootID, existing.id != targetRootID,
+        guard let targetRootID, !pendingDeletedIDs.contains(targetRootID),
+              !pendingDeletedIDs.contains(existing.id), existing.id != targetRootID,
               let index = positions[existing.id], tabs[index].groupRootID == nil,
               childrenByRoot[existing.id] == nil,
               let targetRoot = tab(withID: targetRootID), targetRoot.groupRootID == nil else { return nil }
@@ -914,15 +968,16 @@ final class BrowserStore: ObservableObject {
                       liveTabIDs: Set<UUID> = [],
                       activePiPTabID: UUID? = nil) -> BrowserTab {
         // Luôn tra lại bản mới nhất trong `tabs` để tránh `coord.tab` cũ (stale snapshot)
-        let liveSource = tab(withID: sourceTab.id) ?? sourceTab
-        let rootID = groupRootID(for: liveSource)
-        let validRoot: UUID? = positions[rootID] != nil ? rootID : nil
+        let validRoot = tab(withID: sourceTab.id).map(groupRootID(for:))
         return openNewTab(urlString: urlString, title: "Đang tải…", activate: activate, groupRootID: validRoot, bypassDedup: bypassDedup, liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID)
     }
 
     /// Tách 1 tab con ra thành Tab mẹ độc lập (`groupRootID = nil`), giữ nguyên `groupTag`.
     func detachChildTab(_ tabID: UUID) {
-        guard let index = positions[tabID], tabs[index].groupRootID != nil else { return }
+        if let parent = tab(withID: tabID)?.groupRootID, pendingDeletedIDs.contains(parent) {
+            commitPendingTabCloses()
+        }
+        guard !pendingDeletedIDs.contains(tabID), let index = positions[tabID], tabs[index].groupRootID != nil else { return }
         var tab = tabs[index]
         tab.groupRootID = nil
         tab.wasAdopted = nil
@@ -947,11 +1002,14 @@ final class BrowserStore: ObservableObject {
 
     // Placeholder and Smart Back cleanup only has authority to close a leaf.
     func closeTransientTab(_ id: UUID) {
+        guard !pendingDeletedIDs.contains(id), visibleChildIDs(of: id).isEmpty else { return }
+        commitPendingTabCloses()
         guard positions[id] != nil, childrenByRoot[id] == nil else { return }
         applyClosePlan(TabClosePlan(closing: [id], childrenByRoot: [:]))
     }
 
     func requestTabClose(_ id: UUID, checkedURL: String? = nil, staged: Bool = false) -> TabCloseConfirmation? {
+        Diagnostics.shared.count(.tabClose)
         guard positions[id] != nil, !pendingDeletedIDs.contains(id) else { return nil }
         var children = visibleChildIDs(of: id)
         if !staged && children.isEmpty && !pendingTabCloses.isEmpty {
@@ -996,18 +1054,41 @@ final class BrowserStore: ObservableObject {
 
     private func stageTabClose(_ batch: PendingTabClose) {
         pendingTabCloses.append(batch)
-        pendingDeletedIDs.formUnion(batch.ids)
-        invalidateTabList(closePlan: true)
+        refreshPendingCloseProjection()
     }
 
     func undoPendingTabClose() {
         guard pendingTabCloses.popLast() != nil else { return }
-        pendingDeletedIDs = Set(pendingTabCloses.flatMap(\.ids))
+        Diagnostics.shared.count(.tabUndo)
+        refreshPendingCloseProjection()
+    }
+
+    private func refreshPendingCloseProjection() {
         invalidateTabList(closePlan: true)
+        if !pendingTabCloses.isEmpty {
+            let plan = pendingClosePlan()
+            if plan.acceptedBatches != pendingTabCloses {
+                pendingTabCloses = plan.acceptedBatches
+            }
+        }
+        let closing: Set<UUID> = pendingTabCloses.isEmpty ? [] : pendingClosePlan().closing
+        if closing != pendingDeletedIDs { pendingDeletedIDs = closing }
+        discardUnavailableToasts()
+    }
+
+    private func discardUnavailableToasts() {
+        if let id = activeOpenedToast?.tabID, positions[id] == nil || pendingDeletedIDs.contains(id) {
+            dismissOpenedToast()
+        }
+        if let id = activeDuplicateToast?.tabID, positions[id] == nil || pendingDeletedIDs.contains(id) {
+            dismissDuplicateToast()
+        }
     }
 
     private func pendingClosePlan() -> TabClosePlan {
         if let cachedClosePlan { return cachedClosePlan }
+        let timing = Diagnostics.shared.begin()
+        defer { Diagnostics.shared.end(.closePlan, timing) }
         let plan = makeClosePlan(pendingTabCloses)
         cachedClosePlan = plan
         return plan
@@ -1020,7 +1101,8 @@ final class BrowserStore: ObservableObject {
                   !plan.closing.contains(target) else { continue }
             let children = plan.childrenByRoot[target, default: []]
             // Skip stale approval when a new child joins a staged branch.
-            guard children.isSubset(of: batch.confirmedChildren) else { continue }
+            guard children == batch.confirmedChildren else { continue }
+            plan.acceptedBatches.append(batch)
             plan.closing.insert(target)
             if let checkedURL = batch.checkedURL { plan.checkedURLs[target] = checkedURL }
             if let parent = plan.projectedParent(of: tab) {
@@ -1101,14 +1183,19 @@ final class BrowserStore: ObservableObject {
     }
 
     func tabListSnapshot() -> TabListSnapshot {
-        if let cachedTabList { return cachedTabList }
+        if let cachedTabList {
+            Diagnostics.shared.count(.listHit)
+            return cachedTabList
+        }
+        let timing = Diagnostics.shared.begin()
+        defer { Diagnostics.shared.end(.listBuild, timing) }
         let visible: [BrowserTab]
         if pendingTabCloses.isEmpty {
             visible = tabs
         } else {
             visible = tabs.compactMap(pendingClosePlan().project)
         }
-        let snapshot = TabListSnapshot(tabs: visible, groups: activeTabGroups, domainByID: urlIndex.entries.mapValues(\.domain))
+        let snapshot = TabListSnapshot(tabs: visible, groups: activeTabGroups(in: visible), domainByID: urlIndex.entries.mapValues(\.domain))
         cachedTabList = snapshot
         return snapshot
     }
@@ -1168,6 +1255,7 @@ final class BrowserStore: ObservableObject {
     }
 
     func showOpenedToast(tabID: UUID, label: String) {
+        guard positions[tabID] != nil, !pendingDeletedIDs.contains(tabID) else { return }
         openToastDismissWorkItem?.cancel()
         withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
             activeOpenedToast = OpenedTabToast(tabID: tabID, label: label)
@@ -1349,6 +1437,7 @@ final class BrowserStore: ObservableObject {
 
     @discardableResult
     func removeDuplicateTabs(liveTabIDs: Set<UUID> = [], activePiPTabID: UUID? = nil) -> Int {
+        commitPendingTabCloses()
         guard positions.count == tabs.count else { return 0 }
 
         var loserToWinner: [UUID: UUID] = [:]
@@ -1438,6 +1527,7 @@ final class BrowserStore: ObservableObject {
     }
 
     func importURLsFromText(_ text: String) -> Int {
+        commitPendingTabCloses()
         let checkedKeys = Set(checkedEntries.map { $0.normalizedURL })
         var added: [BrowserTab] = []
         var seenBatch = Set<String>()
@@ -1604,12 +1694,13 @@ final class BrowserStore: ObservableObject {
     private func markStateDirty(urgent: Bool = false) {
         guard !isLoadingState, !recoveryRequired else { return }
         dirtyRevision += 1
+        retryAvailable = true
         if urgent, urgentSaveDeadline == nil { urgentSaveDeadline = .now() + 0.15 }
         saveState()
     }
 
     func saveState() {
-        guard !isLoadingState, !recoveryRequired, dirtyRevision > submittedRevision else { return }
+        guard !isLoadingState, !recoveryRequired, !savesSuspended, dirtyRevision > submittedRevision else { return }
         let now = DispatchTime.now()
         let limit = saveDeadline ?? now + 1.5
         saveDeadline = limit
@@ -1619,7 +1710,7 @@ final class BrowserStore: ObservableObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.saveTicket == ticket else { return }
             self.pendingSaveWork = nil
-            if self.savesInFlight == 0 { self.enqueueSave(retry: true) }
+            self.enqueueSave()
         }
         pendingSaveWork = work
         DispatchQueue.main.asyncAfter(deadline: deadline, execute: work)
@@ -1640,36 +1731,92 @@ final class BrowserStore: ObservableObject {
         return (snapshot(), dirtyRevision)
     }
 
-    private func enqueueSave(retry: Bool, completion: (() -> Void)? = nil) {
-        guard let (snap, revision) = takeSave() else { completion?(); return }
-        savesInFlight += 1
+    private func enqueueSave() {
+        guard !saveInFlight else { return }
+        guard let (snap, revision) = takeSave() else {
+            completeBackgroundSaves()
+            return
+        }
+        saveInFlight = true
+        let queueWait = Diagnostics.shared.begin()
         saveQueue.async { [self] in
+            Diagnostics.shared.end(.saveQueueWait, queueWait)
             let saved = write(snap, revision: revision)
             DispatchQueue.main.async {
-                self.savesInFlight -= 1
+                self.saveInFlight = false
                 self.finishSave(revision, saved: saved)
-                if self.savesInFlight == 0, self.pendingSaveWork == nil { self.saveState() }
-                if !saved, retry, revision == self.dirtyRevision, self.acknowledgedRevision < revision {
-                    let ticket = self.saveTicket
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self] in
-                        guard let self, self.saveTicket == ticket, self.acknowledgedRevision < revision else { return }
-                        self.enqueueSave(retry: false)
+                if !self.backgroundSaveCompletions.isEmpty {
+                    if self.dirtyRevision > revision && self.dirtyRevision > self.acknowledgedRevision {
+                        self.enqueueSave()
+                    } else {
+                        self.completeBackgroundSaves()
                     }
                 }
-                completion?()
+                guard !self.savesSuspended, !self.saveInFlight else { return }
+                if self.dirtyRevision > self.submittedRevision {
+                    self.saveState()
+                } else if self.saveFailed {
+                    self.scheduleSaveRetry()
+                }
             }
         }
     }
 
+    private func scheduleSaveRetry() {
+        guard retryAvailable, !savesSuspended, dirtyRevision > acknowledgedRevision else { return }
+        retryAvailable = false
+        cancelScheduledSave()
+        let ticket = saveTicket
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.saveTicket == ticket else { return }
+            self.pendingSaveWork = nil
+            Diagnostics.shared.count(.saveRetry)
+            self.enqueueSave()
+        }
+        pendingSaveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75, execute: work)
+    }
+
+    func resumeSaving() {
+        guard savesSuspended else { return }
+        savesSuspended = false
+        retryAvailable = true
+        if !saveInFlight, dirtyRevision > acknowledgedRevision { enqueueSave() }
+    }
+
+    func retrySave() {
+        enqueueSave()
+    }
+
+    func completeBackgroundSaves() {
+        let completions = backgroundSaveCompletions
+        backgroundSaveCompletions.removeAll()
+        completions.forEach { $0() }
+    }
+
     func flushSaveState() {
+        let timing = Diagnostics.shared.begin()
+        defer { Diagnostics.shared.end(.saveFlush, timing) }
         guard let (snap, revision) = takeSave() else { return }
         let saved = saveQueue.sync { write(snap, revision: revision) }
         finishSave(revision, saved: saved)
     }
 
-    func finishTabClosesAndSave(completion: (() -> Void)? = nil) {
+    func finishTabClosesAndSave() {
         commitPendingTabCloses()
-        enqueueSave(retry: false, completion: completion)
+        enqueueSave()
+    }
+
+    func finishTabClosesAndSave(completion: @escaping () -> Void) {
+        savesSuspended = true
+        cancelScheduledSave()
+        commitPendingTabCloses()
+        let timing = Diagnostics.shared.begin()
+        backgroundSaveCompletions.append {
+            Diagnostics.shared.end(.saveBackground, timing)
+            completion()
+        }
+        enqueueSave()
     }
 
     private func write(_ snap: Snapshot, revision: UInt64) -> Bool {
@@ -1679,7 +1826,14 @@ final class BrowserStore: ObservableObject {
             beforeSnapshotEncoding?()
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
-            let data = try encoder.encode(snap)
+            let timing = Diagnostics.shared.begin()
+            let data: Data
+            do {
+                defer { Diagnostics.shared.end(.saveEncode, timing) }
+                data = try encoder.encode(snap)
+            }
+            let writeTiming = Diagnostics.shared.begin()
+            defer { Diagnostics.shared.end(.saveWrite, writeTiming) }
             // Refuse to rotate a file changed outside this writer, including after launch.
             guard try readIfPresent(stateURL) == lastValidData else { throw StateError.changed }
             if data != lastValidData {
@@ -1694,6 +1848,7 @@ final class BrowserStore: ObservableObject {
             persistedRevision = revision
             return true
         } catch {
+            Diagnostics.shared.count(.saveFailure)
             return false
         }
     }
@@ -1768,7 +1923,7 @@ final class BrowserStore: ObservableObject {
     private func apply(_ snap: Snapshot) {
         replaceTabs(snap.tabs)
         pendingTabCloses = snap.pendingTabCloses ?? []
-        pendingDeletedIDs = Set(pendingTabCloses.flatMap(\.ids))
+        refreshPendingCloseProjection()
         activeTabID = snap.activeTabID ?? snap.tabs.first?.id
         checkedEntries = snap.checkedEntries
         adBlockMode = snap.adBlockMode

@@ -30,16 +30,21 @@ struct MiniBrowserCCApp: App {
                 .padding()
             } else {
                 ContentView()
+                    .onAppear { Diagnostics.shared.setMode(store.diagnosticsMode) }
+                    .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                        Diagnostics.shared.count(.memoryWarning)
+                    }
                     .environmentObject(store)
                     .safeAreaInset(edge: .top) {
                         if store.saveFailed {
-                            Button("Chưa lưu được thay đổi. Chạm để thử lại.") { store.flushSaveState() }
+                            Button("Chưa lưu được thay đổi. Chạm để thử lại.") { store.retrySave() }
                                 .padding(8)
                         }
                     }
             }
         }
         .onChange(of: scenePhase) { phase in
+            if phase == .active { store.resumeSaving() }
             guard phase == .background else { return }
             let application = UIApplication.shared
             var task = UIBackgroundTaskIdentifier.invalid
@@ -48,7 +53,7 @@ struct MiniBrowserCCApp: App {
                 application.endBackgroundTask(task)
                 task = .invalid
             }
-            task = application.beginBackgroundTask(withName: "Save browser state", expirationHandler: endTask)
+            task = application.beginBackgroundTask(withName: "Save browser state", expirationHandler: { store.completeBackgroundSaves(); endTask() })
             store.finishTabClosesAndSave(completion: endTask)
         }
     }

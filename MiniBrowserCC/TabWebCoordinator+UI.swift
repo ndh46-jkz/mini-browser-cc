@@ -84,7 +84,8 @@ extension TabWebCoordinator: WKUIDelegate {
             }
         }
 
-        onOpenInGroup(tab, url.absoluteString, true)
+        guard observes(webView) else { return nil }
+        onOpenInGroup(tab, url.absoluteString, selectedController(for: webView) != nil)
         return nil
     }
 

@@ -28,12 +28,22 @@ struct PiPSource: Hashable {
 struct PiPOwnership {
     private(set) var source: PiPSource?
 
-    mutating func update(_ candidate: PiPSource, active: Bool) {
-        if active {
-            source = candidate
-        } else if source == candidate {
-            source = nil
-        }
+    private var nextRequest: UInt64 = 0
+    private var lastAcceptedRequest: UInt64 = 0
+
+    mutating func beginVerification() -> UInt64 {
+        nextRequest += 1
+        return nextRequest
+    }
+
+    mutating func accept(_ candidate: PiPSource, request: UInt64) {
+        guard request > lastAcceptedRequest else { return }
+        lastAcceptedRequest = request
+        source = candidate
+    }
+
+    mutating func leave(_ candidate: PiPSource) {
+        if source == candidate { source = nil }
     }
 
     mutating func clear(tabID: UUID) {

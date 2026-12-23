@@ -8,7 +8,7 @@ final class PiPMessageHandler: NSObject, WKScriptMessageHandler {
     let tabID: UUID
     weak var pool: WebViewPool?
     weak var store: BrowserStore?
-    private var pendingOwners: [PiPSource: UUID] = [:]
+    private var pendingOwners: [PiPSource: UInt64] = [:]
 
     private static let diagMessages: [String: String] = [
         "no_video": "Không tìm thấy video trong khung này",
@@ -48,20 +48,22 @@ final class PiPMessageHandler: NSObject, WKScriptMessageHandler {
                   let video = body["videoToken"] as? Int, video > 0 else { return }
             let source = PiPSource(tabID: tabID, document: document, video: video)
             if active {
-                let request = UUID()
+                let request = pool.beginPiPVerification()
                 let epoch = pool.navigationEpoch(for: tabID)
                 pendingOwners[source] = request
+                let timing = Diagnostics.shared.begin()
                 view.evaluateJavaScript("window.__miniccPiPOwner?.() || ''", in: message.frameInfo, in: Self.world) { [weak self, weak view, weak pool] result in
+                    defer { Diagnostics.shared.end(.pipVerification, timing) }
                     guard let self, self.pendingOwners[source] == request else { return }
                     self.pendingOwners.removeValue(forKey: source)
                     guard let view, let pool, pool.mountedWebView(for: source.tabID) === view,
                           pool.navigationEpoch(for: source.tabID) == epoch,
                           case .success(let value) = result, (value as? String) == "\(source.document):\(source.video)" else { return }
-                    pool.updatePiP(source, active: true)
+                    pool.acceptPiPOwner(source, request: request)
                 }
             } else {
                 pendingOwners.removeValue(forKey: source)
-                pool.updatePiP(source, active: false)
+                pool.leavePiP(source)
             }
         case "videoNet":
             let playing = (body["playing"] as? Bool) ?? false

@@ -329,7 +329,7 @@ struct TabsSheet: View {
 
             Button {
                 store.commitPendingTabCloses()
-                if store.tab(withID: tab.id) != nil { store.activeTabID = tab.id }
+                if store.tab(withID: tab.id) != nil { store.selectTab(tab.id) }
                 dismiss()
             } label: {
                 VStack(alignment: .leading, spacing: 2) {

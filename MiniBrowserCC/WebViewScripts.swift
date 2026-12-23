@@ -183,7 +183,7 @@ enum WebViewScripts {
                     if (mode === 'picture-in-picture' && window.__miniccPiPSpeed2x) {
                         try {
                             if (video.__miniccPrevRate === undefined) {
-                                video.__miniccPrevRate = video.playbackRate;
+                                video.__miniccPrevRate = { actual: video.playbackRate, preferred: video.defaultPlaybackRate };
                             }
                             video.defaultPlaybackRate = 2.0;
                             video.playbackRate = 2.0;
@@ -192,8 +192,8 @@ enum WebViewScripts {
                         try {
                             var prevRate = video.__miniccPrevRate;
                             video.__miniccPrevRate = undefined;
-                            video.defaultPlaybackRate = prevRate;
-                            video.playbackRate = prevRate;
+                            video.defaultPlaybackRate = prevRate.preferred;
+                            video.playbackRate = prevRate.actual;
                         } catch (_) {}
                     }
                     if (mode === 'picture-in-picture' && prevMode === 'fullscreen' && video.__miniccWasPlaying && video.paused && !video.ended) {

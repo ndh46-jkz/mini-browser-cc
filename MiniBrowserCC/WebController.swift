@@ -252,7 +252,9 @@ final class WebController: ObservableObject {
         let epoch = selection.value
         let page = navigation.value
         let url = webView.url
+        let timing = Diagnostics.shared.begin()
         webView.evaluateJavaScript(js) { [weak self, weak webView] result, _ in
+            defer { Diagnostics.shared.end(.mediaScan, timing) }
             if let list = result as? [String] {
                 let lowerPatterns = blockedPatterns.map { $0.lowercased() }.filter { !$0.isEmpty }
                 let filtered = lowerPatterns.isEmpty ? list : list.filter { url in

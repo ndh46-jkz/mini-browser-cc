@@ -26,7 +26,7 @@ final class AdBlockManager {
         }
     }
 
-    func apply(mode: AdBlockMode, to controller: WKUserContentController, completion: @escaping () -> Void) {
+    func apply(mode: AdBlockMode, to controller: WKUserContentController, completion: @escaping (Bool) -> Void) {
         DispatchQueue.main.async { [weak controller] in
             guard let controller else { return }
             let state = self.states.object(forKey: controller) ?? ApplyState()
@@ -53,7 +53,7 @@ final class AdBlockManager {
                     for list in ordered { controller.add(list) }
                     state.installed = ordered
                 }
-                completion()
+                completion(ordered.count == files.count)
             }
         }
     }

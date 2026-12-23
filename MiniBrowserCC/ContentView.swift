@@ -280,14 +280,16 @@ struct ContentView: View {
                                         addressText = newURL
                                     }
                                 },
-                                onOpenInGroup: { srcTab, urlStr, activate in
-                                    store.openChildTab(urlString: urlStr, from: srcTab, activate: activate, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
+                                onOpenInGroup: { [weak store, weak pool = webPool] srcTab, urlStr, activate in
+                                    guard let pool else { return }
+                                    store?.openChildTab(urlString: urlStr, from: srcTab, activate: activate, liveTabIDs: pool.liveTabIDs, activePiPTabID: pool.activePiPTabID)
                                 },
-                                onOpenOutside: { urlStr, activate in
-                                    store.openNewTab(urlString: urlStr, title: "Đang tải…", activate: activate, groupRootID: nil, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
+                                onOpenOutside: { [weak store, weak pool = webPool] urlStr, activate in
+                                    guard let pool else { return }
+                                    store?.openNewTab(urlString: urlStr, title: "Đang tải…", activate: activate, groupRootID: nil, liveTabIDs: pool.liveTabIDs, activePiPTabID: pool.activePiPTabID)
                                 },
-                                onOpenDuplicate: { srcTab, urlStr in
-                                    store.openChildTab(urlString: urlStr, from: srcTab, activate: true, bypassDedup: true)
+                                onOpenDuplicate: { [weak store] srcTab, urlStr in
+                                    store?.openChildTab(urlString: urlStr, from: srcTab, activate: true, bypassDedup: true)
                                 },
                                 onShareFile: { fileURL in
                                     shareFileURL = fileURL
@@ -451,8 +453,7 @@ struct ContentView: View {
                         .font(.subheadline.weight(.medium))
                     Spacer(minLength: 4)
                     Button("Chuyển tới") {
-                        store.activeTabID = opened.tabID
-                        store.dismissOpenedToast()
+                        store.selectOpenedToast(opened)
                     }
                     .font(.subheadline.bold())
                     .foregroundColor(.blue)
@@ -542,8 +543,8 @@ struct ContentView: View {
                 store?.activeTabID == id && store?.activeTab?.isHome == false
             }
             addressText = store.activeTab?.urlString ?? URLNormalizer.homeURL
-            store.onTabClosed = { closedID in
-                webPool.remove(tabID: closedID)
+            store.onTabClosed = { [weak pool = webPool] closedID in
+                pool?.remove(tabID: closedID)
             }
             webPool.onPiPDiagnostic = { msg in
                 showQuickNotice(msg)
@@ -718,22 +719,22 @@ struct ContentView: View {
             if tab.isHome, let parentRootID = tab.groupRootID, !currentHasChildren, !currentHasGroup {
                 let blankID = tab.id
                 if let adopted = store.adoptStandaloneTab(existing, into: parentRootID) {
-                    store.activeTabID = adopted.id
+                    store.selectTab(adopted.id)
                     store.closeTransientTab(blankID)
                     store.showDuplicateToast(for: adopted, customMessage: "Đã đưa vào nhóm", isAdoption: true, canUndo: true)
                     return
                 }
-                store.activeTabID = existing.id
+                store.selectTab(existing.id)
                 store.closeTransientTab(blankID)
                 store.showDuplicateToast(for: existing)
                 return
             }
             if tab.isHomeFromHold == true && !currentHasChildren && !currentHasGroup {
                 let holdID = tab.id
-                store.activeTabID = existing.id
+                store.selectTab(existing.id)
                 store.closeTransientTab(holdID)
             } else {
-                store.activeTabID = existing.id
+                store.selectTab(existing.id)
             }
             store.showDuplicateToast(for: existing)
             return
@@ -779,12 +780,12 @@ struct ContentView: View {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 let holdID = tab.id
                 if store.tab(withID: prevID) != nil {
-                    store.activeTabID = prevID
+                    store.selectTab(prevID)
                 }
                 store.closeTransientTab(holdID)
             } else if let parentID = store.smartBackParent(for: tab) {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                store.activeTabID = parentID
+                store.selectTab(parentID)
                 if store.isNewChild(tab.id) && tab.wasAdopted != true { store.closeTransientTab(tab.id) }
             }
             return
@@ -795,7 +796,7 @@ struct ContentView: View {
         } else if !view.isLoading, let parentID = store.smartBackParent(for: tab) {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             let mayClose = tab.wasAdopted != true && webPool.isAtInitialChildItem(for: tab.id)
-            store.activeTabID = parentID
+            store.selectTab(parentID)
             if mayClose { store.closeTransientTab(tab.id) }
         }
     }
