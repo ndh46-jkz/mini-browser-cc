@@ -623,7 +623,7 @@ struct ContentView: View {
             Diagnostics.shared.configure([.tabSheet: 0, .searchActive: 0])
             store.finishTabClosesAndSave()
         }) {
-            TabsSheet(store: store, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
+            TabsSheet(store: store, webPool: webPool)
                 .onAppear {
                     Diagnostics.shared.end(.tabsSheet, tabsSheetTiming.start)
                     tabsSheetTiming.start = nil

@@ -49,3 +49,12 @@ Benchmark model qua **--diagnostics-benchmark** có fixture 800/2.000/5.000, đ�
 | 5.000 | 2,112 / 6,099 / 6,768 | 673,351 / 664,675 / 694,188 |
 
 Cache-heavy thấy thêm khoảng 0,10–0,12 µs/call trên máy đo, với 40.000 call. Thứ tự mode và chênh lệch mixed thay đổi giữa các lượt, nên không suy ra một tỷ lệ chi phí chung hoặc suy rộng sang iPhone. Writer vẫn tạo log sau phần đo. Phép đo sử dụng collector ứng viên và writer bị chặn có kiểm soát, trước chỉnh sửa giữ ưu tiên khi hàng đợi writer đầy.
+
+## So sánh với ứng viên 1.4.0.3
+
+Schema vẫn là 3, file policy và bộ đo mainQueueDelay/mainStall/frameInterval/persistence giữ nguyên. Bản 1.4.0.3 tách phần không cần làm ngay khỏi listBuild. Khi một cửa sổ cần dữ liệu hàng hoặc chip, đọc thêm listRowsBuild và listOptionsBuild. Giá trị listBuild riêng lẻ có ranh giới khác 1.4.0.2. Không cộng các percentile riêng để suy ra percentile tổng.
+
+- listLayoutItems đo kích thước đầu vào khi dựng lại layout, dạng quantity. Layout là thứ tự root/child và thứ tự tìm kiếm; snapshot metadata mới có thể tái sử dụng layout. Số này không phải số hàng SwiftUI tạo hoặc layout.
+- listPublication đếm lần đổi revision của TabListChanges. Nó mô tả tín hiệu gửi tới sheet, không đếm frame hay lần SwiftUI chạy body. tabsBody tiếp tục đếm lần body của sheet được gọi.
+- listHit/listMiss vẫn có cùng ý nghĩa về cache lookup. Số lần lookup dự kiến giảm vì cùng một snapshot được dùng qua header, filter, active root và row. So sánh theo cùng hành động và số tab, cùng với cảm nhận người dùng.
+- Baseline 1.4.0.2 do chủ dự án sao lưu trong thư mục con không nằm trong phạm vi ghi/rotation. Mã writer và đường dẫn giữ nguyên.

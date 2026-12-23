@@ -26,7 +26,7 @@ final class Diagnostics {
         case adBlockCacheHit, adBlockCacheMiss, adBlockDesired, adBlockApplied, webRestore, navigationStart, staleCallback
         case bridgeDispatch, bridgeAsync, bridgeFailure, bridgePending, stateRestore
         case tabsSheetClose, tabsBody, tabsGroupToggle, tabsSearchAction, tabsToolbar
-        case listLookup, searchLookup, listInvalidated, indexBuild, deleteStage, deletePromotion, saveDebounce
+        case listLookup, searchLookup, listInvalidated, listLayoutItems, listPublication, listRowsBuild, listOptionsBuild, indexBuild, deleteStage, deletePromotion, saveDebounce
         case memoryPressure, frameInterval, mainProbeScheduleGap, mainProbeSkipped, tabsFilter
     }
 
@@ -434,7 +434,7 @@ final class Diagnostics {
 
     private func priority(for event: Event, measured: UInt64?, unit: String) -> Priority? {
         switch event {
-        case .listHit, .searchHit, .webViewHit, .adBlockCacheHit, .bridgePending, .saveMutation, .tabsBody, .mainProbeSkipped,
+        case .listHit, .searchHit, .webViewHit, .adBlockCacheHit, .bridgePending, .saveMutation, .tabsBody, .listPublication, .mainProbeSkipped,
              .listLookup, .searchLookup, .frameInterval:
             if let measured, unit == "us", measured >= 50_000 { return .slow }
             return nil

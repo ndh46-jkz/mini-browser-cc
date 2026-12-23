@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Combine)
+import Combine
+#endif
 
 @main
 struct StateRegression {
@@ -126,6 +129,11 @@ struct StateRegression {
             try files.createDirectory(at: persistence, withIntermediateDirectories: false)
             try verifyPersistence(in: persistence, tabCount: count)
         }
+        for size in [800, 1_400, 2_000, 5_000] {
+            let directory = dir.appendingPathComponent("presentation-\(size)")
+            try files.createDirectory(at: directory, withIntermediateDirectories: false)
+            try verifyTabPresentation(in: directory, size: size)
+        }
         let dedupDirectory = dir.appendingPathComponent("dedup")
         try files.createDirectory(at: dedupDirectory, withIntermediateDirectories: false)
         try verifyDeduplication(in: dedupDirectory)
@@ -158,6 +166,133 @@ struct StateRegression {
         restoredChildStore.replaceTabs(restoredChildStore.tabs.filter { $0.id != mother.id })
         precondition(restoredChildStore.smartBackParent(for: backgroundChild) == nil)
         print("State regression passed")
+    }
+
+    private static func verifyTabPresentation(in directory: URL, size: Int) throws {
+        var fixture: [BrowserTab] = []
+        for index in 0..<size {
+            let parent: UUID?
+            if index > 0 && index < 80 { parent = fixture[0].id }
+            else if index > 80 && index % 5 == 1 { parent = fixture[index - 1].id }
+            else { parent = nil }
+            fixture.append(BrowserTab(urlString: "https://site\(index % 19).example/test/\(index)",
+                                      title: "Test \(index)", createdAt: Date(timeIntervalSince1970: Double(index / 3)),
+                                      groupRootID: parent, groupTag: "Group \(index % 7)"))
+        }
+        let store = BrowserStore(documents: directory, diagnostics: Diagnostics(directory: nil))
+        let signal = store.tabListChanges
+        #if canImport(Combine)
+        let firstRevision = signal.revision
+        var notifications = 0
+        let observation = signal.objectWillChange.sink { _ in notifications += 1 }
+        defer { observation.cancel() }
+        #endif
+        store.replaceTabs(fixture)
+        store.selectTab(fixture[0].id)
+        var revision = signal.revision
+
+        func compare(_ to: [BrowserTab], file: StaticString = #file, line: UInt = #line) {
+            let snapshot = store.tabListSnapshot()
+            let recent = to.sorted { $0.createdAt > $1.createdAt }
+            let children = Dictionary(grouping: recent.filter { $0.groupRootID != nil }, by: { $0.groupRootID! })
+            let expectedRoots = to.filter { $0.groupRootID == nil }.sorted {
+                max($0.createdAt, children[$0.id]?.first?.createdAt ?? $0.createdAt) >
+                    max($1.createdAt, children[$1.id]?.first?.createdAt ?? $1.createdAt)
+            }
+            precondition(snapshot.clusters.map(\.root.id) == expectedRoots.map(\.id), "root order", file: file, line: line)
+            precondition(snapshot.search("example").map(\.id) == recent.map(\.id), "search order", file: file, line: line)
+            for branch in snapshot.clusters {
+                precondition(branch.children.map(\.id) == children[branch.id, default: []].map(\.id), "child order", file: file, line: line)
+            }
+            let expectedDomains = Set(to.map(\.domain)).sorted()
+            precondition(snapshot.domains == expectedDomains, "domains", file: file, line: line)
+            for chip in expectedDomains.prefix(2) {
+                let matches = expectedRoots.filter { root in
+                    root.domain == chip || children[root.id, default: []].contains { $0.domain == chip }
+                }
+                precondition(snapshot.clusters(filter: .domain, chip: chip, activeRootID: nil).map(\.id) == matches.map(\.id),
+                             "filtered roots", file: file, line: line)
+            }
+        }
+
+        compare(fixture)
+        let initial = store.tabListSnapshot()
+        store.bookmarks = []
+        store.adBlockMode = .heavy
+        precondition(signal.revision == revision && store.tabListSnapshot() === initial)
+
+        let leaf = fixture[1]
+        store.selectTab(leaf.id)
+        precondition(signal.revision == revision + 1 && store.tabListSnapshot() === initial)
+        revision = signal.revision
+        store.selectTab(leaf.id)
+        precondition(signal.revision == revision)
+
+        // Multiple updates invalidate searchable/display data but keep the ordering topology.
+        for index in [1, 33, size - 1] {
+            let old = fixture[index]
+            let replacement = "https://fresh.example/test/\(index)"
+            precondition(store.updateMetadata(tabID: old.id, url: replacement, title: "Unique title \(index)"))
+            fixture[index].urlString = replacement
+            fixture[index].title = "Unique title \(index)"
+        }
+        precondition(signal.revision == revision + 3)
+        let changed = store.tabListSnapshot()
+        precondition(changed.layout === initial.layout)
+        precondition(changed.search("Unique title").count == 3 && initial.search("Unique title").isEmpty)
+        precondition(changed.domains.contains("fresh.example") && !initial.domains.contains("fresh.example"))
+        compare(fixture)
+
+        revision = signal.revision
+        _ = store.requestTabClose(leaf.id, staged: true)
+        precondition(signal.revision == revision + 1)
+        let staged = store.tabListSnapshot()
+        precondition(staged.layout !== changed.layout)
+        compare(fixture.filter { $0.id != leaf.id })
+        precondition(staged.search("Unique title").count == 2)
+
+        revision = signal.revision
+        precondition(store.updateMetadata(tabID: leaf.id, url: fixture[1].urlString, title: "Hidden edit"))
+        fixture[1].title = "Hidden edit"
+        precondition(signal.revision == revision && store.tabListSnapshot() === staged)
+        store.undoPendingTabClose()
+        precondition(signal.revision == revision + 1 && store.tabListSnapshot().search("Hidden edit").only?.id == leaf.id)
+
+        let parent = fixture[0]
+        let confirmation = store.requestTabClose(parent.id, staged: true)!
+        revision = signal.revision
+        precondition(store.confirmTabClose(confirmation, choice: .promote))
+        precondition(signal.revision == revision + 1)
+        let promoted = store.tabListSnapshot()
+        let promotedRoot = promoted.rootID(for: leaf.id)!
+        precondition(promotedRoot != parent.id && promoted.childCount(for: promotedRoot) == 78)
+        precondition(store.tabListActiveRootID(in: promoted) == promotedRoot)
+        revision = signal.revision
+        store.commitPendingTabCloses()
+        precondition(signal.revision == revision + 1 && store.tabListSnapshot().childCount(for: promotedRoot) == 78)
+
+        revision = signal.revision
+        _ = store.requestTabClose(fixture[203].id, staged: true)
+        precondition(signal.revision == revision + 1)
+        store.finishTabClosesAndFlush()
+        let reopened = BrowserStore(documents: directory)
+        precondition(reopened.tabs == store.tabs && reopened.activeTabID == store.activeTabID)
+        precondition(reopened.tabListSnapshot().clusters.map(\.id) == store.tabListSnapshot().clusters.map(\.id))
+
+        if size == 1_400 {
+            let before = store.tabs
+            let imported = (0..<500).map { "https://imports.example/item/\($0)" }.joined(separator: "\n")
+            revision = signal.revision
+            precondition(store.importURLsFromText(imported) == 500)
+            precondition(signal.revision == revision + 1 && store.tabs.starts(with: before))
+            precondition(store.tabListSnapshot().search("imports.example").count == 500)
+            compare(store.tabs)
+            store.flushSaveState()
+            precondition(BrowserStore(documents: directory).tabs == store.tabs)
+        }
+        #if canImport(Combine)
+        precondition(UInt64(notifications) == signal.revision - firstRevision)
+        #endif
     }
 
     private static func benchmarkDiagnostics(in directory: URL) throws {

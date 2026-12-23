@@ -355,47 +355,83 @@ final class TabListSnapshot {
         var id: UUID { root.id }
     }
 
-    let clusters: [Cluster]
-    let groups: [String]
-    let domains: [String]
-    let count: Int
-    private let tabs: [BrowserTab]
-    private let tabsByRecency: [BrowserTab]
-    private let domainByID: [UUID: String]
-    private let childrenByRoot: [UUID: [BrowserTab]]
-    private let rootsByID: [UUID: UUID]
-    private var lastFilter: (section: TabFilterSection, chip: String, root: UUID?, clusters: [Cluster])?
-    private var recentSearches: [(query: String, tabs: [BrowserTab])] = []
-
-    private let diagnostics: Diagnostics
-
-    init(tabs: [BrowserTab], groups: [String], domainByID: [UUID: String], diagnostics: Diagnostics = .shared) {
-        self.diagnostics = diagnostics
-        self.tabs = tabs
-        self.groups = groups
-        self.domainByID = domainByID
-        count = tabs.count
-        domains = Set(tabs.lazy.filter { !$0.isHome }.compactMap { domainByID[$0.id] }).sorted()
-        tabsByRecency = tabs.sorted { $0.createdAt > $1.createdAt }
-        let ids = Set(tabs.map(\.id))
-        var children: [UUID: [BrowserTab]] = [:]
-        for tab in tabsByRecency {
-            if let parent = tab.groupRootID, ids.contains(parent) {
-                children[parent, default: []].append(tab)
-            }
+    /// Indices refer to the projected array in existing storage order. Neither row metadata
+    /// nor a filter choice affects this layout. A snapshot always owns its current tab values.
+    final class Layout {
+        struct Branch {
+            let root: Int
+            let children: [Int]
+            let latestAt: Date
         }
-        childrenByRoot = children
-        rootsByID = Dictionary(tabs.map { ($0.id, $0.groupRootID ?? $0.id) }, uniquingKeysWith: { first, _ in first })
-        clusters = tabs.compactMap { tab -> Cluster? in
-            if let parent = tab.groupRootID, ids.contains(parent) { return nil }
-            let branch = children[tab.id, default: []]
-            return Cluster(root: tab, children: branch, latestAt: max(tab.createdAt, branch.first?.createdAt ?? tab.createdAt))
-        }.sorted { $0.latestAt > $1.latestAt }
+
+        let byRecency: [Int]
+        let branches: [Branch]
+        let childrenByRoot: [UUID: [Int]]
+        let rootsByID: [UUID: UUID]
+
+        init(tabs: [BrowserTab], byRecency: [Int], diagnostics: Diagnostics) {
+            diagnostics.quantity(.listLayoutItems, UInt64(tabs.count))
+            self.byRecency = byRecency
+            let ids = Set(tabs.map(\.id))
+            var children: [UUID: [Int]] = [:]
+            for index in byRecency {
+                if let parent = tabs[index].groupRootID, ids.contains(parent) {
+                    children[parent, default: []].append(index)
+                }
+            }
+            childrenByRoot = children
+            rootsByID = Dictionary(tabs.map { ($0.id, $0.groupRootID ?? $0.id) }, uniquingKeysWith: { first, _ in first })
+            branches = tabs.indices.compactMap { index -> Branch? in
+                let tab = tabs[index]
+                if let parent = tab.groupRootID, ids.contains(parent) { return nil }
+                let branch = children[tab.id, default: []]
+                return Branch(root: index, children: branch,
+                              latestAt: max(tab.createdAt, branch.first.map { tabs[$0].createdAt } ?? tab.createdAt))
+            }.sorted { $0.latestAt > $1.latestAt }
+        }
     }
 
-    func childCount(for id: UUID) -> Int { childrenByRoot[id]?.count ?? 0 }
+    let layout: Layout
+    var count: Int { tabs.count }
+    private let tabs: [BrowserTab]
+    private let domainByID: [UUID: String]
+    private var lastFilter: (section: TabFilterSection, chip: String, root: UUID?, clusters: [Cluster])?
+    private var recentSearches: [(query: String, tabs: [BrowserTab])] = []
+    private let diagnostics: Diagnostics
+
+    private(set) lazy var clusters: [Cluster] = {
+        let metric = diagnostics.begin()
+        defer { diagnostics.end(.listRowsBuild, metric) }
+        return layout.branches.map {
+            Cluster(root: tabs[$0.root], children: $0.children.map { tabs[$0] }, latestAt: $0.latestAt)
+        }
+    }()
+    private(set) lazy var groups: [String] = {
+        let metric = diagnostics.begin()
+        defer { diagnostics.end(.listOptionsBuild, metric) }
+        var seen: Set<String> = []
+        return tabs.compactMap { tab in
+            guard let group = tab.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !group.isEmpty, seen.insert(group.lowercased()).inserted else { return nil }
+            return group
+        }
+    }()
+    private(set) lazy var domains: [String] = {
+        let metric = diagnostics.begin()
+        defer { diagnostics.end(.listOptionsBuild, metric) }
+        return Set(tabs.lazy.filter { !$0.isHome }.compactMap { self.domainByID[$0.id] }).sorted()
+    }()
+
+    init(tabs: [BrowserTab], layout: Layout, domainByID: [UUID: String], diagnostics: Diagnostics) {
+        self.diagnostics = diagnostics
+        self.tabs = tabs
+        self.layout = layout
+        self.domainByID = domainByID
+    }
+
+    func childCount(for id: UUID) -> Int { layout.childrenByRoot[id]?.count ?? 0 }
     func domain(for tab: BrowserTab) -> String { domainByID[tab.id] ?? tab.domain }
-    func rootID(for id: UUID) -> UUID? { rootsByID[id] }
+    func rootID(for id: UUID) -> UUID? { layout.rootsByID[id] }
 
     func exportGroupURLs(rootID: UUID) -> String {
         tabs.filter { !$0.isHome && ($0.id == rootID || $0.groupRootID == rootID) }
@@ -435,10 +471,12 @@ final class TabListSnapshot {
         diagnostics.count(.searchMiss)
         let timing = diagnostics.begin()
         defer { diagnostics.end(.searchBuild, timing) }
-        let matches = tabsByRecency.filter {
-            $0.title.localizedCaseInsensitiveContains(query) ||
-            $0.urlString.localizedCaseInsensitiveContains(query) ||
-            ($0.groupTag?.localizedCaseInsensitiveContains(query) == true)
+        let matches = layout.byRecency.compactMap { index -> BrowserTab? in
+            let tab = tabs[index]
+            if tab.title.localizedCaseInsensitiveContains(query) ||
+                tab.urlString.localizedCaseInsensitiveContains(query) ||
+                tab.groupTag?.localizedCaseInsensitiveContains(query) == true { return tab }
+            return nil
         }
         recentSearches.append((query, matches))
         if recentSearches.count > 4 { recentSearches.removeFirst() }
@@ -488,6 +526,13 @@ private struct TabURLIndex {
     }
 }
 
+/// A revision signal only. BrowserStore remains the source of truth for every sheet read.
+final class TabListChanges: ObservableObject {
+    @Published private(set) var revision: UInt64 = 0
+
+    fileprivate func publish() { revision &+= 1 }
+}
+
 final class BrowserStore: ObservableObject {
     private let diagnostics: Diagnostics
     private var newChildIDs: Set<UUID> = []
@@ -501,7 +546,10 @@ final class BrowserStore: ObservableObject {
         return parent
     }
 
-    @Published private(set) var pendingDeletedIDs: Set<UUID> = []
+    private(set) var pendingDeletedIDs: Set<UUID> = []
+    let tabListChanges = TabListChanges()
+    private var listMutationDepth = 0
+    private var listChanged = false
     private var pendingTabCloses: [PendingTabClose] = [] { didSet { markStateDirty(urgent: true) } }
 
     @Published private(set) var tabs: [BrowserTab] = [] { didSet { markStateDirty() } }
@@ -509,12 +557,17 @@ final class BrowserStore: ObservableObject {
     private var childrenByRoot: [UUID: [UUID]] = [:]
     private var urlIndex = TabURLIndex()
     private var cachedTabList: TabListSnapshot?
+    private var cachedTabListLayout: TabListSnapshot.Layout?
+    private var cachedTabRecency: [Int]?
+    private var cachedTabDomains: [UUID: String]?
     private var cachedClosePlan: TabClosePlan?
     private var isReplacingSelection = false
 
     @Published private(set) var activeTabID: UUID? {
         didSet {
-            guard !isLoadingState, !isReplacingSelection, oldValue != activeTabID else { return }
+            guard oldValue != activeTabID else { return }
+            defer { didChangeTabList() }
+            guard !isLoadingState, !isReplacingSelection else { return }
             if let id = activeTabID, let index = positions[id] {
                 tabs[index].lastAccessedAt = Date()
             }
@@ -527,7 +580,7 @@ final class BrowserStore: ObservableObject {
         guard let id, positions[id] != nil, !pendingDeletedIDs.contains(id) else { return false }
         let metric = diagnostics.begin()
         defer { diagnostics.end(.tabSelect, metric) }
-        activeTabID = id
+        if activeTabID != id { activeTabID = id }
         return true
     }
 
@@ -542,6 +595,8 @@ final class BrowserStore: ObservableObject {
     }
 
     func replaceTabs(_ updated: [BrowserTab]) {
+        listMutationDepth += 1
+        defer { finishTabListUpdate() }
         let timing = diagnostics.begin()
         defer { diagnostics.end(.indexBuild, timing) }
         var positions: [UUID: Int] = [:]
@@ -557,6 +612,8 @@ final class BrowserStore: ObservableObject {
         self.positions = positions
         childrenByRoot = children
         urlIndex = urls
+        cachedTabRecency = nil
+        cachedTabDomains = nil
         refreshPendingCloseProjection()
         if !isReplacingSelection, !isLoadingState, activeTabID.flatMap(tab(withID:)) == nil {
             activeTabID = updated.first?.id
@@ -565,6 +622,8 @@ final class BrowserStore: ObservableObject {
     }
 
     private func replaceTabs(_ updated: [BrowserTab], selecting selected: UUID?) {
+        listMutationDepth += 1
+        defer { finishTabListUpdate() }
         var updated = updated
         if selected != activeTabID, let index = updated.firstIndex(where: { $0.id == selected }) {
             updated[index].lastAccessedAt = Date()
@@ -584,11 +643,20 @@ final class BrowserStore: ObservableObject {
             replaceTabs(updated)
         } else {
             tabs[index] = tab
+            let oldDuplicateCount = duplicateTabCount
             if previous.urlString != tab.urlString {
+                let entry = TabURLIndex.Entry(tab)
+                if entry.domain != urlIndex.entries[tab.id]?.domain { cachedTabDomains = nil }
                 urlIndex.remove(tab.id)
-                urlIndex.insert(TabURLIndex.Entry(tab), id: tab.id)
+                urlIndex.insert(entry, id: tab.id)
             }
-            invalidateTabList(closePlan: previous.createdAt != tab.createdAt)
+            let reordered = previous.createdAt != tab.createdAt
+            if reordered { cachedTabRecency = nil }
+            if reordered || !pendingDeletedIDs.contains(tab.id) {
+                invalidateTabList(closePlan: reordered)
+            } else if oldDuplicateCount != duplicateTabCount {
+                didChangeTabList()
+            }
         }
     }
 
@@ -605,8 +673,30 @@ final class BrowserStore: ObservableObject {
     private func invalidateTabList(closePlan: Bool = false) {
         if cachedTabList != nil { diagnostics.quantity(.listInvalidated, closePlan ? 1 : 0) }
         cachedTabList = nil
-        if closePlan { cachedClosePlan = nil }
+        if closePlan {
+            cachedClosePlan = nil
+            cachedTabListLayout = nil
+        }
+        didChangeTabList()
     }
+
+    private func didChangeTabList() {
+        listChanged = true
+        publishTabListIfNeeded()
+    }
+
+    private func finishTabListUpdate() {
+        listMutationDepth -= 1
+        publishTabListIfNeeded()
+    }
+
+    private func publishTabListIfNeeded() {
+        guard listMutationDepth == 0, listChanged else { return }
+        listChanged = false
+        diagnostics.count(.listPublication)
+        tabListChanges.publish()
+    }
+
     @Published private(set) var diagnosticsMode = DiagnosticsMode(rawValue:
         UserDefaults.standard.string(forKey: "minicc_diagnostics_mode") ?? "") == .light ? .light : DiagnosticsMode.off
     func setDiagnosticsMode(_ mode: DiagnosticsMode) {
@@ -783,19 +873,6 @@ final class BrowserStore: ObservableObject {
     }
 
     /// Các nhóm thẻ đang thực sự có ít nhất 1 tab mở.
-    private func activeTabGroups(in tabs: [BrowserTab]) -> [String] {
-        var result: [String] = []
-        var seen = Set<String>()
-        for tab in tabs {
-            if let g = tab.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !g.isEmpty,
-               seen.insert(g.lowercased()).inserted {
-                result.append(g)
-            }
-        }
-        return result
-    }
-
     func assignGroup(_ name: String?, to tabID: UUID) {
         guard let index = positions[tabID] else { return }
         let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1099,6 +1176,8 @@ final class BrowserStore: ObservableObject {
     }
 
     private func refreshPendingCloseProjection() {
+        listMutationDepth += 1
+        defer { finishTabListUpdate() }
         invalidateTabList(closePlan: true)
         if !pendingTabCloses.isEmpty {
             let plan = pendingClosePlan()
@@ -1172,6 +1251,8 @@ final class BrowserStore: ObservableObject {
 
     func commitPendingTabCloses() {
         guard !pendingTabCloses.isEmpty else { return }
+        listMutationDepth += 1
+        defer { finishTabListUpdate() }
         let metric = diagnostics.begin()
         defer { diagnostics.end(.tabCommit, metric) }
         let plan = pendingClosePlan()
@@ -1212,9 +1293,10 @@ final class BrowserStore: ObservableObject {
         if let entry = entries.last { showCheckedToast(for: entry) }
     }
 
-    var tabListActiveRootID: UUID? {
+    var tabListActiveRootID: UUID? { tabListActiveRootID(in: tabListSnapshot()) }
+
+    func tabListActiveRootID(in snapshot: TabListSnapshot) -> UUID? {
         guard var id = activeTabID else { return nil }
-        let snapshot = tabListSnapshot()
         if !pendingTabCloses.isEmpty {
             let plan = pendingClosePlan()
             while let promoted = plan.promotedByRoot[id] { id = promoted }
@@ -1233,13 +1315,43 @@ final class BrowserStore: ObservableObject {
         diagnostics.count(.listMiss)
         let timing = diagnostics.begin()
         defer { diagnostics.end(.listBuild, timing) }
-        let visible: [BrowserTab]
-        if pendingTabCloses.isEmpty {
-            visible = tabs
-        } else {
-            visible = tabs.compactMap(pendingClosePlan().project)
+        var visible = tabs
+        let plan = pendingTabCloses.isEmpty ? nil : pendingClosePlan()
+        var positionsInProjection: [Int]?
+        if let plan {
+            if cachedTabListLayout == nil {
+                var indices = Array(repeating: -1, count: tabs.count)
+                visible = []
+                visible.reserveCapacity(tabs.count - plan.closing.count)
+                for index in tabs.indices {
+                    guard let tab = plan.project(tabs[index]) else { continue }
+                    indices[index] = visible.count
+                    visible.append(tab)
+                }
+                positionsInProjection = indices
+            } else {
+                visible = tabs.compactMap(plan.project)
+            }
         }
-        let snapshot = TabListSnapshot(tabs: visible, groups: activeTabGroups(in: visible), domainByID: urlIndex.entries.mapValues(\.domain), diagnostics: diagnostics)
+        let layout: TabListSnapshot.Layout
+        if let cachedTabListLayout {
+            layout = cachedTabListLayout
+        } else {
+            let rawOrder: [Int]
+            if let cachedTabRecency { rawOrder = cachedTabRecency }
+            else {
+                rawOrder = tabs.indices.sorted { tabs[$0].createdAt > tabs[$1].createdAt }
+                cachedTabRecency = rawOrder
+            }
+            let projectedOrder = positionsInProjection.map { indices in
+                rawOrder.compactMap { indices[$0] >= 0 ? indices[$0] : nil }
+            } ?? rawOrder
+            layout = TabListSnapshot.Layout(tabs: visible, byRecency: projectedOrder, diagnostics: diagnostics)
+            cachedTabListLayout = layout
+        }
+        let domains = cachedTabDomains ?? urlIndex.entries.mapValues(\.domain)
+        cachedTabDomains = domains
+        let snapshot = TabListSnapshot(tabs: visible, layout: layout, domainByID: domains, diagnostics: diagnostics)
         cachedTabList = snapshot
         return snapshot
     }
@@ -1920,6 +2032,8 @@ final class BrowserStore: ObservableObject {
     }
 
     private func loadState() {
+        listMutationDepth += 1
+        defer { finishTabListUpdate() }
         let timing = diagnostics.begin(operation: true)
         defer { diagnostics.end(.stateRestore, timing) }
         do {
