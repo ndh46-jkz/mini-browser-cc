@@ -37,13 +37,15 @@ final class Diagnostics {
     static let shared = Diagnostics(file: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
         .first?.appendingPathComponent("MiniCC-Diagnostics.txt"))
 
-    private let queue = DispatchQueue(label: "local.minibrowser.cc.diagnostics", qos: .background)
     private let lock = NSLock()
     private let file: URL?
     private let maxFileBytes = 256 * 1024
     private let maxSamples = 256
     private let batchDelay: TimeInterval
     private let traceLimit: UInt64
+    private let now: () -> UInt64
+    // The scheduler must enqueue work without running it inline under the producer lock.
+    private let scheduleBatch: (TimeInterval, @escaping () -> Void) -> Void
 
     private var mode: DiagnosticsMode = .off
     private var generation = 0
@@ -53,10 +55,21 @@ final class Diagnostics {
     private var dropped = 0
     private var batchScheduled = false
 
-    init(file: URL?, batchDelay: TimeInterval = 5, traceDuration: TimeInterval = Diagnostics.traceDuration) {
+    init(file: URL?, batchDelay: TimeInterval = 5, traceDuration: TimeInterval = Diagnostics.traceDuration,
+         now: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+         scheduleBatch: ((TimeInterval, @escaping () -> Void) -> Void)? = nil) {
         self.file = file
         self.batchDelay = batchDelay
+        self.now = now
         traceLimit = UInt64(traceDuration * 1_000_000_000)
+        if let scheduleBatch {
+            self.scheduleBatch = scheduleBatch
+        } else {
+            let queue = DispatchQueue(label: "local.minibrowser.cc.diagnostics", qos: .background)
+            self.scheduleBatch = { delay, work in
+                queue.asyncAfter(deadline: .now() + delay, execute: DispatchWorkItem(block: work))
+            }
+        }
     }
 
     func setMode(_ newMode: DiagnosticsMode) {
@@ -65,7 +78,7 @@ final class Diagnostics {
         guard mode != newMode else { return }
         mode = newMode
         generation += 1
-        sessionStart = newMode == .off ? 0 : DispatchTime.now().uptimeNanoseconds
+        sessionStart = newMode == .off ? 0 : now()
         if newMode == .off {
             summaries = Array(repeating: Summary(), count: Event.allCases.count)
             samples.removeAll(keepingCapacity: true)
@@ -77,7 +90,7 @@ final class Diagnostics {
         lock.lock()
         defer { lock.unlock() }
         guard mode != .off else { return nil }
-        let now = DispatchTime.now().uptimeNanoseconds
+        let now = now()
         guard mode != .trace || now - sessionStart < traceLimit else { return nil }
         return Timing(start: now, generation: generation)
     }
@@ -95,7 +108,7 @@ final class Diagnostics {
         lock.lock()
         defer { lock.unlock() }
         guard mode != .off, let file, (timing?.generation ?? generation) == generation else { return }
-        let now = mode == .trace || timing != nil ? DispatchTime.now().uptimeNanoseconds : 0
+        let now = mode == .trace || timing != nil ? now() : 0
         let duration = timing.map { now - $0.start } ?? 0
         if mode == .trace {
             guard now - sessionStart < traceLimit else { return }
@@ -112,7 +125,7 @@ final class Diagnostics {
         }
         if !batchScheduled {
             batchScheduled = true
-            queue.asyncAfter(deadline: .now() + batchDelay) { [weak self] in self?.flush(to: file) }
+            scheduleBatch(batchDelay) { [weak self] in self?.flush(to: file) }
         }
     }
 
