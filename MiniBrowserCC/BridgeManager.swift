@@ -239,8 +239,16 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
               let body = message.body as? [String: Any],
               let reqID = body["id"] as? String, reqID.utf8.count <= 1024,
               let action = body["action"] as? String, action.utf8.count <= 32 else { return }
+        let operation = Diagnostics.shared.begin(operation: true)
+        let dispatch = Diagnostics.shared.begin(in: operation)
+        defer {
+            Diagnostics.shared.end(.bridgeDispatch, dispatch)
+            Diagnostics.shared.quantity(.bridgePending, UInt64(Self.activeAIRequests + Self.pendingFileRequests))
+        }
         let payload = (body["payload"] as? [String: Any]) ?? [:]
         handle(action, payload: payload) { [weak self] ok, data, error in
+            Diagnostics.shared.end(.bridgeAsync, operation)
+            if !ok { Diagnostics.shared.point(.bridgeFailure, in: operation) }
             self?.sendCallback(id: reqID, ok: ok, data: data, error: error, for: document)
         }
     }

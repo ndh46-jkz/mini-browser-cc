@@ -26,9 +26,7 @@ struct WebViewHost: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIView, context: Context) {
         let mounted = pool.mountedWebView(for: tab.id)
-        if mounted?.superview !== uiView || controller.webView !== mounted || controller.activeTabID != tab.id {
-            mountWebView(into: uiView)
-        } else {
+        if let mounted, mounted.superview === uiView, controller.webView === mounted, controller.activeTabID == tab.id {
             pool.updateCallbacksIfMounted(
                 tab: tab,
                 onPageChange: onPageChange,
@@ -38,10 +36,10 @@ struct WebViewHost: UIViewRepresentable {
                 onShareFile: onShareFile,
                 onBlockPopup: onBlockPopup
             )
-            if controller.currentMode != adBlockMode {
-                pool.setAppliedMode(tabID: tab.id, mode: adBlockMode)
-                controller.applyAdBlock(mode: adBlockMode)
-            }
+            controller.attachIfNeeded(webView: mounted, tabID: tab.id, mode: adBlockMode)
+            pool.updateAdBlock(tabID: tab.id, mode: adBlockMode)
+        } else {
+            mountWebView(into: uiView)
         }
     }
 

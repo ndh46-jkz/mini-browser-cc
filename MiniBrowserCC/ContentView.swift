@@ -52,6 +52,11 @@ struct ContentView: View {
     @State private var focusHomeSearch = false
     @State private var focusBottomURL = false
     @State private var showTabs = false
+    @State private var tabsSheetTiming = SheetTiming()
+
+    private final class SheetTiming {
+        var start: Diagnostics.Timing?
+    }
     @State private var closeConfirmation: TabCloseConfirmation?
     @State private var showSettings = false
     @State private var showBasecore = false
@@ -280,14 +285,16 @@ struct ContentView: View {
                                         addressText = newURL
                                     }
                                 },
-                                onOpenInGroup: { srcTab, urlStr, activate in
-                                    store.openChildTab(urlString: urlStr, from: srcTab, activate: activate, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
+                                onOpenInGroup: { [weak store, weak pool = webPool] srcTab, urlStr, activate in
+                                    guard let pool else { return }
+                                    store?.openChildTab(urlString: urlStr, from: srcTab, activate: activate, liveTabIDs: pool.liveTabIDs, activePiPTabID: pool.activePiPTabID)
                                 },
-                                onOpenOutside: { urlStr, activate in
-                                    store.openNewTab(urlString: urlStr, title: "Đang tải…", activate: activate, groupRootID: nil, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
+                                onOpenOutside: { [weak store, weak pool = webPool] urlStr, activate in
+                                    guard let pool else { return }
+                                    store?.openNewTab(urlString: urlStr, title: "Đang tải…", activate: activate, groupRootID: nil, liveTabIDs: pool.liveTabIDs, activePiPTabID: pool.activePiPTabID)
                                 },
-                                onOpenDuplicate: { srcTab, urlStr in
-                                    store.openChildTab(urlString: urlStr, from: srcTab, activate: true, bypassDedup: true)
+                                onOpenDuplicate: { [weak store] srcTab, urlStr in
+                                    store?.openChildTab(urlString: urlStr, from: srcTab, activate: true, bypassDedup: true)
                                 },
                                 onShareFile: { fileURL in
                                     shareFileURL = fileURL
@@ -451,8 +458,7 @@ struct ContentView: View {
                         .font(.subheadline.weight(.medium))
                     Spacer(minLength: 4)
                     Button("Chuyển tới") {
-                        store.activeTabID = opened.tabID
-                        store.dismissOpenedToast()
+                        store.selectOpenedToast(opened)
                     }
                     .font(.subheadline.bold())
                     .foregroundColor(.blue)
@@ -542,8 +548,8 @@ struct ContentView: View {
                 store?.activeTabID == id && store?.activeTab?.isHome == false
             }
             addressText = store.activeTab?.urlString ?? URLNormalizer.homeURL
-            store.onTabClosed = { closedID in
-                webPool.remove(tabID: closedID)
+            store.onTabClosed = { [weak pool = webPool] closedID in
+                pool?.remove(tabID: closedID)
             }
             webPool.onPiPDiagnostic = { msg in
                 showQuickNotice(msg)
@@ -560,6 +566,7 @@ struct ContentView: View {
                 let last = webController.video.snapshot
                 webController.video.update(.init(playing: playing, waiting: waiting, buffered: buffered,
                                                  host: host.isEmpty ? last.host : host))
+                Diagnostics.shared.configure([.video: playing ? 1 : 0])
                 networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: playing)
             }
             networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: webController.video.snapshot.playing)
@@ -570,6 +577,7 @@ struct ContentView: View {
             addressText = currentLiveURL()
             URLTextField.dismissKeyboard()
             if store.activeTab?.isHome != false { webController.detach() }
+            Diagnostics.shared.configure([.video: 0])
             networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: false)
             clearBlockedPopups()
         }
@@ -580,10 +588,13 @@ struct ContentView: View {
             }
         }
         .tabCloseDialog($closeConfirmation, store: store) { choice in
-            if choice == .promote { showTabs = true }
+            if choice == .promote { openTabsSheet() }
         }
-        .onChange(of: store.autoPiPOnFullscreen) { enabled in
-            webPool.syncAutoPiP(enabled: enabled)
+        .onChange(of: store.autoPiPOnFullscreen) { _ in
+            webPool.syncMediaPreferences(for: store)
+        }
+        .onChange(of: store.pipSpeed2x) { _ in
+            webPool.syncMediaPreferences(for: store)
         }
         .onChange(of: store.networkOverlayMode) { mode in
             networkMonitor.update(mode: mode, isVideoPlaying: webController.video.snapshot.playing)
@@ -607,8 +618,16 @@ struct ContentView: View {
                 }
             }
         }
-        .sheet(isPresented: $showTabs, onDismiss: { store.finishTabClosesAndFlush() }) {
-            TabsSheet(store: store, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
+        .sheet(isPresented: $showTabs, onDismiss: {
+            Diagnostics.shared.count(.tabsSheetClose)
+            Diagnostics.shared.configure([.tabSheet: 0, .searchActive: 0])
+            store.finishTabClosesAndSave()
+        }) {
+            TabsSheet(store: store, webPool: webPool)
+                .onAppear {
+                    Diagnostics.shared.end(.tabsSheet, tabsSheetTiming.start)
+                    tabsSheetTiming.start = nil
+                }
         }
         .sheet(isPresented: $showSettings) {
             SettingsSheet(store: store, onTriggerPiP: {
@@ -641,6 +660,9 @@ struct ContentView: View {
         .onAppear {
             webController.onAuthPopup = { popupWV in
                 authPopupWebView = popupWV
+            }
+            webController.onAuthPopupClosed = { popup in
+                if authPopupWebView === popup { authPopupWebView = nil }
             }
         }
         .sheet(isPresented: $showURLStatusSheet) {
@@ -712,22 +734,22 @@ struct ContentView: View {
             if tab.isHome, let parentRootID = tab.groupRootID, !currentHasChildren, !currentHasGroup {
                 let blankID = tab.id
                 if let adopted = store.adoptStandaloneTab(existing, into: parentRootID) {
-                    store.activeTabID = adopted.id
+                    store.selectTab(adopted.id)
                     store.closeTransientTab(blankID)
                     store.showDuplicateToast(for: adopted, customMessage: "Đã đưa vào nhóm", isAdoption: true, canUndo: true)
                     return
                 }
-                store.activeTabID = existing.id
+                store.selectTab(existing.id)
                 store.closeTransientTab(blankID)
                 store.showDuplicateToast(for: existing)
                 return
             }
             if tab.isHomeFromHold == true && !currentHasChildren && !currentHasGroup {
                 let holdID = tab.id
-                store.activeTabID = existing.id
+                store.selectTab(existing.id)
                 store.closeTransientTab(holdID)
             } else {
-                store.activeTabID = existing.id
+                store.selectTab(existing.id)
             }
             store.showDuplicateToast(for: existing)
             return
@@ -765,6 +787,14 @@ struct ContentView: View {
         blockedPopupURLs = []
     }
 
+    private func openTabsSheet() {
+        let operation = Diagnostics.shared.begin(operation: true)
+        tabsSheetTiming.start = operation
+        Diagnostics.shared.point(.tabsToolbar, in: operation)
+        Diagnostics.shared.configure([.tabSheet: 1])
+        showTabs = true
+    }
+
     private func handleBackTap() {
         URLTextField.dismissKeyboard()
         guard let tab = store.activeTab else { return }
@@ -773,14 +803,13 @@ struct ContentView: View {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 let holdID = tab.id
                 if store.tab(withID: prevID) != nil {
-                    store.activeTabID = prevID
+                    store.selectTab(prevID)
                 }
                 store.closeTransientTab(holdID)
             } else if let parentID = store.smartBackParent(for: tab) {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                store.activeTabID = parentID
+                store.selectTab(parentID)
                 if store.isNewChild(tab.id) && tab.wasAdopted != true { store.closeTransientTab(tab.id) }
-                store.saveState()
             }
             return
         }
@@ -790,9 +819,8 @@ struct ContentView: View {
         } else if !view.isLoading, let parentID = store.smartBackParent(for: tab) {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             let mayClose = tab.wasAdopted != true && webPool.isAtInitialChildItem(for: tab.id)
-            store.activeTabID = parentID
+            store.selectTab(parentID)
             if mayClose { store.closeTransientTab(tab.id) }
-            store.saveState()
         }
     }
 
@@ -934,7 +962,7 @@ struct ContentView: View {
                 label: "Tab (\(tabCount))",
                 onTap: {
                     URLTextField.dismissKeyboard()
-                    showTabs = true
+                    openTabsSheet()
                 },
                 onLongPress: {
                     guard !activeTabIsHome, let current = store.activeTab else { return }

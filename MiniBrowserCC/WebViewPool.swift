@@ -12,9 +12,17 @@ final class WebViewPool: ObservableObject {
     private var pipHandlers: [UUID: PiPMessageHandler] = [:]
     private var coordinators: [UUID: TabWebCoordinator] = [:]
     private var lruOrder: [UUID] = []
+    private var initialLoads: [UUID: () -> Void] = [:]
+    private struct RuleRequest {
+        let mode: AdBlockMode
+        let id = UUID()
+    }
     private var appliedModes: [UUID: AdBlockMode] = [:]
+    private var ruleRequests: [UUID: RuleRequest] = [:]
+    private var failedModes: [UUID: AdBlockMode] = [:]
     private var videoFrames: [UUID: WKFrameInfo] = [:]
     private var lastDiagAt: [UUID: Date] = [:]
+    private var pipOwnership = PiPOwnership()
     @Published private(set) var activePiPTabID: UUID? = nil
     @Published private(set) var extensionTrustRequests: [UUID: ExtensionDocument] = [:]
 
@@ -43,7 +51,9 @@ final class WebViewPool: ObservableObject {
     func loadIfExists(tabID: UUID, urlString: String) {
         guard let wv = entries[tabID], let url = URL(string: urlString) else { return }
         touch(tabID)
-        wv.load(URLRequest(url: url))
+        // The initial callback reads the current store URL after rules are installed.
+        guard initialLoads[tabID] == nil else { return }
+        coordinators[tabID]?.load(URLRequest(url: url), in: wv)
     }
 
     func mountedWebView(for tabID: UUID) -> WKWebView? { entries[tabID] }
@@ -53,8 +63,49 @@ final class WebViewPool: ObservableObject {
         return coordinators[tabID]?.isAtInitialChildItem(view) == true
     }
 
-    func setAppliedMode(tabID: UUID, mode: AdBlockMode) {
-        appliedModes[tabID] = mode
+    func updateAdBlock(tabID: UUID, mode: AdBlockMode) {
+        guard entries[tabID] != nil, ruleRequests[tabID]?.mode != mode, failedModes[tabID] != mode else { return }
+        if ruleRequests[tabID] == nil, appliedModes[tabID] == mode {
+            failedModes[tabID] = nil
+            return
+        }
+        applyAdBlock(tabID: tabID, mode: mode, canRetry: true)
+    }
+
+    private func applyAdBlock(tabID: UUID, mode: AdBlockMode, canRetry: Bool) {
+        guard let view = entries[tabID] else { return }
+        let request = RuleRequest(mode: mode)
+        ruleRequests[tabID] = request
+        failedModes[tabID] = nil
+        let metric = Diagnostics.shared.begin(operation: true)
+        Diagnostics.shared.operationValue(.adBlockDesired, value: mode.diagnosticsLevel, unit: .count, operation: metric)
+        AdBlockManager.shared.apply(mode: mode, to: view.configuration.userContentController, metric: metric) { [weak self, weak view] complete in
+            Diagnostics.shared.end(.adBlockApply, metric)
+            guard let self, let view, self.entries[tabID] === view,
+                  self.ruleRequests[tabID]?.id == request.id else { return }
+            if complete {
+                self.appliedModes[tabID] = mode
+                Diagnostics.shared.operationValue(.adBlockApplied, value: mode.diagnosticsLevel, unit: .count, operation: metric)
+            } else {
+                self.failedModes[tabID] = mode
+                Diagnostics.shared.count(.adBlockFailure)
+            }
+            if let initial = self.initialLoads.removeValue(forKey: tabID) {
+                initial()
+            } else if complete, self.activePiPTabID != tabID,
+                      let controller = self.coordinators[tabID]?.selectedController(for: view),
+                      !controller.video.snapshot.playing {
+                view.reload()
+            }
+            if !complete, canRetry {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                    guard let self, self.ruleRequests[tabID]?.id == request.id else { return }
+                    self.applyAdBlock(tabID: tabID, mode: mode, canRetry: false)
+                }
+            } else {
+                self.ruleRequests[tabID] = nil
+            }
+        }
     }
 
     func webView(for tab: BrowserTab,
@@ -71,6 +122,7 @@ final class WebViewPool: ObservableObject {
         touch(tab.id)
 
         if let existing = entries[tab.id] {
+            Diagnostics.shared.count(.webViewHit)
             if let bridge = bridges[tab.id] {
                 bridge.store = store
                 bridge.webView = existing
@@ -87,15 +139,13 @@ final class WebViewPool: ObservableObject {
                 )
             }
             controller.attachIfNeeded(webView: existing, tabID: tab.id, mode: adBlockMode)
-            if appliedModes[tab.id] != adBlockMode && activePiPTabID != tab.id {
-                appliedModes[tab.id] = adBlockMode
-                AdBlockManager.shared.apply(mode: adBlockMode, to: existing.configuration.userContentController) { [weak existing] in
-                    existing?.reload()
-                }
-            }
+            updateAdBlock(tabID: tab.id, mode: adBlockMode)
+            coordinators[tab.id]?.restoreAfterTermination(existing)
             return existing
         }
 
+        let timing = Diagnostics.shared.begin()
+        defer { Diagnostics.shared.end(.webViewCreate, timing) }
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
@@ -122,20 +172,21 @@ final class WebViewPool: ObservableObject {
         }
         bridge.onShareFile = onShareFile
         config.userContentController.add(bridge, name: BridgeManager.handlerName)
-        let imgTrackerScript = WKUserScript(source: WebViewScripts.imgTrackerJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
+        let imgTrackerScript = WKUserScript(source: WebViewScripts.imgTrackerJS, injectionTime: .atDocumentStart,
+                                            forMainFrameOnly: false, in: TabWebCoordinator.imageWorld)
         config.userContentController.addUserScript(imgTrackerScript)
 
         // v0.2.17: Chèn CSS chặn cục bộ ngay từ .atDocumentStart để không thoáng hiện ~1s khi tải trang / F5
         if !store.blockedAdDomains.isEmpty || !store.blockedMediaPatterns.isEmpty {
-            let customRuleJS = store.buildCustomCosmeticScript()
+            let customRuleJS = store.customCosmeticScript()
             let customRuleScript = WKUserScript(source: customRuleJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)
             config.userContentController.addUserScript(customRuleScript)
         }
 
         // v0.2.9: Handler PiP riêng (không removeAllUserScripts để giữ imgTrackerScript; gỡ sạch ở remove(tabID:))
         let pipHandler = PiPMessageHandler(tabID: tab.id, pool: self, store: store)
-        config.userContentController.add(pipHandler, name: PiPMessageHandler.handlerName)
-        let autoPiPScript = WKUserScript(source: WebViewScripts.autoPiPJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
+        config.userContentController.add(pipHandler, contentWorld: PiPMessageHandler.world, name: PiPMessageHandler.handlerName)
+        let autoPiPScript = WKUserScript(source: WebViewScripts.autoPiPJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: PiPMessageHandler.world)
         config.userContentController.addUserScript(autoPiPScript)
 
         let wv = WKWebView(frame: .zero, configuration: config)
@@ -151,32 +202,35 @@ final class WebViewPool: ObservableObject {
             onShareFile: onShareFile,
             onBlockPopup: onBlockPopup
         )
+        config.userContentController.add(coord, contentWorld: TabWebCoordinator.imageWorld,
+                                         name: TabWebCoordinator.imageGestureHandler)
         wv.navigationDelegate = coord
         wv.uiDelegate = coord
         coord.attachObservers(to: wv)
         bridge.webView = wv
 
-        pipHandler.webView = wv
         entries[tab.id] = wv
+        Diagnostics.shared.quantity(.poolSize, UInt64(entries.count))
+        Diagnostics.shared.configure([.webViews: UInt64(entries.count)])
         bridges[tab.id] = bridge
         pipHandlers[tab.id] = pipHandler
         coordinators[tab.id] = coord
 
         evictIfNeeded(excluding: tab.id)
-        appliedModes[tab.id] = adBlockMode
         controller.attachIfNeeded(webView: wv, tabID: tab.id, mode: adBlockMode)
 
         let newChild = store.consumeNewChild(tab.id)
-        AdBlockManager.shared.apply(mode: adBlockMode, to: config.userContentController) { [weak self, weak wv, weak coord, weak store] in
+        initialLoads[tabID] = { [weak self, weak wv, weak coord, weak store] in
             guard let self, let wv, self.entries[tab.id] === wv, let store,
                   let current = store.tab(withID: tab.id), !current.isHome,
                   wv.url == nil, !wv.isLoading else { return }
             let resolved = URLNormalizer.coerceInputToURL(current.urlString, engine: searchEngine)
             if let url = URL(string: resolved) {
                 let navigation = wv.load(URLRequest(url: url))
-                if newChild { coord?.initialChildNavigation = navigation }
+                if newChild && current.urlString == tab.urlString { coord?.initialChildNavigation = navigation }
             }
         }
+        updateAdBlock(tabID: tabID, mode: adBlockMode)
         return wv
     }
 
@@ -201,8 +255,12 @@ final class WebViewPool: ObservableObject {
     }
 
     /// v0.2.16/v0.2.17: Áp ngay danh sách chặn cục bộ xuống mọi WKWebView đang sống và cập nhật script `.atDocumentStart` cho các lần tải/F5 sau.
+    private var lastSyncedCosmeticScript: String?
+
     func syncCustomBlockRules(for store: BrowserStore) {
-        let js = store.buildCustomCosmeticScript()
+        let js = store.customCosmeticScript()
+        guard lastSyncedCosmeticScript != js else { return }
+        lastSyncedCosmeticScript = js
         let hasRules = !store.blockedAdDomains.isEmpty || !store.blockedMediaPatterns.isEmpty
         for (_, wv) in entries {
             wv.evaluateJavaScript(js, completionHandler: nil)
@@ -219,12 +277,12 @@ final class WebViewPool: ObservableObject {
     }
 
         /// v0.2.10: Đồng bộ tức thời công tắc Auto-PiP xuống mọi WKWebView đang sống (cả main frame lẫn frame video gần nhất).
-    func syncAutoPiP(enabled: Bool) {
-        let js = "window.__miniccAutoPiP = \(enabled ? "true" : "false");"
+    func syncMediaPreferences(for store: BrowserStore) {
+        let js = PiPMessageHandler.preferences(store)
         for (tabID, wv) in entries {
-            wv.evaluateJavaScript(js, completionHandler: nil)
+            wv.evaluateJavaScript(js, in: nil, in: PiPMessageHandler.world, completionHandler: nil)
             if let frame = videoFrames[tabID] {
-                wv.evaluateJavaScript(js, in: frame, in: .page, completionHandler: nil)
+                wv.evaluateJavaScript(js, in: frame, in: PiPMessageHandler.world, completionHandler: nil)
             }
         }
     }
@@ -237,14 +295,30 @@ final class WebViewPool: ObservableObject {
 
     func clearNavigationState(for tabID: UUID) {
         videoFrames.removeValue(forKey: tabID)
-        setPiPActive(false, for: tabID)
+        pipOwnership.clear(tabID: tabID)
+        publishPiPOwner()
     }
 
-    func setPiPActive(_ active: Bool, for tabID: UUID) {
-        if active {
+    func navigationEpoch(for tabID: UUID) -> UUID? { coordinators[tabID]?.pageEpoch.value }
+
+    func beginPiPVerification() -> UInt64 { pipOwnership.beginVerification() }
+
+    func acceptPiPOwner(_ source: PiPSource, request: UInt64) {
+        pipOwnership.accept(source, request: request)
+        publishPiPOwner()
+    }
+
+    func leavePiP(_ source: PiPSource) {
+        pipOwnership.leave(source)
+        publishPiPOwner()
+    }
+
+    private func publishPiPOwner() {
+        let tabID = pipOwnership.source?.tabID
+        if activePiPTabID != tabID {
+            Diagnostics.shared.count(.pipOwnershipChange)
+            Diagnostics.shared.configure([.pip: tabID == nil ? 0 : 1])
             activePiPTabID = tabID
-        } else if activePiPTabID == tabID {
-            activePiPTabID = nil
         }
     }
 
@@ -259,20 +333,23 @@ final class WebViewPool: ObservableObject {
 
     /// v0.2.10: Nút bật PiP 1 chạm từ app — ưu tiên nhắm vào frame chứa video đang phát gần nhất (kể cả iframe).
     func triggerPiP(for tabID: UUID) {
+        Diagnostics.shared.count(.pipRequest)
         guard let wv = entries[tabID] else {
             onPiPDiagnostic?("Tab này chưa tải trang web")
             return
         }
         let js = "typeof window.__miniccTryPiP === 'function' ? window.__miniccTryPiP() : 'missing';"
+        let epoch = coordinators[tabID]?.pageEpoch.value
         if let frame = videoFrames[tabID] {
-            wv.evaluateJavaScript(js, in: frame, in: .page) { [weak self] result in
-                if case .failure = result {
-                    wv.evaluateJavaScript(js, completionHandler: nil)
-                    self?.emitDiagnostic("Đang thử bật PiP ở khung chính…", for: tabID)
+            wv.evaluateJavaScript(js, in: frame, in: PiPMessageHandler.world) { [weak self, weak wv] result in
+                if case .failure = result, let self, let wv, self.entries[tabID] === wv,
+                   self.coordinators[tabID]?.pageEpoch.value == epoch {
+                    wv.evaluateJavaScript(js, in: nil, in: PiPMessageHandler.world, completionHandler: nil)
+                    self.emitDiagnostic("Đang thử bật PiP ở khung chính…", for: tabID)
                 }
             }
         } else {
-            wv.evaluateJavaScript(js, completionHandler: nil)
+            wv.evaluateJavaScript(js, in: nil, in: PiPMessageHandler.world, completionHandler: nil)
         }
     }
 
@@ -290,9 +367,14 @@ final class WebViewPool: ObservableObject {
             self.extensionTrustRequests.removeValue(forKey: tabID)
         }
         if let wv = entries.removeValue(forKey: tabID) {
+            Diagnostics.shared.count(.webViewRemove)
+            Diagnostics.shared.quantity(.poolSize, UInt64(entries.count))
+            Diagnostics.shared.configure([.webViews: UInt64(entries.count)])
             wv.stopLoading()
             wv.configuration.userContentController.removeScriptMessageHandler(forName: BridgeManager.handlerName)
-            wv.configuration.userContentController.removeScriptMessageHandler(forName: PiPMessageHandler.handlerName)
+            wv.configuration.userContentController.removeScriptMessageHandler(forName: PiPMessageHandler.handlerName, contentWorld: PiPMessageHandler.world)
+            wv.configuration.userContentController.removeScriptMessageHandler(
+                forName: TabWebCoordinator.imageGestureHandler, contentWorld: TabWebCoordinator.imageWorld)
             wv.navigationDelegate = nil
             wv.uiDelegate = nil
             wv.removeFromSuperview()
@@ -300,11 +382,13 @@ final class WebViewPool: ObservableObject {
         pipHandlers.removeValue(forKey: tabID)
         coordinators.removeValue(forKey: tabID)
         appliedModes.removeValue(forKey: tabID)
+        ruleRequests.removeValue(forKey: tabID)
+        failedModes.removeValue(forKey: tabID)
         videoFrames.removeValue(forKey: tabID)
         lastDiagAt.removeValue(forKey: tabID)
-        if activePiPTabID == tabID {
-            activePiPTabID = nil
-        }
+        initialLoads.removeValue(forKey: tabID)
+        pipOwnership.clear(tabID: tabID)
+        publishPiPOwner()
     }
 
     private func touch(_ id: UUID) {
@@ -315,6 +399,7 @@ final class WebViewPool: ObservableObject {
     private func evictIfNeeded(excluding activeID: UUID) {
         while lruOrder.count > Self.maxLiveWebViews {
             guard let victim = lruOrder.first(where: { $0 != activeID && $0 != activePiPTabID }) else { break }
+            Diagnostics.shared.count(.webViewEvict)
             remove(tabID: victim)
         }
     }

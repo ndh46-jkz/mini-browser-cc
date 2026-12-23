@@ -44,6 +44,19 @@ struct SettingsSheet: View {
                         .foregroundColor(.secondary)
                 }
 
+                Section("Chẩn đoán hiệu năng") {
+                    Picker("Chế độ", selection: Binding(get: { store.diagnosticsMode },
+                                                        set: { store.setDiagnosticsMode($0) })) {
+                        ForEach(DiagnosticsMode.allCases, id: \.self) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text("LIGHT ghi thống kê tổng hợp. TRACE ghi chi tiết đến khi tắt. Sau khi khởi động lại ứng dụng, mode trở về LIGHT. Các tệp TXT chỉ lưu trong Documents/Diagnostics trên thiết bị.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+
                 Section("Chặn quảng cáo") {
                     Picker("Chế độ", selection: $store.adBlockMode) {
                         ForEach(AdBlockMode.allCases) { mode in
@@ -360,7 +373,6 @@ private struct CheckedListView: View {
                 }
                 .onDelete { offsets in
                     store.checkedEntries.remove(atOffsets: offsets)
-                    store.saveState()
                 }
             }
         }
