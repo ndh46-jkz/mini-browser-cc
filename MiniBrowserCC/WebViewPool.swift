@@ -77,7 +77,9 @@ final class WebViewPool: ObservableObject {
         let request = RuleRequest(mode: mode)
         ruleRequests[tabID] = request
         failedModes[tabID] = nil
+        let metric = Diagnostics.shared.begin()
         AdBlockManager.shared.apply(mode: mode, to: view.configuration.userContentController) { [weak self, weak view] complete in
+            Diagnostics.shared.end(.adBlockApply, metric)
             guard let self, let view, self.entries[tabID] === view,
                   self.ruleRequests[tabID]?.id == request.id else { return }
             if complete {
@@ -206,6 +208,7 @@ final class WebViewPool: ObservableObject {
         bridge.webView = wv
 
         entries[tab.id] = wv
+        Diagnostics.shared.quantity(.poolSize, UInt64(entries.count))
         bridges[tab.id] = bridge
         pipHandlers[tab.id] = pipHandler
         coordinators[tab.id] = coord
@@ -361,6 +364,7 @@ final class WebViewPool: ObservableObject {
         }
         if let wv = entries.removeValue(forKey: tabID) {
             Diagnostics.shared.count(.webViewRemove)
+            Diagnostics.shared.quantity(.poolSize, UInt64(entries.count))
             wv.stopLoading()
             wv.configuration.userContentController.removeScriptMessageHandler(forName: BridgeManager.handlerName)
             wv.configuration.userContentController.removeScriptMessageHandler(forName: PiPMessageHandler.handlerName, contentWorld: PiPMessageHandler.world)

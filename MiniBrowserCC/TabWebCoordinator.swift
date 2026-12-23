@@ -298,6 +298,30 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         webView.reload()
     }
 
+    private func captureNavigationTiming(_ view: WKWebView) {
+        guard let timing = navigationTiming, Diagnostics.shared.shouldTrace(timing) else { return }
+        let epoch = pageEpoch.value
+        // The isolated script returns only two numeric intervals. Zero/absent WebKit timestamps
+        // are unavailable (for example a response supplied without a network request).
+        let script = """
+        (() => {
+            const t = performance.getEntriesByType('navigation')[0];
+            if (!t || !(t.requestStart > 0 && t.responseStart >= t.requestStart)) return [];
+            return [t.responseStart - t.requestStart,
+                    t.responseEnd >= t.responseStart ? t.responseEnd - t.responseStart : -1];
+        })();
+        """
+        view.evaluateJavaScript(script, in: nil, in: .defaultClient) { [weak self, weak view] result in
+            guard let self, let view, self.observes(view), self.pageEpoch.value == epoch,
+                  case .success(let value) = result, let measurements = value as? [Double],
+                  measurements.count == 2 else { return }
+            let events: [Diagnostics.Event] = [.navigationRequestToResponse, .navigationResponseTransfer]
+            for (event, duration) in zip(events, measurements) where duration.isFinite && (0...300_000).contains(duration) {
+                Diagnostics.shared.webTiming(event, microseconds: UInt64(duration * 1000), navigation: timing)
+            }
+        }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard observedView === webView, let navigation, currentNavigation === navigation else { return }
         currentNavigation = nil
@@ -340,5 +364,6 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
             extensionNavigation = nil
             bridge?.pageDidFinish()
         }
+        captureNavigationTiming(webView)
     }
 }

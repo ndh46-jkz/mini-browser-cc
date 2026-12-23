@@ -52,7 +52,7 @@ struct SettingsSheet: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    Text("LIGHT ghi thống kê tổng hợp. TRACE ghi thời lượng từng giai đoạn trong 5 phút rồi trở về LIGHT. Tệp TXT chỉ lưu trên thiết bị.")
+                    Text("LIGHT ghi thống kê tổng hợp. TRACE ghi thời lượng từng giai đoạn trong 5 phút rồi trở về LIGHT. Các tệp TXT chỉ lưu trong Documents/Diagnostics trên thiết bị.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }

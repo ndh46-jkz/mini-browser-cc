@@ -358,7 +358,10 @@ final class TabListSnapshot {
     private var lastFilter: (section: TabFilterSection, chip: String, root: UUID?, clusters: [Cluster])?
     private var recentSearches: [(query: String, tabs: [BrowserTab])] = []
 
-    init(tabs: [BrowserTab], groups: [String], domainByID: [UUID: String]) {
+    private let diagnostics: Diagnostics
+
+    init(tabs: [BrowserTab], groups: [String], domainByID: [UUID: String], diagnostics: Diagnostics = .shared) {
+        self.diagnostics = diagnostics
         self.tabs = tabs
         self.groups = groups
         self.domainByID = domainByID
@@ -412,11 +415,12 @@ final class TabListSnapshot {
 
     func search(_ query: String) -> [BrowserTab] {
         if let cached = recentSearches.first(where: { $0.query == query }) {
-            Diagnostics.shared.count(.searchHit)
+            diagnostics.count(.searchHit)
             return cached.tabs
         }
-        let timing = Diagnostics.shared.begin()
-        defer { Diagnostics.shared.end(.searchBuild, timing) }
+        diagnostics.count(.searchMiss)
+        let timing = diagnostics.begin()
+        defer { diagnostics.end(.searchBuild, timing) }
         let matches = tabsByRecency.filter {
             $0.title.localizedCaseInsensitiveContains(query) ||
             $0.urlString.localizedCaseInsensitiveContains(query) ||
@@ -471,6 +475,7 @@ private struct TabURLIndex {
 }
 
 final class BrowserStore: ObservableObject {
+    private let diagnostics: Diagnostics
     private var newChildIDs: Set<UUID> = []
 
     func consumeNewChild(_ id: UUID) -> Bool { newChildIDs.remove(id) != nil }
@@ -506,7 +511,8 @@ final class BrowserStore: ObservableObject {
     @discardableResult
     func selectTab(_ id: UUID?) -> Bool {
         guard let id, positions[id] != nil, !pendingDeletedIDs.contains(id) else { return false }
-        Diagnostics.shared.count(.tabSelect)
+        let metric = diagnostics.begin()
+        defer { diagnostics.end(.tabSelect, metric) }
         activeTabID = id
         return true
     }
@@ -591,7 +597,6 @@ final class BrowserStore: ObservableObject {
     func setDiagnosticsMode(_ mode: DiagnosticsMode) {
         diagnosticExpiry?.cancel()
         diagnosticsMode = mode
-        Diagnostics.shared.setMode(mode)
         UserDefaults.standard.set(mode == .trace ? DiagnosticsMode.light.rawValue : mode.rawValue,
                                   forKey: "minicc_diagnostics_mode")
         if mode == .trace {
@@ -786,7 +791,8 @@ final class BrowserStore: ObservableObject {
     var duplicateTabCount: Int { urlIndex.duplicateCount }
 
     init(documents: URL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0],
-         beforeSnapshotEncoding: (() -> Void)? = nil) {
+         diagnostics: Diagnostics = .shared, beforeSnapshotEncoding: (() -> Void)? = nil) {
+        self.diagnostics = diagnostics
         self.documents = documents
         self.beforeSnapshotEncoding = beforeSnapshotEncoding
         loadState()
@@ -896,6 +902,8 @@ final class BrowserStore: ObservableObject {
                     bypassDedup: Bool = false,
                     liveTabIDs: Set<UUID> = [],
                     activePiPTabID: UUID? = nil) -> BrowserTab {
+        let metric = diagnostics.begin()
+        defer { diagnostics.end(.tabOpen, metric) }
         var root = groupRootID
         if let id = root, pendingDeletedIDs.contains(id) {
             let plan = pendingClosePlan()
@@ -1009,7 +1017,8 @@ final class BrowserStore: ObservableObject {
     }
 
     func requestTabClose(_ id: UUID, checkedURL: String? = nil, staged: Bool = false) -> TabCloseConfirmation? {
-        Diagnostics.shared.count(.tabClose)
+        let metric = diagnostics.begin()
+        defer { diagnostics.end(.tabClose, metric) }
         guard positions[id] != nil, !pendingDeletedIDs.contains(id) else { return nil }
         var children = visibleChildIDs(of: id)
         if !staged && children.isEmpty && !pendingTabCloses.isEmpty {
@@ -1059,7 +1068,8 @@ final class BrowserStore: ObservableObject {
 
     func undoPendingTabClose() {
         guard pendingTabCloses.popLast() != nil else { return }
-        Diagnostics.shared.count(.tabUndo)
+        let metric = diagnostics.begin()
+        defer { diagnostics.end(.tabUndo, metric) }
         refreshPendingCloseProjection()
     }
 
@@ -1087,8 +1097,8 @@ final class BrowserStore: ObservableObject {
 
     private func pendingClosePlan() -> TabClosePlan {
         if let cachedClosePlan { return cachedClosePlan }
-        let timing = Diagnostics.shared.begin()
-        defer { Diagnostics.shared.end(.closePlan, timing) }
+        let timing = diagnostics.begin()
+        defer { diagnostics.end(.closePlan, timing) }
         let plan = makeClosePlan(pendingTabCloses)
         cachedClosePlan = plan
         return plan
@@ -1134,6 +1144,8 @@ final class BrowserStore: ObservableObject {
 
     func commitPendingTabCloses() {
         guard !pendingTabCloses.isEmpty else { return }
+        let metric = diagnostics.begin()
+        defer { diagnostics.end(.tabCommit, metric) }
         let plan = pendingClosePlan()
         pendingTabCloses.removeAll()
         pendingDeletedIDs.removeAll()
@@ -1184,18 +1196,19 @@ final class BrowserStore: ObservableObject {
 
     func tabListSnapshot() -> TabListSnapshot {
         if let cachedTabList {
-            Diagnostics.shared.count(.listHit)
+            diagnostics.count(.listHit)
             return cachedTabList
         }
-        let timing = Diagnostics.shared.begin()
-        defer { Diagnostics.shared.end(.listBuild, timing) }
+        diagnostics.count(.listMiss)
+        let timing = diagnostics.begin()
+        defer { diagnostics.end(.listBuild, timing) }
         let visible: [BrowserTab]
         if pendingTabCloses.isEmpty {
             visible = tabs
         } else {
             visible = tabs.compactMap(pendingClosePlan().project)
         }
-        let snapshot = TabListSnapshot(tabs: visible, groups: activeTabGroups(in: visible), domainByID: urlIndex.entries.mapValues(\.domain))
+        let snapshot = TabListSnapshot(tabs: visible, groups: activeTabGroups(in: visible), domainByID: urlIndex.entries.mapValues(\.domain), diagnostics: diagnostics)
         cachedTabList = snapshot
         return snapshot
     }
@@ -1437,6 +1450,8 @@ final class BrowserStore: ObservableObject {
 
     @discardableResult
     func removeDuplicateTabs(liveTabIDs: Set<UUID> = [], activePiPTabID: UUID? = nil) -> Int {
+        let metric = diagnostics.begin()
+        defer { diagnostics.end(.tabDedup, metric) }
         commitPendingTabCloses()
         guard positions.count == tabs.count else { return 0 }
 
@@ -1694,6 +1709,7 @@ final class BrowserStore: ObservableObject {
     private func markStateDirty(urgent: Bool = false) {
         guard !isLoadingState, !recoveryRequired else { return }
         dirtyRevision += 1
+        diagnostics.count(.saveMutation)
         retryAvailable = true
         if urgent, urgentSaveDeadline == nil { urgentSaveDeadline = .now() + 0.15 }
         saveState()
@@ -1727,7 +1743,11 @@ final class BrowserStore: ObservableObject {
         saveDeadline = nil
         urgentSaveDeadline = nil
         guard !isLoadingState, !recoveryRequired, dirtyRevision > acknowledgedRevision else { return nil }
+        diagnostics.quantity(.saveBacklog, dirtyRevision - acknowledgedRevision)
+        diagnostics.quantity(.saveCoalesced, dirtyRevision > submittedRevision ? dirtyRevision - submittedRevision - 1 : 0)
         submittedRevision = dirtyRevision
+        let metric = diagnostics.begin()
+        defer { diagnostics.end(.saveSnapshot, metric) }
         return (snapshot(), dirtyRevision)
     }
 
@@ -1738,9 +1758,9 @@ final class BrowserStore: ObservableObject {
             return
         }
         saveInFlight = true
-        let queueWait = Diagnostics.shared.begin()
+        let queueWait = diagnostics.begin()
         saveQueue.async { [self] in
-            Diagnostics.shared.end(.saveQueueWait, queueWait)
+            diagnostics.end(.saveQueueWait, queueWait)
             let saved = write(snap, revision: revision)
             DispatchQueue.main.async {
                 self.saveInFlight = false
@@ -1770,7 +1790,7 @@ final class BrowserStore: ObservableObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.saveTicket == ticket else { return }
             self.pendingSaveWork = nil
-            Diagnostics.shared.count(.saveRetry)
+            diagnostics.count(.saveRetry)
             self.enqueueSave()
         }
         pendingSaveWork = work
@@ -1795,8 +1815,8 @@ final class BrowserStore: ObservableObject {
     }
 
     func flushSaveState() {
-        let timing = Diagnostics.shared.begin()
-        defer { Diagnostics.shared.end(.saveFlush, timing) }
+        let timing = diagnostics.begin()
+        defer { diagnostics.end(.saveFlush, timing) }
         guard let (snap, revision) = takeSave() else { return }
         let saved = saveQueue.sync { write(snap, revision: revision) }
         finishSave(revision, saved: saved)
@@ -1811,9 +1831,9 @@ final class BrowserStore: ObservableObject {
         savesSuspended = true
         cancelScheduledSave()
         commitPendingTabCloses()
-        let timing = Diagnostics.shared.begin()
-        backgroundSaveCompletions.append {
-            Diagnostics.shared.end(.saveBackground, timing)
+        let timing = diagnostics.begin()
+        backgroundSaveCompletions.append { [diagnostics] in
+            diagnostics.end(.saveBackground, timing)
             completion()
         }
         enqueueSave()
@@ -1826,14 +1846,14 @@ final class BrowserStore: ObservableObject {
             beforeSnapshotEncoding?()
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
-            let timing = Diagnostics.shared.begin()
+            let timing = diagnostics.begin()
             let data: Data
             do {
-                defer { Diagnostics.shared.end(.saveEncode, timing) }
+                defer { diagnostics.end(.saveEncode, timing) }
                 data = try encoder.encode(snap)
             }
-            let writeTiming = Diagnostics.shared.begin()
-            defer { Diagnostics.shared.end(.saveWrite, writeTiming) }
+            let writeTiming = diagnostics.begin()
+            defer { diagnostics.end(.saveWrite, writeTiming) }
             // Refuse to rotate a file changed outside this writer, including after launch.
             guard try readIfPresent(stateURL) == lastValidData else { throw StateError.changed }
             if data != lastValidData {
@@ -1848,7 +1868,7 @@ final class BrowserStore: ObservableObject {
             persistedRevision = revision
             return true
         } catch {
-            Diagnostics.shared.count(.saveFailure)
+            diagnostics.count(.saveFailure)
             return false
         }
     }

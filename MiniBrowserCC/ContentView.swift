@@ -52,6 +52,7 @@ struct ContentView: View {
     @State private var focusHomeSearch = false
     @State private var focusBottomURL = false
     @State private var showTabs = false
+    @State private var tabsSheetTiming: Diagnostics.Timing?
     @State private var closeConfirmation: TabCloseConfirmation?
     @State private var showSettings = false
     @State private var showBasecore = false
@@ -581,7 +582,7 @@ struct ContentView: View {
             }
         }
         .tabCloseDialog($closeConfirmation, store: store) { choice in
-            if choice == .promote { showTabs = true }
+            if choice == .promote { openTabsSheet() }
         }
         .onChange(of: store.autoPiPOnFullscreen) { _ in
             webPool.syncMediaPreferences(for: store)
@@ -613,6 +614,10 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showTabs, onDismiss: { store.finishTabClosesAndSave() }) {
             TabsSheet(store: store, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
+                .onAppear {
+                    Diagnostics.shared.end(.tabsSheet, tabsSheetTiming)
+                    tabsSheetTiming = nil
+                }
         }
         .sheet(isPresented: $showSettings) {
             SettingsSheet(store: store, onTriggerPiP: {
@@ -770,6 +775,11 @@ struct ContentView: View {
         popupDismissWorkItem?.cancel()
         popupDismissWorkItem = nil
         blockedPopupURLs = []
+    }
+
+    private func openTabsSheet() {
+        tabsSheetTiming = Diagnostics.shared.begin()
+        showTabs = true
     }
 
     private func handleBackTap() {
@@ -939,7 +949,7 @@ struct ContentView: View {
                 label: "Tab (\(tabCount))",
                 onTap: {
                     URLTextField.dismissKeyboard()
-                    showTabs = true
+                    openTabsSheet()
                 },
                 onLongPress: {
                     guard !activeTabIsHome, let current = store.activeTab else { return }

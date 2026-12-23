@@ -7,6 +7,10 @@ struct StateRegression {
         let dir = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try files.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? files.removeItem(at: dir) }
+        if CommandLine.arguments.contains("--diagnostics-benchmark") {
+            try benchmarkDiagnostics(in: dir)
+            return
+        }
         let main = dir.appendingPathComponent("minibrowser_state.json")
         let backup = main.appendingPathExtension("bak")
         func read(_ url: URL) throws -> Data { try Data(contentsOf: url) }
@@ -154,6 +158,55 @@ struct StateRegression {
         restoredChildStore.replaceTabs(restoredChildStore.tabs.filter { $0.id != mother.id })
         precondition(restoredChildStore.smartBackParent(for: backgroundChild) == nil)
         print("State regression passed")
+    }
+
+    private static func benchmarkDiagnostics(in directory: URL) throws {
+        for size in [800, 2_000, 5_000] {
+            // Fixtures are identical across modes. Only the instrumented producer path
+            // is timed; disk writes and device samplers are outside this interval.
+            let fixture = (0..<size).map {
+                BrowserTab(urlString: "https://example.org/fixture/\($0)", title: "Fixture \($0 % 32)")
+            }
+            var results: [DiagnosticsMode: [Double]] = [:]
+            let modes = DiagnosticsMode.allCases
+            for run in 0..<8 {
+                for offset in modes.indices {
+                    let mode = modes[(run + offset) % modes.count]
+                    let work = directory.appendingPathComponent("\(size)-\(run)-\(mode.rawValue)")
+                    try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+                    let diagnostics = Diagnostics(directory: work.appendingPathComponent("Diagnostics"),
+                                                  scheduleBatch: { _, _ in })
+                    let store = BrowserStore(documents: work, diagnostics: diagnostics)
+                    store.replaceTabs(fixture)
+                    diagnostics.setMode(mode, tabCount: size)
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    var checksum = 0
+                    for index in 0..<64 {
+                        let tab = fixture[index]
+                        _ = store.selectTab(tab.id)
+                        let snapshot = store.tabListSnapshot()
+                        let query = "Fixture \(index % 32)"
+                        checksum += snapshot.search(query).count
+                        checksum += snapshot.search(query).count
+                        checksum += store.tabListSnapshot().count
+                        _ = store.requestTabClose(tab.id, staged: true)
+                        store.undoPendingTabClose()
+                        _ = store.updateMetadata(tabID: tab.id, url: tab.urlString, title: tab.title)
+                    }
+                    let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                    precondition(checksum > size * 64, "diagnostics fixture exercised list and search")
+                    diagnostics.setMode(.off)
+                    let done = DispatchSemaphore(value: 0)
+                    diagnostics.flush { done.signal() }
+                    precondition(done.wait(timeout: .now() + 10) == .success, "diagnostics fixture drained")
+                    if run > 0 { results[mode, default: []].append(ms) }
+                }
+            }
+            let medians = modes.map { results[$0]!.sorted()[3] }
+            print(String(format: "%d tabs · OFF %.3f ms · LIGHT %.3f ms (%+.2f%%) · TRACE %.3f ms (%+.2f%%)",
+                         size, medians[0], medians[1], 100 * (medians[1] / medians[0] - 1),
+                         medians[2], 100 * (medians[2] / medians[0] - 1)))
+        }
     }
 
     private static func verifyPersistence(in directory: URL, tabCount: Int) throws {

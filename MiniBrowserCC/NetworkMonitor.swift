@@ -34,7 +34,7 @@ final class NetworkMonitor: ObservableObject {
     private var pathMonitor: NWPathMonitor?
     private let monitorQueue = DispatchQueue(label: "minicc.network.monitor", qos: .utility)
 
-    private struct Counters {
+    struct Counters {
         let time: TimeInterval
         var en0In: UInt32 = 0
         var en0Out: UInt32 = 0
@@ -155,7 +155,7 @@ final class NetworkMonitor: ObservableObject {
         }
     }
 
-    private static func readCounters() -> Counters? {
+    static func readCounters() -> Counters? {
         let now = ProcessInfo.processInfo.systemUptime
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
@@ -189,18 +189,31 @@ final class NetworkMonitor: ObservableObject {
         return current
     }
 
-    private func accept(_ current: Counters) {
-        defer { previous = current }
-        guard let previous else { return }
+    private static func deltas(from previous: Counters, to current: Counters)
+        -> (rx: Double, tx: Double, en0: UInt32, pdp: UInt32) {
         let elapsed = max(0.25, current.time - previous.time)
         let en0In = current.sawEn0 && previous.sawEn0 ? current.en0In &- previous.en0In : 0
         let en0Out = current.sawEn0 && previous.sawEn0 ? current.en0Out &- previous.en0Out : 0
         let pdpIn = current.sawPdp && previous.sawPdp ? current.pdpIn &- previous.pdpIn : 0
         let pdpOut = current.sawPdp && previous.sawPdp ? current.pdpOut &- previous.pdpOut : 0
+        return ((Double(en0In) + Double(pdpIn)) / elapsed,
+                (Double(en0Out) + Double(pdpOut)) / elapsed, en0In &+ en0Out, pdpIn &+ pdpOut)
+    }
+
+    static func diagnosticsRates(from previous: Counters, to current: Counters) -> (rx: UInt64, tx: UInt64)? {
+        guard current.sawEn0 == previous.sawEn0, current.sawPdp == previous.sawPdp,
+              current.sawEn0 || current.sawPdp else { return nil }
+        let rates = deltas(from: previous, to: current)
+        return (UInt64(rates.rx), UInt64(rates.tx))
+    }
+
+    private func accept(_ current: Counters) {
+        defer { previous = current }
+        guard let previous else { return }
+        let change = Self.deltas(from: previous, to: current)
         let next = Reading(
-            down: (Double(en0In) + Double(pdpIn)) / elapsed,
-            up: (Double(en0Out) + Double(pdpOut)) / elapsed,
-            en0Delta: en0In &+ en0Out, pdpDelta: pdpIn &+ pdpOut,
+            down: change.rx, up: change.tx,
+            en0Delta: change.en0, pdpDelta: change.pdp,
             en0HasData: current.sawEn0 && (current.en0In > 0 || current.en0Out > 0),
             pdpHasData: current.sawPdp && (current.pdpIn > 0 || current.pdpOut > 0)
         )
