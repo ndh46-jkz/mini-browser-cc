@@ -1524,6 +1524,8 @@ final class BrowserStore: ObservableObject {
                 .map(\.normalizedKey))
             let expectedDuplicates = Dictionary(uniqueKeysWithValues: restoredKeys.map { ($0, urlIndex.byKey[$0] ?? []) })
             registerUndo(addedChecked.isEmpty && entries.isEmpty ? "Đã đóng tab" : "Đã đóng & Đã kiểm tra") { store in
+                let metric = store.diagnostics.begin()
+                defer { store.diagnostics.end(.tabUndo, metric) }
                 guard removed.allSatisfy({ store.tab(withID: $0.tab.id) == nil }),
                       expectedDuplicates.allSatisfy({ store.urlIndex.byKey[$0.key, default: []] == $0.value }),
                       moved.allSatisfy({ id, expected in
