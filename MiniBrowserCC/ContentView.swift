@@ -52,7 +52,11 @@ struct ContentView: View {
     @State private var focusHomeSearch = false
     @State private var focusBottomURL = false
     @State private var showTabs = false
-    @State private var tabsSheetTiming: Diagnostics.Timing?
+    @State private var tabsSheetTiming = SheetTiming()
+
+    private final class SheetTiming {
+        var start: Diagnostics.Timing?
+    }
     @State private var closeConfirmation: TabCloseConfirmation?
     @State private var showSettings = false
     @State private var showBasecore = false
@@ -615,8 +619,8 @@ struct ContentView: View {
         .sheet(isPresented: $showTabs, onDismiss: { store.finishTabClosesAndSave() }) {
             TabsSheet(store: store, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
                 .onAppear {
-                    Diagnostics.shared.end(.tabsSheet, tabsSheetTiming)
-                    tabsSheetTiming = nil
+                    Diagnostics.shared.end(.tabsSheet, tabsSheetTiming.start)
+                    tabsSheetTiming.start = nil
                 }
         }
         .sheet(isPresented: $showSettings) {
@@ -778,7 +782,7 @@ struct ContentView: View {
     }
 
     private func openTabsSheet() {
-        tabsSheetTiming = Diagnostics.shared.begin()
+        tabsSheetTiming.start = Diagnostics.shared.begin()
         showTabs = true
     }
 
