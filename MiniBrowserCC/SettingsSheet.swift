@@ -9,6 +9,7 @@ struct SettingsSheet: View {
     var onTriggerPiP: (() -> Void)? = nil
     @Environment(\.dismiss) var dismiss
     @State private var importText = ""
+    @State private var importPreview: ImportPreview?
     @State private var statusMsg = ""
     @State private var openRouterKey = ""
     @State private var aiStudioKey = ""
@@ -159,8 +160,8 @@ struct SettingsSheet: View {
                     }
                     .pickerStyle(.segmented)
                     Text(store.closeTabJumpMode == .recent
-                         ? "Đóng tab đang mở (hoặc Đóng & Đã check) sẽ nhảy về tab bạn vừa xem gần đây nhất."
-                         : "Ưu tiên nhảy về tab mẹ của tab con đang đóng; nếu tab mẹ đã đóng sẽ quay về tab vừa xem gần đây.")
+                         ? "Đóng tab đang mở (hoặc Đóng & Đã kiểm tra) sẽ nhảy về tab bạn vừa xem gần đây nhất."
+                         : "Ưu tiên nhảy về tab chính của tab phụ đang đóng; nếu tab chính đã đóng sẽ quay về tab vừa xem gần đây.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
 
@@ -183,12 +184,12 @@ struct SettingsSheet: View {
                     .pickerStyle(.segmented)
                 }
 
-                Section("Đã check & cảnh báo trùng") {
+                Section("Đã kiểm tra & cảnh báo trùng") {
                     NavigationLink {
                         CheckedListView(store: store)
                     } label: {
                         HStack {
-                            Label("Đã check", systemImage: "checkmark.circle.fill")
+                            Label("Đã kiểm tra", systemImage: "checkmark.circle.fill")
                                 .foregroundColor(.primary)
                             Spacer()
                             Text("\(store.checkedEntries.count)")
@@ -198,7 +199,7 @@ struct SettingsSheet: View {
                     }
 
                     Toggle("Nhắc link đã từng đóng", isOn: $store.trackClosedHistory)
-                    Text("Mặc định tắt trong lúc xếp lại URL từ Cốc Cốc/Safari. Khi tắt sẽ ngừng ghi luôn vào kho phụ; mục Đã check vẫn hoạt động bình thường.")
+                    Text("Mặc định tắt trong lúc xếp lại URL từ Cốc Cốc/Safari. Khi tắt sẽ ngừng ghi luôn vào kho phụ; mục Đã kiểm tra vẫn hoạt động bình thường.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
 
@@ -222,18 +223,17 @@ struct SettingsSheet: View {
                 Section("Nhập / Xuất danh sách URL (.txt)") {
                     TextField("Dán danh sách link vào đây…", text: $importText, axis: .vertical)
                         .lineLimit(3...6)
-                    Button("Nhập & tự lọc trùng") {
-                        let count = store.importURLsFromText(importText)
-                        statusMsg = "Đã thêm \(count) tab mới."
-                        importText = ""
+                    Button("Xem trước danh sách nhập") {
+                        importPreview = ImportPreview(text: importText)
                     }
+                    .disabled(importText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     Button("Copy toàn bộ tab đang mở") {
                         UIPasteboard.general.string = store.exportTabsAsText()
                         statusMsg = "Đã copy \(store.tabs.count) link."
                     }
-                    Button("Copy danh sách Đã check") {
+                    Button("Copy danh sách Đã kiểm tra") {
                         UIPasteboard.general.string = store.exportCheckedAsText()
-                        statusMsg = "Đã copy \(store.checkedEntries.count) mục Đã check."
+                        statusMsg = "Đã copy \(store.checkedEntries.count) mục Đã kiểm tra."
                     }
                     if !statusMsg.isEmpty {
                         Text(statusMsg).font(.caption).foregroundColor(.green)
@@ -247,7 +247,7 @@ struct SettingsSheet: View {
                     if store.clearBackupFailed {
                         Text("Không thể tạo bản dự phòng. Chưa xóa dữ liệu.").foregroundColor(.red)
                     }
-                    Button("Xóa toàn bộ tab & Đã check", role: .destructive) {
+                    Button("Xóa toàn bộ tab & Đã kiểm tra", role: .destructive) {
                         showClearAllConfirm = true
                     }
                 }
@@ -309,7 +309,7 @@ struct SettingsSheet: View {
                 }
                 Button("Hủy", role: .cancel) {}
             } message: {
-                Text("MiniCC giữ một bản dự phòng cục bộ trước khi xóa hết tab và danh sách Đã check. Lần xóa tiếp theo sẽ thay bản này.")
+                Text("MiniCC giữ một bản dự phòng cục bộ trước khi xóa hết tab và danh sách Đã kiểm tra. Lần xóa tiếp theo sẽ thay bản này.")
             }
             .confirmationDialog("Hủy liên kết thư mục Basecore?", isPresented: $showUnlinkBasecoreConfirm, titleVisibility: .visible) {
                 Button("Hủy liên kết", role: .destructive) {
@@ -332,6 +332,47 @@ struct SettingsSheet: View {
                 Text("Cả 2 ô API key đang trống. Chọn Xóa hết key để xác nhận.")
             }
         }
+        .sheet(item: $importPreview) { preview in
+            NavigationView {
+                List {
+                    if preview.lines.isEmpty {
+                        Text("Chưa có dòng URL HTTP hoặc HTTPS.")
+                            .foregroundColor(.secondary)
+                    }
+                    ForEach(preview.lines.indices, id: \.self) { index in
+                        Text(preview.lines[index]).lineLimit(2)
+                    }
+                }
+                .navigationTitle("Xem trước URL")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Hủy") { importPreview = nil }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Nhập") {
+                            let count = store.importURLsFromText(preview.text)
+                            statusMsg = "Đã thêm \(count) tab mới."
+                            importText = ""
+                            importPreview = nil
+                        }
+                        .disabled(preview.lines.isEmpty)
+                    }
+                }
+            }
+            .navigationViewStyle(.stack)
+        }
+    }
+
+    private struct ImportPreview: Identifiable {
+        let id = UUID()
+        let text: String
+        let lines: [String]
+
+        init(text: String) {
+            self.text = text
+            lines = Array(BrowserStore.importCandidateLines(in: text))
+        }
     }
 }
 
@@ -348,7 +389,7 @@ private struct CheckedListView: View {
     var body: some View {
         List {
             if store.checkedEntries.isEmpty {
-                Text("Chưa có link Đã check nào. Nhấn giữ dòng tab trong trình quản lý Tab để Đóng & Đã check (toast bút chì 2s trên cao).")
+                Text("Chưa có link Đã kiểm tra nào. Nhấn giữ dòng tab trong trình quản lý Tab để Đóng & Đã kiểm tra (toast bút chì 2s trên cao).")
                     .font(.footnote)
                     .foregroundColor(.secondary)
             } else {
@@ -376,7 +417,7 @@ private struct CheckedListView: View {
                 }
             }
         }
-        .navigationTitle("Đã check (\(store.checkedEntries.count))")
+        .navigationTitle("Đã kiểm tra (\(store.checkedEntries.count))")
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
                 Button {

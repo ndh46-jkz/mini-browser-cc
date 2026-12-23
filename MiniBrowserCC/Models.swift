@@ -128,7 +128,7 @@ enum CloseTabJumpMode: String, Codable, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .recent: return "Tab vừa xem"
-        case .parent: return "Tab mẹ"
+        case .parent: return "Tab chính"
         }
     }
 }
@@ -1555,7 +1555,7 @@ final class BrowserStore: ObservableObject {
             let dateText = df.string(from: entry.checkedAt)
             let subtitle = entry.note.isEmpty ? entry.displayURL : entry.note
             presentSeenToast(SeenLinkToast(
-                title: "Đã check (\(dateText))",
+                title: "Đã kiểm tra (\(dateText))",
                 subtitle: subtitle,
                 isChecked: true
             ))
@@ -1708,16 +1708,21 @@ final class BrowserStore: ObservableObject {
         return closed.count
     }
 
+    static func importCandidateLines(in text: String) -> some Sequence<String> {
+        text.components(separatedBy: .newlines).lazy.compactMap { rawLine in
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix("http://") || line.hasPrefix("https://") else { return nil }
+            return line
+        }
+    }
+
     func importURLsFromText(_ text: String) -> Int {
         commitPendingTabCloses()
         let checkedKeys = Set(checkedEntries.map { $0.normalizedURL })
         var added: [BrowserTab] = []
         var seenBatch = Set<String>()
 
-        for rawLine in text.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty || line.hasPrefix("#") { continue }
-            guard line.hasPrefix("http://") || line.hasPrefix("https://") else { continue }
+        for line in Self.importCandidateLines(in: text) {
             let key = URLNormalizer.normalize(line)
             // Chế độ dọn khi nhập: luôn giữ nguyên bản cũ nhất đã có (bất kể trong hệ thống hay tab lẻ)
             if !URLNormalizer.isDedupExempt(line) && (urlIndex.byKey[key] != nil || checkedKeys.contains(key) || seenBatch.contains(key)) { continue }

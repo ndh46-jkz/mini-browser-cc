@@ -495,7 +495,7 @@ private struct TabListRow: View, Equatable {
                 Button {
                     close(true, false)
                 } label: {
-                    Label("Đã check", systemImage: "checkmark.circle.fill")
+                    Label("Đã kiểm tra", systemImage: "checkmark.circle.fill")
                 }
                 .tint(.green)
             }
@@ -505,7 +505,7 @@ private struct TabListRow: View, Equatable {
                 chooseGroup()
             }
             if !tab.isHome {
-                Button("Đóng & Đã check", systemImage: "checkmark.circle") {
+                Button("Đóng & Đã kiểm tra", systemImage: "checkmark.circle") {
                     close(true, true)
                 }
                 Button("Copy link sạch", systemImage: "doc.on.doc") {
@@ -513,11 +513,11 @@ private struct TabListRow: View, Equatable {
                 }
             }
             if isChild {
-                Button("Tách khỏi tab mẹ", systemImage: "arrow.up.right.square") {
+                Button("Tách khỏi tab chính", systemImage: "arrow.up.right.square") {
                     detach()
                 }
             } else {
-                Button("Mở tab con mới", systemImage: "plus.rectangle.on.rectangle") {
+                Button("Mở tab phụ mới", systemImage: "plus.rectangle.on.rectangle") {
                     openChild()
                 }
                 if childCount > 0 {
@@ -538,7 +538,7 @@ extension View {
     func tabCloseDialog(_ request: Binding<TabCloseConfirmation?>, store: BrowserStore,
                         onClosed: @escaping (TabBranchClose) -> Void = { _ in }) -> some View {
         confirmationDialog(
-            "Đóng tab mẹ này?",
+            "Đóng tab chính này?",
             isPresented: Binding(
                 get: { request.wrappedValue != nil },
                 set: { if !$0 { request.wrappedValue = nil } }
@@ -550,14 +550,14 @@ extension View {
                 if store.confirmTabClose(confirmation, choice: choice) { onClosed(choice) }
             }
             Button("Cả nhánh (\(confirmation.childIDs.count + 1))", role: .destructive) { complete(.branch) }
-            Button("Đôn tab con") { complete(.promote) }
-            Button("Rã nhánh") { complete(.dissolve) }
+            Button("Chuyển thành tab chính") { complete(.promote) }
+            Button("Tách nhóm") { complete(.dissolve) }
             Button("Hủy", role: .cancel) {}
         } message: { confirmation in
             if confirmation.checkedURL != nil {
-                Text("Tab mẹ có \(confirmation.childIDs.count) tab con. Chỉ tab mẹ được đánh dấu Đã check.")
+                Text("Tab chính có \(confirmation.childIDs.count) tab phụ. Chỉ tab chính được đánh dấu Đã kiểm tra.")
             } else {
-                Text("Tab mẹ có \(confirmation.childIDs.count) tab con. Chọn cách đóng để tránh xóa nhầm.")
+                Text("Tab chính có \(confirmation.childIDs.count) tab phụ. Chọn cách đóng để tránh xóa nhầm.")
             }
         }
     }

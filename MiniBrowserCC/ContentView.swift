@@ -416,7 +416,7 @@ struct ContentView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundColor(.green)
-                    Text("Đã check")
+                    Text("Đã kiểm tra")
                         .font(.subheadline.weight(.semibold))
                     Spacer(minLength: 4)
                     Button {
@@ -701,7 +701,7 @@ struct ContentView: View {
                 secondaryButton: .cancel(Text("Hủy"))
             )
         }
-        .alert("Ghi chú lý do Đã check", isPresented: Binding(
+        .alert("Ghi chú lý do Đã kiểm tra", isPresented: Binding(
             get: { editingCheckedEntryID != nil },
             set: { if !$0 { editingCheckedEntryID = nil } }
         )) {
@@ -736,7 +736,7 @@ struct ContentView: View {
                 if let adopted = store.adoptStandaloneTab(existing, into: parentRootID) {
                     store.selectTab(adopted.id)
                     store.closeTransientTab(blankID)
-                    store.showDuplicateToast(for: adopted, customMessage: "Đã đưa vào nhóm", isAdoption: true, canUndo: true)
+                    store.showDuplicateToast(for: adopted, customMessage: "Đã thêm vào nhóm", isAdoption: true, canUndo: true)
                     return
                 }
                 store.selectTab(existing.id)
@@ -947,7 +947,7 @@ struct ContentView: View {
                             closeConfirmation = store.requestTabClose(tab.id)
                         }
                     }
-                    Button("Đóng & Đã check", systemImage: "checkmark.circle") {
+                    Button("Đóng & Đã kiểm tra", systemImage: "checkmark.circle") {
                         if let tab = store.activeTab {
                             let live = webController.activeTabID == tab.id ? currentLiveURL() : tab.urlString
                             closeConfirmation = store.requestTabClose(tab.id, checkedURL: live)
@@ -983,7 +983,11 @@ struct ContentView: View {
                 ZStack(alignment: .topTrailing) {
                     Text("\(tabCount)")
                         .font(.caption.bold())
-                        .frame(width: 28, height: 28)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.65)
+                        .padding(.horizontal, 3)
+                        .frame(width: tabCount > 999 ? 38 : 28, height: 28)
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary, lineWidth: 1.5))
                     if hasDuplicates {
                         Circle()
