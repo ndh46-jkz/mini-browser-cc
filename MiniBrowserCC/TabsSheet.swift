@@ -145,7 +145,6 @@ struct TabsSheet: View {
     @State private var groupTargetTab: BrowserTab?
     @State private var closeConfirmation: TabCloseConfirmation?
     @State private var dismissAfterClose = false
-    private var pendingDeletedIDs: Set<UUID> { store.pendingDeletedIDs }
 
     init(store: BrowserStore, webPool: WebViewPool) {
         self.store = store
@@ -159,7 +158,7 @@ struct TabsSheet: View {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         withAnimation(.easeOut(duration: 0.16)) {
             closeConfirmation = store.requestTabClose(tab.id, checkedURL: markChecked ? live.urlString : nil,
-                                                     staged: !markChecked)
+                                                     undoable: true)
         }
         dismissAfterClose = dismissOnClose
         if dismissOnClose && closeConfirmation == nil { dismiss() }
@@ -186,6 +185,11 @@ struct TabsSheet: View {
             : []
         return NavigationView {
             List {
+                if let session = store.transientSession, !session.isPresented {
+                    Button("Quay lại tab đang xem tạm") {
+                        if store.resumeTransient(session.id) { dismiss() }
+                    }
+                }
                 if dupCount > 0 {
                     Button {
                         store.commitPendingTabCloses()
@@ -230,33 +234,8 @@ struct TabsSheet: View {
                 Diagnostics.shared.count(.tabsSearchAction)
                 Diagnostics.shared.configure([.searchActive: input.isEmpty ? 0 : 1])
             }
-            .safeAreaInset(edge: .bottom) {
-                if !pendingDeletedIDs.isEmpty {
-                    HStack(spacing: 12) {
-                        Image(systemName: "trash.slash")
-                            .foregroundColor(.white.opacity(0.9))
-                        Text("Đã ẩn \(pendingDeletedIDs.count) thẻ")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(.white)
-                        Spacer()
-                        Button("Hoàn tác") {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                                store.undoPendingTabClose()
-                            }
-                        }
-                        .font(.subheadline.bold())
-                        .foregroundColor(.yellow)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .background(Color(white: 0.16).opacity(0.96))
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .shadow(color: .black.opacity(0.25), radius: 10, y: 4)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 8)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                UndoFeedback(store: store, state: store.contentFeedback)
             }
             .tabCloseDialog($closeConfirmation, store: store) { choice in
                 if dismissAfterClose && choice != .promote { dismiss() }
@@ -336,7 +315,7 @@ struct TabsSheet: View {
         TabListRow(
             tab: tab,
             displayTitle: tab.title.isEmpty ? snapshot.domain(for: tab) : tab.title,
-            isActive: store.activeTabID == tab.id,
+            isActive: store.presentedTabID == tab.id,
             isChild: isChild, childCount: childCount, isExpanded: isExpanded, canExpand: canExpand,
             select: {
                 store.commitPendingTabCloses()

@@ -48,12 +48,12 @@ final class WebViewPool: ObservableObject {
     }
 
     /// BUG-01: Load URL trực tiếp vào đúng WKWebView của tabID (tránh load nhầm vào tab cũ khi đi từ HomeView).
-    func loadIfExists(tabID: UUID, urlString: String) {
+    func loadIfExists(tabID: UUID, urlString: String, explicitTransientNavigation: Bool = false) {
         guard let wv = entries[tabID], let url = URL(string: urlString) else { return }
         touch(tabID)
         // The initial callback reads the current store URL after rules are installed.
         guard initialLoads[tabID] == nil else { return }
-        coordinators[tabID]?.load(URLRequest(url: url), in: wv)
+        coordinators[tabID]?.load(URLRequest(url: url), in: wv, explicitTransientNavigation: explicitTransientNavigation)
     }
 
     func mountedWebView(for tabID: UUID) -> WKWebView? { entries[tabID] }
@@ -161,9 +161,10 @@ final class WebViewPool: ObservableObject {
             }
         }
         bridge.onOpenExternal = { [weak self, weak store] url, newTab in
-            guard let self, let store, store.activeTabID == tabID,
+            guard let self, let store, store.activeTabID == tabID, store.presentedTabID == tabID,
                   let source = store.tabs.first(where: { $0.id == tabID && !$0.isHome }),
                   let sourceWebView = self.entries[tabID] else { return }
+            guard !store.interceptCheckedOpen(url.absoluteString) else { return }
             if newTab {
                 store.openChildTab(urlString: url.absoluteString, from: source, activate: true)
             } else {
@@ -175,6 +176,11 @@ final class WebViewPool: ObservableObject {
         let imgTrackerScript = WKUserScript(source: WebViewScripts.imgTrackerJS, injectionTime: .atDocumentStart,
                                             forMainFrameOnly: false, in: TabWebCoordinator.imageWorld)
         config.userContentController.addUserScript(imgTrackerScript)
+        if store.transientSession?.tab.id == tabID {
+            let linkIntent = WKUserScript(source: WebViewScripts.transientLinkIntentJS, injectionTime: .atDocumentStart,
+                                          forMainFrameOnly: true, in: TabWebCoordinator.imageWorld)
+            config.userContentController.addUserScript(linkIntent)
+        }
 
         // v0.2.17: Chèn CSS chặn cục bộ ngay từ .atDocumentStart để không thoáng hiện ~1s khi tải trang / F5
         if !store.blockedAdDomains.isEmpty || !store.blockedMediaPatterns.isEmpty {
@@ -222,7 +228,7 @@ final class WebViewPool: ObservableObject {
         let newChild = store.consumeNewChild(tab.id)
         initialLoads[tabID] = { [weak self, weak wv, weak coord, weak store] in
             guard let self, let wv, self.entries[tab.id] === wv, let store,
-                  let current = store.tab(withID: tab.id), !current.isHome,
+                  let current = store.tabForRendering(tab.id), !current.isHome,
                   wv.url == nil, !wv.isLoading else { return }
             let resolved = URLNormalizer.coerceInputToURL(current.urlString, engine: searchEngine)
             if let url = URL(string: resolved) {

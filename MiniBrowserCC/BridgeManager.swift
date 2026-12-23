@@ -134,7 +134,7 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
     }
 
     private var isActiveTab: Bool {
-        store?.activeTabID == tabID && store?.activeTab?.isHome == false
+        store?.activeTabID == tabID && store?.presentedTabID == tabID && store?.activeTab?.isHome == false
     }
 
     private func isCurrent(_ candidate: ExtensionDocument) -> Bool {

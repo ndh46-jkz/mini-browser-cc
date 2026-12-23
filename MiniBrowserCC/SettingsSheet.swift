@@ -11,6 +11,9 @@ struct SettingsSheet: View {
     @State private var importText = ""
     @State private var importPreview: ImportPreview?
     @State private var statusMsg = ""
+    @State private var expandedContentStatus: ContentStatusList?
+    @State private var editingChecked: CheckedEntry?
+    @State private var checkedNote = ""
     @State private var openRouterKey = ""
     @State private var aiStudioKey = ""
     @State private var aiStatusMsg = ""
@@ -184,41 +187,7 @@ struct SettingsSheet: View {
                     .pickerStyle(.segmented)
                 }
 
-                Section("Đã kiểm tra & cảnh báo trùng") {
-                    NavigationLink {
-                        CheckedListView(store: store)
-                    } label: {
-                        HStack {
-                            Label("Đã kiểm tra", systemImage: "checkmark.circle.fill")
-                                .foregroundColor(.primary)
-                            Spacer()
-                            Text("\(store.checkedEntries.count)")
-                                .font(.subheadline)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-
-                    Toggle("Nhắc link đã từng đóng", isOn: $store.trackClosedHistory)
-                    Text("Mặc định tắt trong lúc xếp lại URL từ Cốc Cốc/Safari. Khi tắt sẽ ngừng ghi luôn vào kho phụ; mục Đã kiểm tra vẫn hoạt động bình thường.")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-
-                    if store.trackClosedHistory || store.closedHistoryCount > 0 {
-                        HStack {
-                            Text("Kho phụ đã đóng")
-                            Spacer()
-                            Text("\(store.closedHistoryCount) link")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    if store.closedHistoryCount > 0 {
-                        Button("Xóa lịch sử đã đóng", role: .destructive) {
-                            store.clearClosedHistory()
-                            statusMsg = "Đã xóa lịch sử link đã đóng."
-                        }
-                    }
-                }
+                contentStatusSection
 
                 Section("Nhập / Xuất danh sách URL (.txt)") {
                     TextField("Dán danh sách link vào đây…", text: $importText, axis: .vertical)
@@ -318,6 +287,20 @@ struct SettingsSheet: View {
                 }
                 Button("Giữ lại", role: .cancel) {}
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                UndoFeedback(store: store, state: store.contentFeedback)
+            }
+            .alert("Ghi chú Đã kiểm tra", isPresented: Binding(
+                get: { editingChecked != nil },
+                set: { if !$0 { editingChecked = nil } }
+            )) {
+                TextField("Ghi chú", text: $checkedNote)
+                Button("Lưu") {
+                    if let entry = editingChecked { store.updateCheckedNote(entryID: entry.id, note: checkedNote) }
+                    editingChecked = nil
+                }
+                Button("Hủy", role: .cancel) { editingChecked = nil }
+            }
             .confirmationDialog("Xóa toàn bộ API key đã lưu?", isPresented: $showClearKeysConfirm, titleVisibility: .visible) {
                 Button("Xóa hết key", role: .destructive) {
                     aiStatusMsg = AIProvider.allCases.map { provider in
@@ -364,6 +347,79 @@ struct SettingsSheet: View {
         }
     }
 
+    private var contentStatusSection: some View {
+        Section("Trạng thái nội dung") {
+            Toggle("Chặn mở link đã kiểm tra", isOn: $store.blockCheckedContent)
+            Toggle("Theo dõi Đã mở", isOn: $store.trackClosedHistory)
+            if store.closedHistoryReadFailed {
+                Text("Không đọc được dữ liệu Đã mở. Tệp gốc vẫn còn.")
+                    .foregroundColor(.red)
+            }
+            contentStatusHeader(.checked, count: store.checkedEntries.count)
+            if expandedContentStatus == .checked {
+                if store.checkedEntries.isEmpty { Text("Chưa có mục đã kiểm tra.").foregroundColor(.secondary) }
+                ForEach(sortedChecked) { entry in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(entry.displayURL).lineLimit(2)
+                        if let date = entry.checkedAt { Text(date, style: .date).font(.caption) }
+                        if !entry.note.isEmpty { Text(entry.note).font(.caption).lineLimit(2) }
+                    }
+                    .contextMenu {
+                        Button("Sửa ghi chú") { checkedNote = entry.note; editingChecked = entry }
+                    }
+                    .swipeActions {
+                        Button("Xóa", role: .destructive) {
+                            withAnimation(.easeOut(duration: 0.16)) { store.deleteCheckedEntry(entry.id) }
+                        }
+                    }
+                }
+            }
+            contentStatusHeader(.visited, count: store.closedHistoryCount)
+            if expandedContentStatus == .visited {
+                let visited = store.visitedEntries
+                if visited.isEmpty { Text("Chưa có mục Đã mở.").foregroundColor(.secondary) }
+                ForEach(visited) { entry in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Mục ẩn danh")
+                        Text(entry.date, style: .date).font(.caption).foregroundColor(.secondary)
+                    }
+                    .swipeActions {
+                        Button("Xóa", role: .destructive) {
+                            withAnimation(.easeOut(duration: 0.16)) { store.deleteVisitedEntry(entry) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private enum ContentStatusList {
+        case checked, visited
+
+        var title: String { self == .checked ? "Đã kiểm tra" : "Đã mở" }
+    }
+
+    private var sortedChecked: [CheckedEntry] {
+        store.checkedEntries.sorted {
+            ($0.checkedAt ?? .distantPast) > ($1.checkedAt ?? .distantPast)
+        }
+    }
+
+    private func contentStatusHeader(_ list: ContentStatusList, count: Int) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                expandedContentStatus = expandedContentStatus == list ? nil : list
+            }
+        } label: {
+            HStack {
+                Text(list.title)
+                Spacer()
+                Text("\(count)").foregroundColor(.secondary)
+                Image(systemName: expandedContentStatus == list ? "chevron.down" : "chevron.right")
+            }
+        }
+    }
+
     private struct ImportPreview: Identifiable {
         let id = UUID()
         let text: String
@@ -376,61 +432,6 @@ struct SettingsSheet: View {
     }
 }
 
-private struct CheckedListView: View {
-    @ObservedObject var store: BrowserStore
-    @State private var copiedNotice = false
-
-    private var dateFormatter: DateFormatter {
-        let df = DateFormatter()
-        df.dateFormat = "dd/MM/yyyy"
-        return df
-    }
-
-    var body: some View {
-        List {
-            if store.checkedEntries.isEmpty {
-                Text("Chưa có link Đã kiểm tra nào. Nhấn giữ dòng tab trong trình quản lý Tab để Đóng & Đã kiểm tra (toast bút chì 2s trên cao).")
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
-            } else {
-                ForEach(store.checkedEntries) { entry in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(entry.displayURL)
-                            .font(.subheadline)
-                            .lineLimit(2)
-                        HStack(spacing: 6) {
-                            Text(dateFormatter.string(from: entry.checkedAt))
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                            if !entry.note.isEmpty {
-                                Text("· \(entry.note)")
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(2)
-                            }
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-                .onDelete { offsets in
-                    store.checkedEntries.remove(atOffsets: offsets)
-                }
-            }
-        }
-        .navigationTitle("Đã kiểm tra (\(store.checkedEntries.count))")
-        .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Button {
-                    UIPasteboard.general.string = store.exportCheckedAsText()
-                    copiedNotice = true
-                } label: {
-                    Image(systemName: copiedNotice ? "checkmark" : "doc.on.doc")
-                }
-                .disabled(store.checkedEntries.isEmpty)
-            }
-        }
-    }
-}
 
 extension View {
     @ViewBuilder

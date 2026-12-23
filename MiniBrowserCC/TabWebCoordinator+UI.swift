@@ -85,6 +85,10 @@ extension TabWebCoordinator: WKUIDelegate {
         }
 
         guard observes(webView) else { return nil }
+        if bridge?.store?.transientSession?.tab.id == tab.id {
+            followTransientPopup(navigationAction, in: webView)
+            return nil
+        }
         onOpenInGroup(tab, url.absoluteString, selectedController(for: webView) != nil)
         return nil
     }
@@ -184,6 +188,17 @@ extension TabWebCoordinator: WKUIDelegate {
             let urlStr = linkURL.absoluteString
             let config = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self, weak webView] _ in
                 guard let webView, self?.pageEpoch.value == epoch, self?.selectedController(for: webView) != nil else { return nil }
+                if self?.bridge?.store?.transientSession?.tab.id == currentTab.id {
+                    let open = UIAction(title: "Mở liên kết", image: UIImage(systemName: "arrow.right.square")) { _ in
+                        guard isCurrent() else { return }
+                        self?.onOpenInGroup(currentTab, urlStr, true)
+                    }
+                    let copy = UIAction(title: "Copy link sạch", image: UIImage(systemName: "doc.on.doc")) { _ in
+                        guard isCurrent() else { return }
+                        UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(urlStr)
+                    }
+                    return UIMenu(title: linkURL.host ?? urlStr, children: [open, copy])
+                }
                 var items: [UIMenuElement] = [
                     UIAction(title: "Mở trong nhóm (chuyển tới)", image: UIImage(systemName: "arrow.right.square")) { _ in
                         guard isCurrent() else { return }

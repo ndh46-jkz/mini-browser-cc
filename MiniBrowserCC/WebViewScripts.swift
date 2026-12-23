@@ -37,6 +37,18 @@ enum WebViewScripts {
     })();
     """
 
+    static let transientLinkIntentJS = """
+        if (window === window.top) {
+            document.addEventListener('click', function(event) {
+                if (!event.isTrusted || event.button !== 0) return;
+                var path = event.composedPath ? event.composedPath() : [event.target];
+                var anchor = path.find(function(node) { return node && node.localName === 'a' && node.href; });
+                if (!anchor || anchor.hasAttribute('download') || !/^https?:[/][/]/i.test(anchor.href)) return;
+                try { window.webkit.messageHandlers.miniccImageGesture.postMessage({ trustedLink: anchor.href }); } catch (_) {}
+            }, { passive: true, capture: true });
+        }
+    """
+
     static let autoPiPJS = """
     (function() {
         if (window.__miniccAutoPiPInstalled) return;

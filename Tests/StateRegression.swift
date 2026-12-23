@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 #if canImport(Combine)
 import Combine
 #endif
@@ -165,7 +166,187 @@ struct StateRegression {
         precondition(!restoredChildStore.isNewChild(newChild.id))
         restoredChildStore.replaceTabs(restoredChildStore.tabs.filter { $0.id != mother.id })
         precondition(restoredChildStore.smartBackParent(for: backgroundChild) == nil)
+        let contentDirectory = dir.appendingPathComponent("content-status")
+        try files.createDirectory(at: contentDirectory, withIntermediateDirectories: false)
+        try verifyContentAndTransient(in: contentDirectory)
         print("State regression passed")
+    }
+
+    private static func verifyContentAndTransient(in dir: URL) throws {
+        let diagnostics = Diagnostics(directory: nil)
+        let files = FileManager.default
+        let state = dir.appendingPathComponent("minibrowser_state.json")
+        let sidecar = dir.appendingPathComponent("seen_closed_hashes.json")
+        let primary = BrowserTab(urlString: "https://example.test/checked", title: "Checked")
+        let old = BrowserTab(urlString: "https://example.test/old", title: "Old")
+        let normal = BrowserTab(urlString: primary.urlString, title: "Existing")
+        let other = BrowserTab(urlString: "https://example.test/other", title: "Other")
+        func hash(_ key: String) -> String {
+            SHA256.hash(data: Data(key.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+        }
+        let overlap = hash(primary.normalizedKey)
+        let oldHash = hash(old.normalizedKey)
+        let legacyDate = Date(timeIntervalSinceReferenceDate: floor(Date().timeIntervalSinceReferenceDate - 10))
+        let legacy = try JSONEncoder().encode([overlap: legacyDate, oldHash: legacyDate])
+        try legacy.write(to: sidecar)
+        let seed = BrowserStore(documents: dir, diagnostics: diagnostics)
+        seed.replaceTabs([normal, other])
+        seed.selectTab(other.id)
+        seed.checkedEntries = [CheckedEntry(normalizedURL: primary.normalizedKey,
+                                            displayURL: primary.urlString, note: "Legacy", checkedAt: nil)]
+        seed.flushSaveState()
+        var payload = try JSONSerialization.jsonObject(with: Data(contentsOf: state)) as! [String: Any]
+        payload["visitedHashes"] = nil
+        payload["blockCheckedContent"] = nil
+        let oldSnapshot = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        try oldSnapshot.write(to: state)
+        let store = BrowserStore(documents: dir, diagnostics: diagnostics)
+        precondition(store.tabs.map(\.id) == [normal.id, other.id] && store.activeTabID == other.id)
+        precondition(!store.trackClosedHistory && !store.blockCheckedContent)
+        precondition(store.checkedEntries.only?.checkedAt == nil)
+        precondition(store.visitedEntries == [VisitedEntry(id: oldHash, date: legacyDate)])
+        store.flushSaveState()
+        let backup = try Data(contentsOf: state.appendingPathExtension("before-content-status"))
+        let sidecarReadback = try Data(contentsOf: sidecar)
+        precondition(backup == oldSnapshot && sidecarReadback == legacy)
+        let reopened = BrowserStore(documents: dir, diagnostics: diagnostics)
+        precondition(reopened.visitedEntries == store.visitedEntries)
+        precondition(reopened.checkedEntries == store.checkedEntries)
+
+        let list = store.tabListSnapshot()
+        let revision = store.tabListChanges.revision
+        let legacyChecked = store.checkedEntries[0]
+        store.deleteCheckedEntry(legacyChecked.id)
+        store.deleteVisitedEntry(VisitedEntry(id: oldHash, date: legacyDate))
+        store.showOpenedToast(tabID: other.id, label: "Informational")
+        precondition(store.contentFeedback.undoDepth == 2)
+        precondition(store.tabListChanges.revision == revision && store.tabListSnapshot() === list)
+        precondition(store.undoLastAction() && store.checkedEntries.isEmpty)
+        precondition(store.undoLastAction() && store.checkedEntries == [legacyChecked])
+        precondition(store.closedDate(for: primary.urlString) == nil)
+
+        store.trackClosedHistory = true
+        store.replaceTabs([normal, old, other])
+        let savedSelection = store.activeTabID
+        precondition(store.requestTabClose(old.id, checkedURL: old.urlString, undoable: true) == nil)
+        precondition(store.tab(withID: old.id) == nil)
+        precondition(store.checkedEntry(for: old.urlString) != nil && store.visitedEntries.isEmpty)
+        store.flushSaveState()
+        let committed = BrowserStore(documents: dir, diagnostics: diagnostics)
+        precondition(committed.tab(withID: old.id) == nil && committed.checkedEntry(for: old.urlString) != nil)
+        precondition(committed.visitedEntries.isEmpty && committed.contentFeedback.undoDepth == 0)
+        precondition(store.undoLastAction())
+        precondition(store.tabs.map(\.id) == [normal.id, old.id, other.id])
+        precondition(store.closedDate(for: old.urlString) == legacyDate && store.checkedEntry(for: old.urlString) == nil)
+        precondition(store.activeTabID == savedSelection)
+
+        _ = store.requestTabClose(normal.id, checkedURL: normal.urlString, undoable: true)
+        precondition(store.undoLastAction() && store.checkedEntries == [legacyChecked])
+        _ = store.requestTabClose(old.id, checkedURL: old.urlString, undoable: true)
+        let checkedID = store.checkedEntry(for: old.urlString)!.id
+        store.updateCheckedNote(entryID: checkedID, note: "New edit")
+        precondition(!store.undoLastAction() && store.contentFeedback.undoWasStale)
+        precondition(store.tab(withID: old.id) == nil && store.checkedEntry(for: old.urlString)?.note == "New edit")
+
+        let child1 = BrowserTab(urlString: "https://example.test/one", title: "One", groupRootID: other.id)
+        let child2 = BrowserTab(urlString: "https://example.test/two", title: "Two", groupRootID: other.id)
+        store.replaceTabs([normal, child1, other, child2])
+        store.selectTab(other.id)
+        let graph = store.tabs
+        let branch = store.requestTabClose(other.id, undoable: true)!
+        precondition(store.confirmTabClose(branch, choice: .branch))
+        precondition(store.tabs.map(\.id) == [normal.id] && store.contentFeedback.undoDepth == 1)
+        precondition(store.undoLastAction() && store.activeTabID == other.id)
+        precondition(store.tabs.map(\.id) == graph.map(\.id) && store.childTabs(of: other.id).count == 2)
+        let promotion = store.requestTabClose(other.id, undoable: true)!
+        precondition(store.confirmTabClose(promotion, choice: .promote))
+        precondition(store.undoLastAction())
+        precondition(store.childTabs(of: other.id).map(\.id) == [child1.id, child2.id])
+        store.flushSaveState()
+
+        store.blockCheckedContent = true
+        precondition(store.interceptCheckedOpen(primary.urlString))
+        let prompt = store.checkedOpenPrompt!
+        precondition(store.openTransient(prompt))
+        let session = store.transientSession!
+        precondition(session.tab.id != normal.id && store.presentedTabID == session.tab.id)
+        precondition(store.tab(withID: session.tab.id) == nil && store.tab(withID: normal.id)?.title == "Existing")
+        precondition(!store.openTransient(prompt))
+        store.flushSaveState()
+        let restored = BrowserStore(documents: dir, diagnostics: diagnostics)
+        precondition(restored.transientSession == nil && restored.activeTabID == other.id)
+        precondition(restored.blockCheckedContent && restored.checkedEntry(for: primary.urlString) == legacyChecked)
+        let destination = URL(string: "https://example.test/destination")!
+        precondition(TransientNavigationIntent(session: session, destination: destination, mainFrame: false,
+                                               differentDocument: true, explicit: true) == nil)
+        precondition(TransientNavigationIntent(session: session, destination: destination, mainFrame: true,
+                                               differentDocument: true, explicit: false) == nil)
+        precondition(TransientNavigationIntent(session: session, destination: URL(string: primary.urlString)!, mainFrame: true,
+                                               differentDocument: true, explicit: true) == nil)
+        precondition(TransientNavigationIntent(session: session, destination: destination, mainFrame: true,
+                                               differentDocument: false, explicit: true) == nil)
+        let intent = TransientNavigationIntent(session: session, destination: destination, mainFrame: true,
+                                               differentDocument: true, explicit: true)!
+        precondition(!intent.accepts(finalURL: destination, httpStatus: 200, redirected: true))
+        precondition(!intent.accepts(finalURL: destination, httpStatus: 404, redirected: false))
+        precondition(!intent.accepts(finalURL: nil, httpStatus: nil, redirected: false))
+        precondition(intent.accepts(finalURL: destination, httpStatus: 200, redirected: false))
+        precondition(!store.promoteTransient(session.id, tabID: session.tab.id, url: old.urlString, title: "Checked B"))
+        precondition(store.interceptCheckedOpen(old.urlString) && !store.openTransient(store.checkedOpenPrompt!))
+        store.dismissCheckedOpenPrompt(store.checkedOpenPrompt!.id)
+        precondition(store.selectTab(other.id))
+        precondition(!store.cleanTransient(session.id, pipTabID: session.tab.id, authTabID: nil))
+        precondition(!store.cleanTransient(session.id, pipTabID: nil, authTabID: session.tab.id))
+        precondition(!store.cleanTransient(UUID(), pipTabID: nil, authTabID: nil))
+        precondition(store.interceptCheckedOpen(primary.urlString) && store.openTransient(store.checkedOpenPrompt!))
+        precondition(!store.cleanTransient(session.id, pipTabID: nil, authTabID: nil))
+        precondition(store.promoteTransient(session.id, tabID: session.tab.id, url: destination.absoluteString, title: "Promoted"))
+        precondition(store.transientSession == nil && store.presentedTabID == session.tab.id)
+        precondition(store.tab(withID: session.tab.id)?.groupRootID == nil)
+        precondition(!store.cleanTransient(session.id, pipTabID: nil, authTabID: nil))
+        precondition(store.checkedEntry(for: primary.urlString) == legacyChecked)
+        precondition(store.interceptCheckedOpen(primary.urlString) && store.openTransient(store.checkedOpenPrompt!))
+        let secondSession = store.transientSession!
+        precondition(store.selectTab(other.id))
+        precondition(store.cleanTransient(secondSession.id, pipTabID: nil, authTabID: nil))
+        precondition(store.tab(withID: normal.id)?.urlString == primary.urlString)
+
+        var large = (0..<2_500).map { index in
+            CheckedEntry(normalizedURL: "https://example.test/item/\(index)",
+                         displayURL: "https://example.test/item/\(index)", note: "")
+        }
+        large.append(legacyChecked)
+        store.checkedEntries = large
+        let initial = store.tabListSnapshot()
+        store.deleteCheckedEntry(large[2_000].id)
+        precondition(store.undoLastAction() && store.checkedEntries == large)
+        precondition(store.tabListSnapshot() === initial)
+
+        let manyVisited = dir.appendingPathComponent("visited-stress")
+        try files.createDirectory(at: manyVisited, withIntermediateDirectories: false)
+        let hashed = Dictionary(uniqueKeysWithValues: (0..<2_000).map { index in
+            (String(format: "%016x", index), legacyDate.addingTimeInterval(Double(-index)))
+        })
+        try JSONEncoder().encode(hashed).write(to: manyVisited.appendingPathComponent(sidecar.lastPathComponent))
+        let historyStore = BrowserStore(documents: manyVisited, diagnostics: diagnostics)
+        let historyRows = historyStore.visitedEntries
+        precondition(historyRows.count == 2_000 && historyRows.first?.date == legacyDate)
+        let historySnapshot = historyStore.tabListSnapshot()
+        historyStore.deleteVisitedEntry(historyRows[1_400])
+        precondition(historyStore.visitedEntries.count == 1_999)
+        precondition(historyStore.undoLastAction() && historyStore.visitedEntries == historyRows)
+        precondition(historyStore.tabListSnapshot() === historySnapshot)
+
+        let corrupt = dir.appendingPathComponent("corrupt")
+        try files.createDirectory(at: corrupt, withIntermediateDirectories: false)
+        let corruptSidecar = corrupt.appendingPathComponent(sidecar.lastPathComponent)
+        let bad = Data("invalid legacy JSON".utf8)
+        try bad.write(to: corruptSidecar)
+        let safe = BrowserStore(documents: corrupt, diagnostics: diagnostics)
+        precondition(safe.closedHistoryReadFailed && !safe.recoveryRequired && safe.tabs.count == 1)
+        safe.flushSaveState()
+        let retained = try Data(contentsOf: corruptSidecar)
+        precondition(retained == bad)
     }
 
     private static func verifyTabPresentation(in directory: URL, size: Int) throws {

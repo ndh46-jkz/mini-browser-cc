@@ -180,7 +180,48 @@ struct CheckedEntry: Identifiable, Codable, Equatable {
     var normalizedURL: String
     var displayURL: String
     var note: String
-    var checkedAt: Date = Date()
+    var checkedAt: Date? = Date()
+}
+
+struct TransientSession: Equatable {
+    let id = UUID()
+    let initialKey: String
+    var tab: BrowserTab
+    var isPresented = true
+}
+
+struct TransientNavigationIntent {
+    let sessionID: UUID
+    let destination: URL
+
+    init?(session: TransientSession, destination: URL, mainFrame: Bool,
+          differentDocument: Bool, explicit: Bool) {
+        guard session.isPresented, mainFrame, differentDocument, explicit,
+              URLNormalizer.normalize(destination.absoluteString) != session.initialKey else { return nil }
+        self.sessionID = session.id
+        self.destination = destination
+    }
+
+    func accepts(finalURL: URL?, httpStatus: Int?, redirected: Bool) -> Bool {
+        !redirected && finalURL == destination && (httpStatus ?? 200) < 400
+    }
+}
+
+struct CheckedOpenPrompt: Identifiable, Equatable {
+    let id = UUID()
+    let url: String
+    let origin: UUID?
+}
+
+struct VisitedEntry: Identifiable, Equatable {
+    let id: String
+    let date: Date
+}
+
+final class ContentFeedback: ObservableObject {
+    @Published fileprivate(set) var undoDepth = 0
+    @Published fileprivate(set) var undoWasStale = false
+    fileprivate(set) var lastAction = ""
 }
 
 struct CheckedToast: Identifiable, Equatable {
@@ -200,8 +241,6 @@ struct DuplicateTabToast: Identifiable, Equatable {
     let tabID: UUID
     let title: String
     let message: String
-    var isAdoption: Bool = false
-    var canUndo: Bool = false
 }
 
 struct SeenLinkToast: Identifiable, Equatable {
@@ -307,6 +346,7 @@ struct TabCloseConfirmation {
     let childIDs: Set<UUID>
     let checkedURL: String?
     let staged: Bool
+    var undoable = false
 }
 
 enum TabBranchClose { case branch, promote, dissolve }
@@ -604,6 +644,7 @@ final class BrowserStore: ObservableObject {
         guard let id, positions[id] != nil, !pendingDeletedIDs.contains(id) else { return false }
         let metric = diagnostics.begin()
         defer { diagnostics.end(.tabSelect, metric) }
+        leaveTransient()
         if activeTabID != id { activeTabID = id }
         return true
     }
@@ -645,16 +686,19 @@ final class BrowserStore: ObservableObject {
         discardUnavailableToasts()
     }
 
-    private func replaceTabs(_ updated: [BrowserTab], selecting selected: UUID?) {
+    private func replaceTabs(_ updated: [BrowserTab], selecting selected: UUID?, touchSelection: Bool = true) {
         listMutationDepth += 1
         defer { finishTabListUpdate() }
         var updated = updated
-        if selected != activeTabID, let index = updated.firstIndex(where: { $0.id == selected }) {
+        if touchSelection, selected != activeTabID, let index = updated.firstIndex(where: { $0.id == selected }) {
             updated[index].lastAccessedAt = Date()
         }
         isReplacingSelection = true
         replaceTabs(updated)
-        if selected != activeTabID { activeTabID = selected }
+        if selected != activeTabID {
+            if touchSelection { leaveTransient() }
+            activeTabID = selected
+        }
         isReplacingSelection = false
     }
 
@@ -686,6 +730,14 @@ final class BrowserStore: ObservableObject {
 
     @discardableResult
     func updateMetadata(tabID: UUID, url: String, title: String) -> Bool {
+        if var session = transientSession, session.tab.id == tabID {
+            if session.tab.urlString != url || session.tab.title != title {
+                session.tab.urlString = url
+                session.tab.title = title
+                transientSession = session
+            }
+            return true
+        }
         guard let index = positions[tabID], !tabs[index].isHome else { return false }
         var tab = tabs[index]
         tab.urlString = url
@@ -787,7 +839,13 @@ final class BrowserStore: ObservableObject {
     @Published var blockedMediaPatterns: [String] = [] {
         didSet { if oldValue != blockedMediaPatterns { markStateDirty() } }
     }
-    @Published var closedHistoryCount: Int = 0
+    let contentFeedback = ContentFeedback()
+    private var undoActions: [(title: String, undo: (BrowserStore) -> Bool)] = []
+    @Published private(set) var closedHistoryCount = 0
+    @Published private(set) var closedHistoryReadFailed = false
+    @Published var blockCheckedContent = false {
+        didSet { if oldValue != blockCheckedContent { markStateDirty() } }
+    }
     @Published var pendingMediaURLs: [String] = []
     @Published var activeCheckedToast: CheckedToast?
     @Published var activeOpenedToast: OpenedTabToast?
@@ -804,7 +862,13 @@ final class BrowserStore: ObservableObject {
     private var openToastDismissWorkItem: DispatchWorkItem?
     private var dupToastDismissWorkItem: DispatchWorkItem?
     private var seenToastDismissWorkItem: DispatchWorkItem?
-    private var closedHistory: [String: Date] = [:]
+    private var closedHistory: [String: Date] = [:] {
+        didSet {
+            if closedHistoryCount != closedHistory.count { closedHistoryCount = closedHistory.count }
+            if oldValue != closedHistory { markStateDirty() }
+        }
+    }
+    private var loadedEmbeddedHistory = false
     private let maxClosedHistoryCount = 2000
     private let closedHistoryTTL: TimeInterval = 90 * 24 * 3600
     private let saveQueue = DispatchQueue(label: "local.minibrowser.cc.save", qos: .utility)
@@ -841,6 +905,99 @@ final class BrowserStore: ObservableObject {
 
     private var closedHistoryURL: URL {
         documents.appendingPathComponent("seen_closed_hashes.json")
+    }
+
+    @Published private(set) var transientSession: TransientSession? {
+        didSet {
+            if oldValue?.id != transientSession?.id || oldValue?.isPresented != transientSession?.isPresented {
+                didChangeTabList()
+            }
+        }
+    }
+    @Published private(set) var checkedOpenPrompt: CheckedOpenPrompt?
+    var presentedTab: BrowserTab? {
+        if let session = transientSession, session.isPresented { return session.tab }
+        return activeTab
+    }
+    var presentedTabID: UUID? {
+        if let session = transientSession, session.isPresented { return session.tab.id }
+        return activeTabID
+    }
+
+    func tabForRendering(_ id: UUID) -> BrowserTab? {
+        if let session = transientSession, session.tab.id == id { return session.tab }
+        return tab(withID: id)
+    }
+
+    @discardableResult
+    func interceptCheckedOpen(_ url: String) -> Bool {
+        guard checkedEntry(for: url) != nil else { return false }
+        if !blockCheckedContent {
+            showSeenToastIfNeeded(for: url)
+            return false
+        }
+        checkedOpenPrompt = CheckedOpenPrompt(url: url, origin: presentedTabID)
+        return true
+    }
+
+    func dismissCheckedOpenPrompt(_ id: UUID) {
+        if checkedOpenPrompt?.id == id { checkedOpenPrompt = nil }
+    }
+
+    @discardableResult
+    func openTransient(_ prompt: CheckedOpenPrompt) -> Bool {
+        guard checkedOpenPrompt?.id == prompt.id, prompt.origin == presentedTabID,
+              checkedEntry(for: prompt.url) != nil,
+              let scheme = URL(string: prompt.url)?.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return false }
+        let key = URLNormalizer.normalize(prompt.url)
+        if let existing = transientSession {
+            guard existing.initialKey == key else { return false }
+            transientSession?.isPresented = true
+        } else {
+            transientSession = TransientSession(initialKey: key,
+                                                tab: BrowserTab(urlString: prompt.url, title: "Đang tải…"))
+        }
+        checkedOpenPrompt = nil
+        return true
+    }
+
+    func leaveTransient() {
+        if transientSession?.isPresented == true { transientSession?.isPresented = false }
+    }
+
+    @discardableResult
+    func resumeTransient(_ id: UUID) -> Bool {
+        guard transientSession?.id == id else { return false }
+        transientSession?.isPresented = true
+        return true
+    }
+
+    @discardableResult
+    func cleanTransient(_ id: UUID, pipTabID: UUID?, authTabID: UUID?) -> Bool {
+        guard let session = transientSession, session.id == id, !session.isPresented,
+              session.tab.id != pipTabID, session.tab.id != authTabID else { return false }
+        transientSession = nil
+        onTabClosed?(session.tab.id)
+        return true
+    }
+
+    @discardableResult
+    func promoteTransient(_ id: UUID, tabID: UUID, url: String, title: String) -> Bool {
+        guard let session = transientSession, session.id == id, session.tab.id == tabID,
+              session.isPresented, let scheme = URL(string: url)?.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              URLNormalizer.normalize(url) != session.initialKey,
+              !blockCheckedContent || checkedEntry(for: url) == nil,
+              positions[tabID] == nil else { return false }
+        var tab = session.tab
+        tab.urlString = url
+        tab.title = title
+        listMutationDepth += 1
+        defer { finishTabListUpdate() }
+        replaceTabs([tab] + tabs, selecting: tab.id)
+        transientSession = nil
+        return true
     }
 
     var activeTab: BrowserTab? {
@@ -982,10 +1139,7 @@ final class BrowserStore: ObservableObject {
         }
     }
 
-    func showDuplicateToast(for tab: BrowserTab,
-                            customMessage: String? = nil,
-                            isAdoption: Bool = false,
-                            canUndo: Bool = false) {
+    func showDuplicateToast(for tab: BrowserTab, customMessage: String? = nil) {
         let inSystem = tab.groupRootID != nil || childrenByRoot[tab.id] != nil
         let msg = customMessage ?? (inSystem ? "Tab này đã mở sẵn ở nhóm khác — đã chuyển tới" : "Tab này đã mở sẵn — đã chuyển tới")
         let displayTitle = tab.title.isEmpty ? tab.domain : tab.title
@@ -994,9 +1148,7 @@ final class BrowserStore: ObservableObject {
             activeDuplicateToast = DuplicateTabToast(
                 tabID: tab.id,
                 title: displayTitle,
-                message: msg,
-                isAdoption: isAdoption,
-                canUndo: canUndo
+                message: msg
             )
         }
         let work = DispatchWorkItem { [weak self] in
@@ -1005,7 +1157,7 @@ final class BrowserStore: ObservableObject {
             }
         }
         dupToastDismissWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + (canUndo ? 4.0 : 3.0), execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
     }
 
     func dismissDuplicateToast() {
@@ -1045,9 +1197,9 @@ final class BrowserStore: ObservableObject {
             if let adopted = adoptStandaloneTab(existing, into: targetRootID) {
                 if activate {
                     selectTab(adopted.id)
-                    showDuplicateToast(for: adopted, customMessage: "Đã đưa vào nhóm", isAdoption: true, canUndo: true)
+                    showDuplicateToast(for: adopted, customMessage: "Đã thêm vào nhóm")
                 } else {
-                    showOpenedToast(tabID: adopted.id, label: "Đã đưa vào nhóm (nền)")
+                    showOpenedToast(tabID: adopted.id, label: "Đã thêm vào nhóm (nền)")
                 }
                 return adopted
             }
@@ -1087,7 +1239,20 @@ final class BrowserStore: ObservableObject {
         adopted.wasAdopted = true
         adopted.isHomeFromHold = nil
         adopted.prevTabID = nil
+        let before = tabs[index]
         replaceTab(adopted, at: index)
+        registerUndo("Đã thêm vào nhóm") { store in
+            guard let index = store.positions[adopted.id] else { return false }
+            var live = store.tabs[index]
+            let lastAccessed = live.lastAccessedAt
+            live.lastAccessedAt = adopted.lastAccessedAt
+            guard live == adopted else { return false }
+            var restored = before
+            restored.lastAccessedAt = lastAccessed
+            store.replaceTab(restored, at: index)
+            store.dismissDuplicateToast()
+            return true
+        }
         return adopted
     }
 
@@ -1115,12 +1280,6 @@ final class BrowserStore: ObservableObject {
         replaceTab(tab, at: index)
     }
 
-    /// D4 (F-11): Hoàn tác nhận nuôi ngay từ toast xanh — đưa tab về đứng lẻ và giữ nguyên `groupTag`.
-    func undoAdoption(tabID: UUID) {
-        detachChildTab(tabID)
-        dismissDuplicateToast()
-    }
-
     private func nextActiveTabID(afterClosing closing: [BrowserTab], among survivors: [BrowserTab]) -> UUID? {
         if closeTabJumpMode == .parent {
             let reference = closing.first { $0.id == activeTabID } ?? closing.first
@@ -1139,10 +1298,12 @@ final class BrowserStore: ObservableObject {
         applyClosePlan(TabClosePlan(closing: [id], childrenByRoot: [:]))
     }
 
-    func requestTabClose(_ id: UUID, checkedURL: String? = nil, staged: Bool = false) -> TabCloseConfirmation? {
+    func requestTabClose(_ id: UUID, checkedURL: String? = nil, staged: Bool = false, undoable: Bool = false) -> TabCloseConfirmation? {
         let metric = diagnostics.begin()
         defer { diagnostics.end(.tabClose, metric) }
         guard positions[id] != nil, !pendingDeletedIDs.contains(id) else { return nil }
+        if undoable, let checkedURL,
+           tab(withID: id)?.normalizedKey != URLNormalizer.normalize(checkedURL) { return nil }
         var children = visibleChildIDs(of: id)
         if !staged && children.isEmpty && !pendingTabCloses.isEmpty {
             commitPendingTabCloses()
@@ -1150,7 +1311,7 @@ final class BrowserStore: ObservableObject {
             children = visibleChildIDs(of: id)
         }
         if !children.isEmpty {
-            return TabCloseConfirmation(tabID: id, childIDs: children, checkedURL: checkedURL, staged: staged)
+            return TabCloseConfirmation(tabID: id, childIDs: children, checkedURL: checkedURL, staged: staged, undoable: undoable)
         }
         let batch = PendingTabClose(ids: [id], confirmedChildren: [], checkedURL: checkedURL)
         if staged {
@@ -1158,7 +1319,7 @@ final class BrowserStore: ObservableObject {
         } else {
             var plan = TabClosePlan(closing: [id], childrenByRoot: [:])
             if let checkedURL { plan.checkedURLs[id] = checkedURL }
-            applyClosePlan(plan)
+            applyClosePlan(plan, undoable: undoable)
         }
         return nil
     }
@@ -1170,12 +1331,14 @@ final class BrowserStore: ObservableObject {
         if choice == .promote { diagnostics.count(.deletePromotion) }
         let ids = choice == .branch ? [id] + Array(request.childIDs) : [id]
         let batch = PendingTabClose(ids: ids, confirmedChildren: request.childIDs, checkedURL: request.checkedURL)
-        if choice == .promote || (request.staged && choice == .branch) {
+        if !request.undoable && (choice == .promote || (request.staged && choice == .branch)) {
             stageTabClose(batch)
         } else {
             commitPendingTabCloses()
             guard visibleChildIDs(of: id) == request.childIDs else { return false }
-            applyClosePlan(makeClosePlan([batch], dissolve: choice == .dissolve))
+            if let checked = request.checkedURL,
+               tab(withID: id)?.normalizedKey != URLNormalizer.normalize(checked) { return false }
+            applyClosePlan(makeClosePlan([batch], dissolve: choice == .dissolve), undoable: request.undoable)
         }
         return true
     }
@@ -1291,20 +1454,54 @@ final class BrowserStore: ObservableObject {
         flushSaveState()
     }
 
-    private func applyClosePlan(_ plan: TabClosePlan) {
+    private struct RemovedTab {
+        let tab: BrowserTab
+        let index: Int
+        let nextSurvivor: UUID?
+    }
+
+    private func applyClosePlan(_ plan: TabClosePlan, undoable: Bool = false) {
         guard !plan.closing.isEmpty else { return }
         let closing = tabs.filter { plan.closing.contains($0.id) }
+        let beforeActive = activeTabID
+        let beforeNewChildren = undoable ? newChildIDs.intersection(plan.closing) : []
+        let beforeVisited = undoable && trackClosedHistory ? closedHistory : [:]
+        var removed: [RemovedTab] = []
+        var graph: [UUID: BrowserTab] = [:]
+        if undoable {
+            var nextSurvivor: UUID?
+            for (index, tab) in tabs.enumerated().reversed() {
+                if plan.closing.contains(tab.id) {
+                    removed.append(RemovedTab(tab: tab, index: index, nextSurvivor: nextSurvivor))
+                } else {
+                    nextSurvivor = tab.id
+                    if plan.rootByTab[tab.id] != nil { graph[tab.id] = tab }
+                }
+            }
+        }
+
+        var addedChecked: [CheckedEntry] = []
+        var checkedPredecessors: [String: Date] = [:]
         var entries: [CheckedEntry] = []
         for var tab in closing {
             if let checkedURL = plan.checkedURLs[tab.id] {
                 tab.urlString = checkedURL
-                if !tab.isHome { entries.append(upsertCheckedEntry(for: tab, note: nil)) }
+                guard !tab.isHome else { continue }
+                let existing = checkedEntry(for: checkedURL)
+                let hash = contentHash(normalizedURL: tab.normalizedKey)
+                checkedPredecessors[hash] = closedHistory[hash]
+                let entry = existing ?? upsertCheckedEntry(for: tab, note: nil)
+                if existing == nil { addedChecked.append(entry) }
+                entries.append(entry)
+                closedHistory.removeValue(forKey: hash)
             }
         }
         var survivors = tabs.compactMap(plan.project)
         var selection = activeTabID
+        var placeholder: BrowserTab?
         if survivors.isEmpty {
             let fresh = BrowserTab(urlString: URLNormalizer.homeURL, title: "Trang chủ")
+            placeholder = fresh
             survivors = [fresh]
             selection = fresh.id
         } else if let active = selection, plan.closing.contains(active) {
@@ -1314,7 +1511,114 @@ final class BrowserStore: ObservableObject {
         replaceTabs(survivors, selecting: selection)
         recordClosedTabs(closing)
         for tab in closing { onTabClosed?(tab.id) }
+
+        if undoable {
+            let moved = graph.compactMapValues { tab(withID: $0.id) }
+            let before = beforeVisited.merging(checkedPredecessors) { _, earlier in earlier }
+            let keys = Set(before.keys).union(trackClosedHistory ? Set(closedHistory.keys) : Set(checkedPredecessors.keys))
+            let changedKeys = keys.filter { before[$0] != closedHistory[$0] }
+            let expectedVisited = closedHistory.filter { changedKeys.contains($0.key) }
+            let restoreVisited = before.filter { changedKeys.contains($0.key) }
+            let expectedPlaceholder = placeholder.flatMap { tab(withID: $0.id) }
+            let restoredKeys = Set(removed.lazy.map(\.tab).filter { !$0.isHome && !URLNormalizer.isDedupExempt($0.urlString) }
+                .map(\.normalizedKey))
+            let expectedDuplicates = Dictionary(uniqueKeysWithValues: restoredKeys.map { ($0, urlIndex.byKey[$0] ?? []) })
+            registerUndo(addedChecked.isEmpty && entries.isEmpty ? "Đã đóng tab" : "Đã đóng & Đã kiểm tra") { store in
+                guard removed.allSatisfy({ store.tab(withID: $0.tab.id) == nil }),
+                      expectedDuplicates.allSatisfy({ store.urlIndex.byKey[$0.key, default: []] == $0.value }),
+                      moved.allSatisfy({ id, expected in
+                          guard let current = store.tab(withID: id) else { return false }
+                          return current.groupRootID == expected.groupRootID &&
+                              current.wasAdopted == expected.wasAdopted && current.urlString == expected.urlString
+                      }),
+                      entries.allSatisfy({ store.checkedEntry(for: $0.displayURL) == $0 }),
+                      changedKeys.allSatisfy({ store.closedHistory[$0] == expectedVisited[$0] })
+                else { return false }
+                var restored = store.tabs.map { tab in
+                    guard let before = graph[tab.id] else { return tab }
+                    var restored = tab
+                    restored.groupRootID = before.groupRootID
+                    restored.wasAdopted = before.wasAdopted
+                    return restored
+                }
+                if let expectedPlaceholder,
+                   store.tab(withID: expectedPlaceholder.id) == expectedPlaceholder,
+                   !store.hasChildren(expectedPlaceholder.id) {
+                    restored.removeAll { $0.id == expectedPlaceholder.id }
+                }
+                for item in removed.reversed() {
+                    let index = item.nextSurvivor.map { next in
+                        restored.firstIndex { $0.id == next } ?? min(item.index, restored.count)
+                    } ?? restored.count
+                    restored.insert(item.tab, at: index)
+                }
+                guard Self.validTabGraph(restored) else { return false }
+                let inserted = Set(addedChecked.map(\.id))
+                store.checkedEntries.removeAll { inserted.contains($0.id) }
+                var history = store.closedHistory
+                for key in changedKeys { history[key] = restoreVisited[key] }
+                store.closedHistory = history
+                store.newChildIDs.formUnion(beforeNewChildren)
+                let previousSelection = store.activeTabID == selection ? beforeActive : store.activeTabID
+                let validSelection = previousSelection.flatMap { id in restored.contains { $0.id == id } ? id : nil }
+                store.replaceTabs(restored, selecting: validSelection ?? restored.first?.id, touchSelection: false)
+                return true
+            }
+        }
         if let entry = entries.last { showCheckedToast(for: entry) }
+    }
+
+    private func registerUndo(_ title: String, _ action: @escaping (BrowserStore) -> Bool) {
+        undoActions.append((title, action))
+        contentFeedback.undoWasStale = false
+        contentFeedback.lastAction = title
+        contentFeedback.undoDepth = undoActions.count
+    }
+
+    @discardableResult
+    func undoLastAction() -> Bool {
+        guard let action = undoActions.popLast() else { return false }
+        defer {
+            contentFeedback.lastAction = undoActions.last?.title ?? ""
+            contentFeedback.undoDepth = undoActions.count
+        }
+        let restored = action.undo(self)
+        contentFeedback.undoWasStale = !restored
+        return restored
+    }
+
+    func dismissStaleUndo() {
+        contentFeedback.undoWasStale = false
+    }
+
+    func deleteCheckedEntry(_ id: UUID) {
+        guard let index = checkedEntries.firstIndex(where: { $0.id == id }) else { return }
+        let entry = checkedEntries.remove(at: index)
+        registerUndo("Đã xóa mục Đã kiểm tra") { store in
+            guard !store.checkedEntries.contains(where: { $0.id == id || $0.normalizedURL == entry.normalizedURL }),
+                  store.closedHistory[store.contentHash(normalizedURL: entry.normalizedURL)] == nil else { return false }
+            store.checkedEntries.insert(entry, at: min(index, store.checkedEntries.count))
+            return true
+        }
+    }
+
+    func deleteVisitedEntry(_ entry: VisitedEntry) {
+        guard closedHistory[entry.id] == entry.date else { return }
+        closedHistory.removeValue(forKey: entry.id)
+        registerUndo("Đã xóa mục Đã mở") { store in
+            guard store.closedHistory[entry.id] == nil,
+                  !store.checkedEntries.contains(where: { store.contentHash(normalizedURL: $0.normalizedURL) == entry.id })
+            else { return false }
+            store.closedHistory[entry.id] = entry.date
+            return true
+        }
+    }
+
+    var visitedEntries: [VisitedEntry] {
+        let cutoff = Date().addingTimeInterval(-closedHistoryTTL)
+        return closedHistory.compactMap { key, date in
+            date >= cutoff ? VisitedEntry(id: key, date: date) : nil
+        }.sorted { $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date }
     }
 
     var tabListActiveRootID: UUID? { tabListActiveRootID(in: tabListSnapshot()) }
@@ -1410,7 +1714,6 @@ final class BrowserStore: ObservableObject {
     func updateCheckedNote(entryID: UUID, note: String) {
         guard let idx = checkedEntries.firstIndex(where: { $0.id == entryID }) else { return }
         checkedEntries[idx].note = note.trimmingCharacters(in: .whitespacesAndNewlines)
-        checkedEntries[idx].checkedAt = Date()
     }
 
     func showCheckedToast(for entry: CheckedEntry) {
@@ -1472,8 +1775,11 @@ final class BrowserStore: ObservableObject {
     }
 
     private func urlHash(_ urlString: String) -> String {
-        let key = URLNormalizer.normalize(urlString)
-        let digest = SHA256.hash(data: Data(key.utf8))
+        contentHash(normalizedURL: URLNormalizer.normalize(urlString))
+    }
+
+    private func contentHash(normalizedURL: String) -> String {
+        let digest = SHA256.hash(data: Data(normalizedURL.utf8))
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -1486,45 +1792,49 @@ final class BrowserStore: ObservableObject {
         }
     }
 
-    private func loadClosedHistory() {
-        guard let data = try? Data(contentsOf: closedHistoryURL),
-              var decoded = try? JSONDecoder().decode([String: Date].self, from: data) else {
-            closedHistory = [:]
-            closedHistoryCount = 0
-            return
-        }
-        let before = decoded.count
-        pruneClosedHistoryLocked(&decoded)
-        closedHistory = decoded
-        closedHistoryCount = decoded.count
-        if decoded.count != before {
-            saveClosedHistory()
-        }
-    }
-
-    private func saveClosedHistory() {
-        let snapshot = closedHistory
-        let targetURL = closedHistoryURL
-        saveQueue.async {
-            if let data = try? JSONEncoder().encode(snapshot) {
-                try? data.write(to: targetURL, options: .atomic)
+    // The V1 hash-only sidecar stays untouched as the migration backup. V2 uses
+    // the same hash/date representation inside the atomic snapshot.
+    private func migrateClosedHistoryIfNeeded() -> Bool {
+        guard !loadedEmbeddedHistory else { return false }
+        do {
+            if let data = try readIfPresent(closedHistoryURL) {
+                var history = try JSONDecoder().decode([String: Date].self, from: data)
+                for entry in checkedEntries {
+                    history.removeValue(forKey: contentHash(normalizedURL: entry.normalizedURL))
+                }
+                pruneClosedHistoryLocked(&history)
+                closedHistory = history
             }
+            if let lastValidData {
+                let backup = stateURL.appendingPathExtension("before-content-status")
+                if try readIfPresent(backup) == nil {
+                    try lastValidData.write(to: backup, options: .withoutOverwriting)
+                    guard try readIfPresent(backup) == lastValidData else { throw StateError.changed }
+                }
+            }
+            loadedEmbeddedHistory = true
+            closedHistoryReadFailed = false
+            return true
+        } catch {
+            closedHistory = [:]
+            closedHistoryReadFailed = true
+            return false
         }
     }
 
     /// Chỉ ghi khi công tắc `trackClosedHistory` đang BẬT. Khi TẮT sẽ ngừng ghi hẳn để không dính link đang dọn/nhập.
     func recordClosedTabs(_ closedTabs: [BrowserTab]) {
-        guard trackClosedHistory else { return }
+        guard trackClosedHistory, !closedHistoryReadFailed else { return }
         let now = Date()
-        var changed = false
-        for tab in closedTabs where isEligibleForSeenHistory(tab.urlString) {
-            closedHistory[urlHash(tab.urlString)] = now
-            changed = true
+        var history = closedHistory
+        let checkedKeys = Set(checkedEntries.map(\.normalizedURL))
+        for tab in closedTabs where isEligibleForSeenHistory(tab.urlString) && !checkedKeys.contains(tab.normalizedKey) {
+            history[contentHash(normalizedURL: tab.normalizedKey)] = now
         }
-        guard changed else { return }
-        pruneClosedHistoryLocked(&closedHistory, now: now)
-        closedHistoryCount = closedHistory.count
-        saveClosedHistory()
+        if closedHistory != history {
+            pruneClosedHistoryLocked(&history, now: now)
+            closedHistory = history
+        }
     }
 
     func closedDate(for urlString: String) -> Date? {
@@ -1536,26 +1846,20 @@ final class BrowserStore: ObservableObject {
 
     func clearClosedHistory() {
         closedHistory.removeAll()
-        closedHistoryCount = 0
-        let targetURL = closedHistoryURL
-        saveQueue.async {
-            try? FileManager.default.removeItem(at: targetURL)
-        }
     }
 
     /// Thứ tự ưu tiên: Đang mở (tầng 1) > Đã check > Đã đóng (mỗi lần chỉ hiện 1 cảnh báo, không chồng toast).
     func showSeenToastIfNeeded(for urlString: String) {
-        guard isEligibleForSeenHistory(urlString) else { return }
         guard activeDuplicateToast == nil, activeCheckedToast == nil else { return }
 
         let df = DateFormatter()
         df.dateFormat = "dd/MM/yyyy"
 
         if let entry = checkedEntry(for: urlString) {
-            let dateText = df.string(from: entry.checkedAt)
+            let title = entry.checkedAt.map { "Đã kiểm tra (\(df.string(from: $0)))" } ?? "Đã kiểm tra"
             let subtitle = entry.note.isEmpty ? entry.displayURL : entry.note
             presentSeenToast(SeenLinkToast(
-                title: "Đã kiểm tra (\(dateText))",
+                title: title,
                 subtitle: subtitle,
                 isChecked: true
             ))
@@ -1563,7 +1867,7 @@ final class BrowserStore: ObservableObject {
             let dateText = df.string(from: closedAt)
             let host = URL(string: urlString)?.host ?? urlString
             presentSeenToast(SeenLinkToast(
-                title: "Đã từng đóng (\(dateText))",
+                title: "Đã mở (\(dateText))",
                 subtitle: host,
                 isChecked: false
             ))
@@ -1764,6 +2068,9 @@ final class BrowserStore: ObservableObject {
         pendingTabCloses.removeAll()
         pendingDeletedIDs.removeAll()
         newChildIDs.removeAll()
+        undoActions.removeAll()
+        contentFeedback.undoDepth = 0
+        contentFeedback.undoWasStale = false
         checkedEntries.removeAll()
         clearClosedHistory()
         pendingMediaURLs.removeAll()
@@ -1820,6 +2127,8 @@ final class BrowserStore: ObservableObject {
         var blockedAdDomains: [String]?
         var blockedMediaPatterns: [String]?
         var pendingTabCloses: [PendingTabClose]?
+        var visitedHashes: [String: Date]?
+        var blockCheckedContent: Bool?
     }
 
     private func snapshot() -> Snapshot {
@@ -1840,7 +2149,9 @@ final class BrowserStore: ObservableObject {
             showBlockDomainMenu: showBlockDomainMenu,
             blockedAdDomains: blockedAdDomains,
             blockedMediaPatterns: blockedMediaPatterns,
-            pendingTabCloses: pendingTabCloses.isEmpty ? nil : pendingTabCloses
+            pendingTabCloses: pendingTabCloses.isEmpty ? nil : pendingTabCloses,
+            visitedHashes: loadedEmbeddedHistory ? closedHistory : nil,
+            blockCheckedContent: blockCheckedContent
         )
     }
 
@@ -2078,13 +2389,13 @@ final class BrowserStore: ObservableObject {
                 replaceTabs([first])
                 activeTabID = first.id
             }
-            loadClosedHistory()
+            let migratedHistory = migrateClosedHistoryIfNeeded()
             basecoreBookmarkName = resolveBasecoreFolderURL()?.lastPathComponent
             isLoadingState = false
             recoveryRequired = false
             backupTabCount = nil
             recoveryBackup = nil
-            if lastValidData == nil { markStateDirty() }
+            if lastValidData == nil || migratedHistory { markStateDirty() }
             if !pendingTabCloses.isEmpty { finishTabClosesAndFlush() }
         } catch {
             recoveryRequired = true
@@ -2125,6 +2436,10 @@ final class BrowserStore: ObservableObject {
         refreshPendingCloseProjection()
         activeTabID = snap.activeTabID ?? snap.tabs.first?.id
         checkedEntries = snap.checkedEntries
+        closedHistory = snap.visitedHashes ?? [:]
+        loadedEmbeddedHistory = snap.visitedHashes != nil
+        closedHistoryReadFailed = false
+        blockCheckedContent = snap.blockCheckedContent ?? false
         adBlockMode = snap.adBlockMode
         searchEngine = snap.searchEngine ?? .google
         bookmarks = snap.bookmarks ?? Self.defaultBookmarks
