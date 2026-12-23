@@ -47,6 +47,15 @@ enum AdBlockMode: String, CaseIterable, Codable, Identifiable {
     case medium = "Vừa"
     case heavy = "Mạnh"
     var id: String { rawValue }
+
+    var diagnosticsLevel: UInt64 {
+        switch self {
+        case .off: return 0
+        case .light: return 1
+        case .medium: return 2
+        case .heavy: return 3
+        }
+    }
 }
 
 enum SearchEngine: String, CaseIterable, Codable, Identifiable {
@@ -397,6 +406,8 @@ final class TabListSnapshot {
         if let lastFilter, lastFilter.section == filter, lastFilter.chip == chip, lastFilter.root == activeRootID {
             return lastFilter.clusters
         }
+        let timing = diagnostics.begin()
+        defer { diagnostics.end(.tabsFilter, timing) }
         var result = clusters
         if !chip.isEmpty && filter != .all {
             let matches: (BrowserTab) -> Bool = { tab in
@@ -414,7 +425,10 @@ final class TabListSnapshot {
     }
 
     func search(_ query: String) -> [BrowserTab] {
-        if let cached = recentSearches.first(where: { $0.query == query }) {
+        let lookup = diagnostics.beginSampledLookup()
+        let cached = recentSearches.first(where: { $0.query == query })
+        diagnostics.end(.searchLookup, lookup)
+        if let cached {
             diagnostics.count(.searchHit)
             return cached.tabs
         }
@@ -528,6 +542,8 @@ final class BrowserStore: ObservableObject {
     }
 
     func replaceTabs(_ updated: [BrowserTab]) {
+        let timing = diagnostics.begin()
+        defer { diagnostics.end(.indexBuild, timing) }
         var positions: [UUID: Int] = [:]
         var children: [UUID: [UUID]] = [:]
         var urls = TabURLIndex()
@@ -587,23 +603,29 @@ final class BrowserStore: ObservableObject {
     }
 
     private func invalidateTabList(closePlan: Bool = false) {
+        if cachedTabList != nil { diagnostics.quantity(.listInvalidated, closePlan ? 1 : 0) }
         cachedTabList = nil
         if closePlan { cachedClosePlan = nil }
     }
     @Published private(set) var diagnosticsMode = DiagnosticsMode(rawValue:
         UserDefaults.standard.string(forKey: "minicc_diagnostics_mode") ?? "") == .light ? .light : DiagnosticsMode.off
-    private var diagnosticExpiry: DispatchWorkItem?
-
     func setDiagnosticsMode(_ mode: DiagnosticsMode) {
-        diagnosticExpiry?.cancel()
         diagnosticsMode = mode
         UserDefaults.standard.set(mode == .trace ? DiagnosticsMode.light.rawValue : mode.rawValue,
                                   forKey: "minicc_diagnostics_mode")
-        if mode == .trace {
-            let expiry = DispatchWorkItem { [weak self] in self?.setDiagnosticsMode(.light) }
-            diagnosticExpiry = expiry
-            DispatchQueue.main.asyncAfter(deadline: .now() + Diagnostics.traceDuration, execute: expiry)
-        }
+    }
+
+    func captureDiagnosticsConfig() {
+        guard diagnostics.isEnabled else { return }
+        diagnostics.configure([
+            .tabs: UInt64(tabs.count), .groups: UInt64(childrenByRoot.count),
+            .children: UInt64(childrenByRoot.values.reduce(0) { $0 + $1.count }),
+            .pendingDelete: UInt64(pendingDeletedIDs.count), .undoDepth: UInt64(pendingTabCloses.count),
+            .adBlock: adBlockMode.diagnosticsLevel,
+            .customRules: UInt64(blockedAdDomains.count + blockedMediaPatterns.count),
+            .checked: UInt64(checkedEntries.count), .tracksClosedHistory: trackClosedHistory ? 1 : 0,
+            .autoPiP: autoPiPOnFullscreen ? 1 : 0, .pipSpeed2x: pipSpeed2x ? 1 : 0
+        ])
     }
 
     @Published var checkedEntries: [CheckedEntry] = [] { didSet { if oldValue != checkedEntries { markStateDirty() } } }
@@ -1044,6 +1066,7 @@ final class BrowserStore: ObservableObject {
         let id = request.tabID
         guard positions[id] != nil, !pendingDeletedIDs.contains(id),
               visibleChildIDs(of: id) == request.childIDs else { return false }
+        if choice == .promote { diagnostics.count(.deletePromotion) }
         let ids = choice == .branch ? [id] + Array(request.childIDs) : [id]
         let batch = PendingTabClose(ids: ids, confirmedChildren: request.childIDs, checkedURL: request.checkedURL)
         if choice == .promote || (request.staged && choice == .branch) {
@@ -1062,6 +1085,8 @@ final class BrowserStore: ObservableObject {
     }
 
     private func stageTabClose(_ batch: PendingTabClose) {
+        let timing = diagnostics.begin()
+        defer { diagnostics.end(.deleteStage, timing) }
         pendingTabCloses.append(batch)
         refreshPendingCloseProjection()
     }
@@ -1082,7 +1107,10 @@ final class BrowserStore: ObservableObject {
             }
         }
         let closing: Set<UUID> = pendingTabCloses.isEmpty ? [] : pendingClosePlan().closing
-        if closing != pendingDeletedIDs { pendingDeletedIDs = closing }
+        if closing != pendingDeletedIDs {
+            pendingDeletedIDs = closing
+            diagnostics.configure([.pendingDelete: UInt64(closing.count), .undoDepth: UInt64(pendingTabCloses.count)])
+        }
         discardUnavailableToasts()
     }
 
@@ -1195,7 +1223,10 @@ final class BrowserStore: ObservableObject {
     }
 
     func tabListSnapshot() -> TabListSnapshot {
-        if let cachedTabList {
+        let lookup = diagnostics.beginSampledLookup()
+        let existing = cachedTabList
+        diagnostics.end(.listLookup, lookup)
+        if let cachedTabList = existing {
             diagnostics.count(.listHit)
             return cachedTabList
         }
@@ -1723,8 +1754,10 @@ final class BrowserStore: ObservableObject {
         let deadline = min(now + 0.35, limit, urgentSaveDeadline ?? limit)
         cancelScheduledSave()
         let ticket = saveTicket
+        let debounce = diagnostics.begin()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.saveTicket == ticket else { return }
+            self.diagnostics.end(.saveDebounce, debounce)
             self.pendingSaveWork = nil
             self.enqueueSave()
         }
@@ -1738,7 +1771,7 @@ final class BrowserStore: ObservableObject {
         saveTicket += 1
     }
 
-    private func takeSave() -> (Snapshot, UInt64)? {
+    private func takeSave(_ operation: Diagnostics.Timing?) -> (Snapshot, UInt64)? {
         cancelScheduledSave()
         saveDeadline = nil
         urgentSaveDeadline = nil
@@ -1746,22 +1779,23 @@ final class BrowserStore: ObservableObject {
         diagnostics.quantity(.saveBacklog, dirtyRevision - acknowledgedRevision)
         diagnostics.quantity(.saveCoalesced, dirtyRevision > submittedRevision ? dirtyRevision - submittedRevision - 1 : 0)
         submittedRevision = dirtyRevision
-        let metric = diagnostics.begin()
+        let metric = diagnostics.begin(in: operation)
         defer { diagnostics.end(.saveSnapshot, metric) }
         return (snapshot(), dirtyRevision)
     }
 
     private func enqueueSave() {
         guard !saveInFlight else { return }
-        guard let (snap, revision) = takeSave() else {
+        let operation = diagnostics.begin(operation: true)
+        guard let (snap, revision) = takeSave(operation) else {
             completeBackgroundSaves()
             return
         }
         saveInFlight = true
-        let queueWait = diagnostics.begin()
+        let queueWait = diagnostics.begin(in: operation)
         saveQueue.async { [self] in
             diagnostics.end(.saveQueueWait, queueWait)
-            let saved = write(snap, revision: revision)
+            let saved = write(snap, revision: revision, operation: operation)
             DispatchQueue.main.async {
                 self.saveInFlight = false
                 self.finishSave(revision, saved: saved)
@@ -1815,10 +1849,10 @@ final class BrowserStore: ObservableObject {
     }
 
     func flushSaveState() {
-        let timing = diagnostics.begin()
+        let timing = diagnostics.begin(operation: true)
         defer { diagnostics.end(.saveFlush, timing) }
-        guard let (snap, revision) = takeSave() else { return }
-        let saved = saveQueue.sync { write(snap, revision: revision) }
+        guard let (snap, revision) = takeSave(timing) else { return }
+        let saved = saveQueue.sync { write(snap, revision: revision, operation: timing) }
         finishSave(revision, saved: saved)
     }
 
@@ -1839,20 +1873,20 @@ final class BrowserStore: ObservableObject {
         enqueueSave()
     }
 
-    private func write(_ snap: Snapshot, revision: UInt64) -> Bool {
+    private func write(_ snap: Snapshot, revision: UInt64, operation: Diagnostics.Timing?) -> Bool {
         guard revision > persistedRevision else { return true }
         do {
             try Self.validate(snap)
             beforeSnapshotEncoding?()
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
-            let timing = diagnostics.begin()
+            let timing = diagnostics.begin(in: operation)
             let data: Data
             do {
                 defer { diagnostics.end(.saveEncode, timing) }
                 data = try encoder.encode(snap)
             }
-            let writeTiming = diagnostics.begin()
+            let writeTiming = diagnostics.begin(in: operation)
             defer { diagnostics.end(.saveWrite, writeTiming) }
             // Refuse to rotate a file changed outside this writer, including after launch.
             guard try readIfPresent(stateURL) == lastValidData else { throw StateError.changed }
@@ -1868,7 +1902,7 @@ final class BrowserStore: ObservableObject {
             persistedRevision = revision
             return true
         } catch {
-            diagnostics.count(.saveFailure)
+            diagnostics.point(.saveFailure, in: operation)
             return false
         }
     }
@@ -1886,6 +1920,8 @@ final class BrowserStore: ObservableObject {
     }
 
     private func loadState() {
+        let timing = diagnostics.begin(operation: true)
+        defer { diagnostics.end(.stateRestore, timing) }
         do {
             if let data = try readIfPresent(stateURL) {
                 apply(try Self.decode(data))

@@ -86,7 +86,10 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
             guard let self, let queued = self.queuedSnapshot, queued.epoch == epoch else { return }
             self.queuedSnapshot = nil
             Diagnostics.shared.end(.mainCallbackDelay, queuedAt)
-            guard let view, self.observedView === view, self.pageEpoch.value == epoch else { return }
+            guard let view, self.observedView === view, self.pageEpoch.value == epoch else {
+                Diagnostics.shared.count(.staleCallback)
+                return
+            }
             self.selectedController(for: view)?.refreshPresentation(from: view)
             if queued.metadata { self.syncLiveMetadata(from: view) }
         }
@@ -159,7 +162,8 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         processRetry = nil
         if let requestedNavigation, requestedNavigation !== navigation { return }
         currentNavigation = navigation
-        navigationTiming = Diagnostics.shared.begin()
+        navigationTiming = Diagnostics.shared.begin(operation: true)
+        Diagnostics.shared.point(.navigationStart, in: navigationTiming)
         commitTiming = nil
         imageGesture = nil
         pageEpoch.invalidate()
@@ -225,7 +229,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         guard observedView === webView, let navigation, currentNavigation === navigation else { return }
         currentNavigation = nil
         if requestedNavigation === navigation { requestedNavigation = nil; suppressMetadata = false }
-        Diagnostics.shared.count(.navigationFailure)
+        Diagnostics.shared.end(.navigationFailure, navigationTiming)
         if extensionNavigation === navigation {
             extensionNavigation = nil
             // A failed provisional load leaves the previous document displayed.
@@ -238,7 +242,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         guard observedView === webView, let navigation, currentNavigation === navigation else { return }
         currentNavigation = nil
         if requestedNavigation === navigation { requestedNavigation = nil; suppressMetadata = false }
-        Diagnostics.shared.count(.navigationFailure)
+        Diagnostics.shared.end(.navigationFailure, navigationTiming)
         if extensionNavigation === navigation {
             extensionNavigation = nil
             bridge?.invalidateDocument()
@@ -250,7 +254,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         guard observedView === webView, let navigation, currentNavigation === navigation else { return }
         if requestedNavigation === navigation { requestedNavigation = nil; suppressMetadata = false }
         Diagnostics.shared.end(.navigationCommit, navigationTiming)
-        commitTiming = Diagnostics.shared.begin()
+        commitTiming = Diagnostics.shared.begin(in: navigationTiming)
         bridge?.invalidateDocument()
         selectedController(for: webView)?.cancelStallTimer()
         if let pool = controller?.poolRef {
@@ -295,6 +299,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         needsProcessRestore = false
         restoreAttempts += 1
         lastProcessRestore = now
+        Diagnostics.shared.count(.webRestore)
         webView.reload()
     }
 
@@ -356,7 +361,14 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
             }
         }
         if let store = bridge?.store, (!store.blockedAdDomains.isEmpty || !store.blockedMediaPatterns.isEmpty) {
-            webView.evaluateJavaScript(store.customCosmeticScript(), completionHandler: nil)
+            let metric = Diagnostics.shared.begin(in: navigationTiming)
+            if let metric {
+                webView.evaluateJavaScript(store.customCosmeticScript()) { _, _ in
+                    Diagnostics.shared.end(.cosmeticInjection, metric)
+                }
+            } else {
+                webView.evaluateJavaScript(store.customCosmeticScript(), completionHandler: nil)
+            }
         }
         syncLiveMetadata(from: webView)
 

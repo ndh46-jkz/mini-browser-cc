@@ -42,21 +42,22 @@ struct MiniBrowserCCApp: App {
                 }
             }
             .onAppear {
-                if scenePhase == .active { diagnostics.activate(store.diagnosticsMode, tabCount: store.tabs.count) }
+                if scenePhase == .active { startDiagnostics(store.diagnosticsMode) }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-                Diagnostics.shared.memoryWarning()
+                diagnostics.memoryWarning()
             }
         }
         .onChange(of: store.diagnosticsMode) { mode in
-            if scenePhase == .active { diagnostics.activate(mode, tabCount: store.tabs.count) }
+            if scenePhase == .active { startDiagnostics(mode) }
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
-                diagnostics.activate(store.diagnosticsMode, tabCount: store.tabs.count)
+                startDiagnostics(store.diagnosticsMode)
                 store.resumeSaving()
             }
             guard phase == .background else { return }
+            Diagnostics.shared.milestone(.background)
             let ticket = diagnostics.stopTimers()
             let application = UIApplication.shared
             var task = UIBackgroundTaskIdentifier.invalid
@@ -72,6 +73,17 @@ struct MiniBrowserCCApp: App {
             store.finishTabClosesAndSave {
                 diagnostics.finishBackground(ticket, completion: endTask)
             }
+        }
+    }
+
+    @MainActor
+    private func startDiagnostics(_ mode: DiagnosticsMode) {
+        diagnostics.activate(mode, tabCount: store.tabs.count) { [weak store] in
+            store?.captureDiagnosticsConfig()
+        }
+        store.captureDiagnosticsConfig()
+        if Diagnostics.shared.isEnabled {
+            Diagnostics.shared.configure([.extensionEnabled: FileManager.default.fileExists(atPath: BridgeManager.xamvnBundleURL.path) ? 1 : 0])
         }
     }
 }

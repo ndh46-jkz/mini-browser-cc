@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 enum DiagnosticsMode: String, CaseIterable {
     case off = "OFF"
@@ -17,19 +22,60 @@ final class Diagnostics {
         case navigationCommit, navigationFinish, navigationFailure, mainCallbackDelay
         case navigationRequestToResponse, navigationResponseTransfer
         case mainQueueDelay, mainStall, mediaScan, pipRequest, pipVerification, pipOwnershipChange
-        case adBlockApply, adBlockFailure
+        case adBlockApply, adBlockFailure, adBlockLookup, adBlockCompile, adBlockAttach, cosmeticInjection
+        case adBlockCacheHit, adBlockCacheMiss, adBlockDesired, adBlockApplied, webRestore, navigationStart, staleCallback
+        case bridgeDispatch, bridgeAsync, bridgeFailure, bridgePending, stateRestore
+        case tabsSheetClose, tabsBody, tabsGroupToggle, tabsSearchAction, tabsToolbar
+        case listLookup, searchLookup, listInvalidated, indexBuild, deleteStage, deletePromotion, saveDebounce
+        case memoryPressure, frameInterval, mainProbeScheduleGap, mainProbeSkipped, tabsFilter
     }
 
     enum HealthField: String, CaseIterable {
         case appFootprintBytes, appCPUPercentMilli, thermalState, lowPowerMode, memoryWarning
         case interfaceDownBytesPerSecond, interfaceUpBytesPerSecond
         case traceDroppedSamples, writerFailures, pendingBatchDrops, traceBufferPeak
-        case collectorProbeNs, healthDroppedSamples
+        case collectorProbeNs, healthDroppedSamples, lockProbeNs, samplerUs
+        case sampleIntervalUs, appFootprintPeakBytes, appFootprintDeltaUpBytes, appFootprintDeltaDownBytes
+        case batteryPermille, batteryState, activeProbeCount
     }
 
     struct Timing {
         fileprivate let start: UInt64
         fileprivate let generation: UInt64
+        fileprivate let operation: UInt64
+    }
+
+    enum Config: String, CaseIterable {
+        case tabs, groups, children, pendingDelete, undoDepth, webViews, adBlock, customRules
+        case checked, tracksClosedHistory, extensionEnabled, tabSheet, searchActive, video, pip, autoPiP, pipSpeed2x
+    }
+
+    enum Milestone: String {
+        case start, end, background, foreground, pause, resume, memoryPressure, modeChange, framePaused, frameResumed
+    }
+
+    private enum Priority: Int {
+        case ordinary, slow, important
+        var limit: Int {
+            switch self {
+            case .ordinary: return 256
+            case .slow: return 96
+            case .important: return 96
+            }
+        }
+    }
+
+    private struct Accounting {
+        var offered: UInt64 = 0
+        var aggregateOnly: UInt64 = 0
+        var accepted: UInt64 = 0
+        var dropped: UInt64 = 0
+        var producerProbeTotal: UInt64 = 0
+        var lockProbeTotal: UInt64 = 0
+        var probes: UInt64 = 0
+        var contended: UInt64 = 0
+        var detailFirst: UInt64?
+        var detailLast: UInt64?
     }
 
     struct Header {
@@ -79,6 +125,9 @@ final class Diagnostics {
         // Zero has its own bucket. Positive bucket i ends at 2^i−1.
         var bins: [UInt64] = []
         var unit = ""
+        var above16ms: UInt64 = 0
+        var above50ms: UInt64 = 0
+        var above100ms: UInt64 = 0
 
         mutating func add(_ value: UInt64?, unit: String) {
             count += 1
@@ -87,8 +136,19 @@ final class Diagnostics {
             sum += Double(value)
             minValue = min(minValue, value)
             maxValue = max(maxValue, value)
-            if bins.isEmpty { bins = Array(repeating: 0, count: 65) }
-            bins[64 - value.leadingZeroBitCount] += 1
+            if bins.isEmpty { bins = Array(repeating: 0, count: 257) }
+            if value == 0 { bins[0] += 1 }
+            else {
+                let power = 63 - value.leadingZeroBitCount
+                let base = UInt64(1) << power
+                let shift = max(0, power - 2)
+                bins[1 + 4 * power + Int((value - base) >> shift)] += 1
+            }
+            if unit == "us" {
+                if value >= 16_667 { above16ms += 1 }
+                if value >= 50_000 { above50ms += 1 }
+                if value >= 100_000 { above100ms += 1 }
+            }
             self.unit = unit
         }
 
@@ -98,7 +158,11 @@ final class Diagnostics {
             for (index, count) in bins.enumerated() {
                 seen += count
                 if seen >= rank {
-                    let upper = index == 64 ? UInt64.max : (UInt64(1) << index) - 1
+                    guard index != 0 else { return 0 }
+                    let power = (index - 1) / 4
+                    let part = UInt64((index - 1) % 4)
+                    let width = UInt64(1) << max(0, power - 2)
+                    let upper = (UInt64(1) << power) + part * width + (width - 1)
                     return min(maxValue, upper)
                 }
             }
@@ -107,7 +171,7 @@ final class Diagnostics {
 
         var line: String {
             guard measured > 0 else { return "count=\(count)" }
-            return "count=\(count) measured=\(measured) unit=\(unit) avg=\(sum / Double(measured)) min=\(minValue) max=\(maxValue) p50_est=\(percentile(0.50)) p95_est=\(percentile(0.95)) p99_est=\(percentile(0.99))"
+            return "count=\(count) measured=\(measured) unit=\(unit) avg=\(sum / Double(measured)) min=\(minValue) max=\(maxValue) p50_est=\(percentile(0.50)) p95_est=\(percentile(0.95)) p99_est=\(percentile(0.99))" + (unit == "us" ? " ge16667=\(above16ms) ge50000=\(above50ms) ge100000=\(above100ms)" : "")
         }
     }
 
@@ -116,6 +180,8 @@ final class Diagnostics {
         let elapsed: UInt64
         let value: UInt64?
         let unit: String
+        let operation: UInt64
+        let sequence: UInt64
     }
 
     private struct HealthSample {
@@ -125,17 +191,28 @@ final class Diagnostics {
 
     private struct Batch {
         let mode: DiagnosticsMode
-        let session: UInt64
+        let launch: UUID
+        let session: UUID
+        let sequence: UInt64
         let header: Header
-        let tabs: Int
-        let elapsed: UInt64
+        let startUs: UInt64
+        let endUs: UInt64
+        let configRevision: UInt64
+        let config: [Config: UInt64]
+        let initialConfig: [Config: UInt64]
+        let configDrops: Int
+        let milestoneDrops: Int
+        let configChanges: [String]
+        let milestones: [String]
         let summaries: [Event: Summary]
-        let samples: [Sample]
+        let samples: [[Sample]]
         let health: [HealthSample]
         let counters: [HealthField: UInt64]
+        let totals: Accounting
+
+        var important: Bool { !samples[Priority.important.rawValue].isEmpty || !milestones.isEmpty }
     }
 
-    static let traceDuration: TimeInterval = 300
     static let shared = Diagnostics(directory: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
         .first?.appendingPathComponent("Diagnostics", isDirectory: true))
 
@@ -143,41 +220,54 @@ final class Diagnostics {
     private let lock = NSLock()
     private let directory: URL?
     private let now: () -> UInt64
-    private let traceLimit: UInt64
     private let lightDelay: TimeInterval
     private let traceDelay: TimeInterval
-    private let fileLimit: Int
+    private let fileLimit: Int?
     private let testSchedule: ((TimeInterval, DispatchWorkItem) -> Void)?
-    private let sampleLimit = 256
     private let pendingLimit = 4
     private var mode: DiagnosticsMode = .off
+    private var pausedAt: UInt64?
     private var generation: UInt64 = 0
-    private var started: UInt64 = 0
+    private var launch: UUID?
+    private var origin: UInt64 = 0
+    private var session: UUID?
+    private var sequence: UInt64 = 0
+    private var nextOperation: UInt64 = 0
+    private var nextDetail: UInt64 = 0
+    private var lookupSample: UInt64 = 0
+    private var windowStart: UInt64 = 0
     private var header: Header?
-    private var tabs = 0
+    private var config: [Config: UInt64] = [:]
+    private var initialConfig: [Config: UInt64] = [:]
+    private var configDrops = 0
+    private var milestoneDrops = 0
+    private var configRevision: UInt64 = 0
+    private var configChanges: [String] = []
+    private var milestones: [String] = []
     private var summaries: [Event: Summary] = [:]
-    private var samples: [Sample] = []
+    private var samples: [[Sample]] = [[], [], []]
+    private var importantCounts: [Event: Int] = [:]
     private var health: [HealthSample] = []
     private var counters: [HealthField: UInt64] = [:]
+    private var totals = Accounting()
     private var pending: [Batch] = []
     private var writerRunning = false
     private var scheduled: DispatchWorkItem?
     private var scheduleID: UInt64 = 0
     private var writerFailures: UInt64 = 0
     private var pendingDrops: UInt64 = 0
-    private var collectorTotalNs: UInt64 = 0
-    private var collectorProbes: UInt64 = 0
-    private var calls: UInt64 = 0
+    private var pendingLostEvents: UInt64 = 0
+    private var queuePeak = 0
+    private var writerStats = WriterStats()
 
-    init(directory: URL?, batchDelay: TimeInterval? = nil, traceDuration: TimeInterval = traceDuration,
-         fileLimit: Int = 256 * 1024, now: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+    init(directory: URL?, batchDelay: TimeInterval? = nil, fileLimit: Int? = nil,
+         now: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
          scheduleBatch: ((TimeInterval, DispatchWorkItem) -> Void)? = nil,
          writerQueue: DispatchQueue = DispatchQueue(label: "local.minibrowser.cc.diagnostics", qos: .background)) {
         self.queue = writerQueue
         self.directory = directory
         lightDelay = batchDelay ?? 30
         traceDelay = batchDelay ?? 5
-        traceLimit = UInt64(traceDuration * 1_000_000_000)
         self.fileLimit = fileLimit
         self.now = now
         testSchedule = scheduleBatch
@@ -187,33 +277,108 @@ final class Diagnostics {
         lock.lock()
         defer { lock.unlock() }
         guard mode != newMode else { return }
-        sealLocked()
+        if mode != .off {
+            if pausedAt != nil { pausedAt = nil; windowStart = now() }
+            appendMilestone(.modeChange, value: newMode == .off ? 0 : newMode == .light ? 1 : 2)
+            appendMilestone(.end)
+            sealLocked()
+        }
         mode = newMode
         generation &+= 1
-        if newMode != .off {
-            header = .current()
-            started = now()
-            tabs = max(0, tabCount)
-            // Record session metadata even when the user stays idle.
+        pausedAt = nil
+        guard newMode != .off else { return }
+        let instant = now()
+        if launch == nil { launch = UUID(); origin = instant; header = .current() }
+        session = UUID()
+        windowStart = instant
+        config = [.tabs: UInt64(max(0, tabCount))]
+        initialConfig = config
+        configRevision = 1
+        appendMilestone(.start)
+        scheduleLocked()
+    }
+
+    var isEnabled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return mode != .off && pausedAt == nil
+    }
+
+    func setPaused(_ paused: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard mode != .off, paused != (pausedAt != nil) else { return }
+        generation &+= 1
+        if paused {
+            appendMilestone(.pause)
+            sealLocked()
+            pausedAt = now()
+        } else if let at = pausedAt {
+            pausedAt = nil
+            windowStart = now()
+            appendMilestone(.resume, value: (windowStart - at) / 1000)
             scheduleLocked()
         }
     }
 
-    func begin(in session: Timing? = nil) -> Timing? {
+    func milestone(_ event: Milestone) {
         lock.lock()
         defer { lock.unlock() }
-        guard mode != .off, session == nil || session?.generation == generation else { return nil }
-        let instant = now()
-        guard acceptsLocked(instant) else { return nil }
-        return Timing(start: instant, generation: generation)
+        guard mode != .off, pausedAt == nil else { return }
+        appendMilestone(event)
+        scheduleLocked()
     }
 
-    func count(_ event: Event) {
-        record(event, timing: nil, value: nil, unit: "")
+    private func appendMilestone(_ event: Milestone, value: UInt64? = nil) {
+        if milestones.count == 32 {
+            milestones.removeFirst()
+            milestoneDrops += 1
+        }
+        milestones.append("LIFECYCLE \(event.rawValue) t_us=\((now() - origin) / 1000)" + (value.map { " value=\($0)" } ?? ""))
     }
 
-    func quantity(_ event: Event, _ value: UInt64) {
-        record(event, timing: nil, value: value, unit: "count")
+    func configure(_ changes: [Config: UInt64]) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard mode != .off, pausedAt == nil else { return }
+        let changed = Config.allCases.filter { changes[$0] != nil && config[$0] != changes[$0] }
+        guard !changed.isEmpty else { return }
+        configRevision &+= 1
+        for key in changed { config[key] = changes[key] }
+        if configChanges.count < 16 {
+            let values = changed.compactMap { key in changes[key].map { "\(key.rawValue)=\($0)" } }
+            configChanges.append("CONFIG rev=\(configRevision) t_us=\((now() - origin) / 1000) " + values.joined(separator: " "))
+        } else {
+            configDrops += 1
+        }
+        scheduleLocked()
+    }
+
+    func begin(in session: Timing? = nil, operation: Bool = false) -> Timing? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard mode != .off, pausedAt == nil, session == nil || session?.generation == generation else { return nil }
+        if operation && mode == .trace { nextOperation &+= 1 }
+        return Timing(start: now(), generation: generation,
+                      operation: operation && mode == .trace ? nextOperation : session?.operation ?? 0)
+    }
+
+    func beginSampledLookup() -> Timing? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard mode != .off, pausedAt == nil else { return nil }
+        lookupSample &+= 1
+        guard lookupSample.isMultiple(of: 64) else { return nil }
+        return Timing(start: now(), generation: generation, operation: 0)
+    }
+
+    func count(_ event: Event) { record(event, timing: nil, value: nil, unit: "") }
+    func quantity(_ event: Event, _ value: UInt64) { record(event, timing: nil, value: value, unit: "count") }
+    func duration(_ event: Event, microseconds: UInt64) { record(event, timing: nil, value: microseconds, unit: "us") }
+
+    func point(_ event: Event, in operation: Timing?) {
+        guard let operation else { return }
+        record(event, timing: operation, value: nil, unit: "")
     }
 
     func end(_ event: Event, _ timing: Timing?) {
@@ -224,8 +389,14 @@ final class Diagnostics {
     func shouldTrace(_ timing: Timing?) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard mode == .trace, let timing, timing.generation == generation else { return false }
-        return acceptsLocked(now())
+        return mode == .trace && pausedAt == nil && timing?.generation == generation
+    }
+
+    enum Unit: String { case count, us }
+
+    func operationValue(_ event: Event, value: UInt64, unit: Unit, operation: Timing?) {
+        guard let operation else { return }
+        record(event, timing: operation, value: value, unit: unit.rawValue)
     }
 
     func webTiming(_ event: Event, microseconds: UInt64, navigation: Timing) {
@@ -235,23 +406,20 @@ final class Diagnostics {
     func captureHealth(_ values: [HealthField: UInt64], started timing: Timing? = nil) {
         lock.lock()
         defer { lock.unlock() }
-        guard mode != .off, timing == nil || timing?.generation == generation else { return }
+        guard mode != .off, pausedAt == nil, timing == nil || timing?.generation == generation else { return }
         let instant = now()
-        guard acceptsLocked(instant) else { return }
-        if health.count < 16 { health.append(HealthSample(elapsed: (instant - started) / 1000, values: values)) }
+        var sample = values
+        if let timing { sample[.samplerUs] = (instant - timing.start) / 1000 }
+        if health.count < 16 { health.append(HealthSample(elapsed: (instant - origin) / 1000, values: sample)) }
         else { counters[.healthDroppedSamples, default: 0] &+= 1 }
         scheduleLocked()
     }
 
     func memoryWarning() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard mode != .off, acceptsLocked(now()) else { return }
-        counters[.memoryWarning, default: 0] &+= 1
-        scheduleLocked()
+        milestone(.memoryPressure)
+        count(.memoryPressure)
     }
 
-    /// Completes after batches sealed before this call have reached the writer.
     func flush(completion: @escaping () -> Void) {
         lock.lock()
         sealLocked()
@@ -264,31 +432,59 @@ final class Diagnostics {
         }
     }
 
-    private func acceptsLocked(_ instant: UInt64) -> Bool {
-        mode == .light || (mode == .trace && instant >= started && instant - started < traceLimit)
+    private func priority(for event: Event, measured: UInt64?, unit: String) -> Priority? {
+        switch event {
+        case .listHit, .searchHit, .webViewHit, .adBlockCacheHit, .bridgePending, .saveMutation, .tabsBody, .mainProbeSkipped,
+             .listLookup, .searchLookup, .frameInterval:
+            if let measured, unit == "us", measured >= 50_000 { return .slow }
+            return nil
+        case .saveFailure, .navigationFailure, .webContentTermination, .mainStall, .adBlockFailure,
+             .bridgeFailure, .memoryPressure, .saveBackground, .webRestore, .pipOwnershipChange:
+            return .important
+        default:
+            if let measured, unit == "us", measured >= 50_000 { return .slow }
+            return .ordinary
+        }
     }
 
     private func record(_ event: Event, timing: Timing?, value: UInt64?, unit: String) {
-        lock.lock()
+        let wait: UInt64
+        if lock.try() { wait = 0 }
+        else {
+            let started = DispatchTime.now().uptimeNanoseconds
+            lock.lock()
+            wait = DispatchTime.now().uptimeNanoseconds - started
+        }
         defer { lock.unlock() }
-        guard mode != .off, directory != nil, timing == nil || timing?.generation == generation else { return }
-        calls &+= 1
-        let probe = calls.isMultiple(of: 256)
-        let instant = mode == .trace || timing != nil || probe ? now() : 0
-        guard mode == .light || acceptsLocked(instant) else { return }
-        let measured = value ?? timing.map { (instant - $0.start) / 1000 }
-        if mode == .light {
-            summaries[event, default: Summary()].add(measured, unit: unit)
-        } else if samples.count < sampleLimit {
-            samples.append(Sample(event: event, elapsed: (instant - started) / 1000, value: measured, unit: unit))
-            counters[.traceBufferPeak] = UInt64(samples.count)
+        guard mode != .off, pausedAt == nil, directory != nil, timing == nil || timing?.generation == generation else { return }
+        totals.offered &+= 1
+        if wait > 0 { totals.contended &+= 1; totals.lockProbeTotal &+= wait }
+        let probe = totals.offered.isMultiple(of: 256)
+        let acquired = probe ? DispatchTime.now().uptimeNanoseconds : 0
+        let instant = timing != nil && unit == "us" && value == nil ? now() : 0
+        let measured = value ?? (unit == "us" ? timing.map { (instant - $0.start) / 1000 } : nil)
+        summaries[event, default: Summary()].add(measured, unit: unit)
+        if mode == .trace, let priority = priority(for: event, measured: measured, unit: unit) {
+            nextDetail &+= 1
+            if totals.detailFirst == nil { totals.detailFirst = nextDetail }
+            totals.detailLast = nextDetail
+            let index = priority.rawValue
+            if samples[index].count >= priority.limit || (priority == .important && importantCounts[event, default: 0] >= 16) {
+                totals.dropped &+= 1
+            } else {
+                let elapsed = ((instant == 0 ? now() : instant) - origin) / 1000
+                samples[index].append(Sample(event: event, elapsed: elapsed, value: measured,
+                                             unit: unit, operation: timing?.operation ?? 0, sequence: nextDetail))
+                if priority == .important { importantCounts[event, default: 0] += 1 }
+                totals.accepted &+= 1
+            }
         } else {
-            counters[.traceDroppedSamples, default: 0] &+= 1
+            totals.aggregateOnly &+= 1
         }
         scheduleLocked()
         if probe {
-            collectorProbes &+= 1
-            collectorTotalNs &+= now() - instant
+            totals.probes &+= 1
+            totals.producerProbeTotal &+= DispatchTime.now().uptimeNanoseconds - acquired
         }
     }
 
@@ -312,30 +508,61 @@ final class Diagnostics {
         scheduled?.cancel()
         scheduled = nil
         scheduleID &+= 1
-        guard mode != .off, let directory, let header,
-              !summaries.isEmpty || !samples.isEmpty || !health.isEmpty || !counters.isEmpty || writerFailures > 0 || pendingDrops > 0
-                || generation != lastSealedGeneration else { return }
-        lastSealedGeneration = generation
-        if collectorProbes > 0 { counters[.collectorProbeNs] = collectorTotalNs / collectorProbes }
-        if pending.count == pendingLimit {
-            pending.removeFirst()
+        guard mode != .off, pausedAt == nil, let directory, let header, let launch, let session,
+              !summaries.isEmpty || !health.isEmpty || !milestones.isEmpty || !configChanges.isEmpty || !counters.isEmpty else { return }
+        let end = now()
+        sequence &+= 1
+        let batch = Batch(mode: mode, launch: launch, session: session, sequence: sequence, header: header,
+                          startUs: (windowStart - origin) / 1000, endUs: (end - origin) / 1000,
+                          configRevision: configRevision, config: config, initialConfig: initialConfig,
+                          configDrops: configDrops, milestoneDrops: milestoneDrops, configChanges: configChanges, milestones: milestones,
+                          summaries: summaries, samples: samples, health: health, counters: counters, totals: totals)
+        if pending.count < pendingLimit {
+            pending.append(batch)
+        } else if let replaceable = pending.firstIndex(where: { !$0.important }) ?? (batch.important ? 0 : nil) {
+            let removed = pending.remove(at: replaceable)
             pendingDrops &+= 1
+            pendingLostEvents &+= removed.totals.offered
+            pending.append(batch)
+        } else {
+            pendingDrops &+= 1
+            pendingLostEvents &+= batch.totals.offered
         }
-        pending.append(Batch(mode: mode, session: generation, header: header, tabs: tabs, elapsed: (now() - started) / 1000,
-                             summaries: summaries, samples: samples, health: health, counters: counters))
+        queuePeak = max(queuePeak, pending.count)
+        windowStart = end
+        initialConfig = config
+        configDrops = 0
+        milestoneDrops = 0
         summaries = [:]
-        samples = []
+        samples = [[], [], []]
+        importantCounts = [:]
         health = []
         counters = [:]
-        collectorProbes = 0
-        collectorTotalNs = 0
+        configChanges = []
+        milestones = []
+        totals = Accounting()
         if !writerRunning {
             writerRunning = true
             queue.async { [weak self] in self?.drain(to: directory) }
         }
     }
 
-    private var lastSealedGeneration: UInt64 = 0
+    private struct WriterStats {
+        var bytes = 0
+        var writes = 0
+        var lightPersistedEvents: UInt64 = 0
+        var tracePersistedEvents: UInt64 = 0
+        var rotations = 0
+        var rotatedBytes = 0
+        var rotationUs: UInt64 = 0
+        var repairedBytes = 0
+        var formatUs: UInt64 = 0
+        var writeUs: UInt64 = 0
+        var storageBackoffUntil: UInt64 = 0
+        var storageSkippedBatches = 0
+        var storageSkippedEvents: UInt64 = 0
+        var storageFailures = 0
+    }
 
     private func drain(to directory: URL) {
         while true {
@@ -348,90 +575,229 @@ final class Diagnostics {
             let batch = pending.removeFirst()
             let failures = writerFailures
             let dropped = pendingDrops
+            let lostEvents = pendingLostEvents
+            let peak = queuePeak
             lock.unlock()
 
-            let prefix = "SESSION version=\(batch.header.version) build=\(batch.header.build) os=\(batch.header.os) model=\(batch.header.model) tabs=\(batch.tabs) session=\(batch.session) mode=\(batch.mode.rawValue) elapsed_us=\(batch.elapsed)\n"
-            let rows: [String]
-            let name: String
-            if batch.mode == .light {
-                name = "MiniCC-Light.txt"
-                rows = Event.allCases.compactMap { event in
-                    batch.summaries[event].map { "LIGHT \(event.rawValue) \($0.line)" }
-                }
-            } else {
-                name = "MiniCC-Trace.txt"
-                rows = batch.samples.map { sample in
-                    let value = sample.value.map { " value=\($0) unit=\(sample.unit)" } ?? ""
-                    return "TRACE \(sample.event.rawValue) elapsed_us=\(sample.elapsed)\(value)"
-                }
+            let current = now()
+            if current < writerStats.storageBackoffUntil {
+                writerStats.storageSkippedBatches += 1
+                writerStats.storageSkippedEvents &+= batch.totals.offered
+                continue
+            }
+            let writeStart = DispatchTime.now().uptimeNanoseconds
+            let delay: UInt64
+            let start = current - origin
+            delay = start / 1000 >= batch.endUs ? start / 1000 - batch.endUs : 0
+            let config = Config.allCases.compactMap { key in batch.config[key].map { "\(key.rawValue)=\($0)" } }.joined(separator: " ")
+            let initial = Config.allCases.compactMap { key in batch.initialConfig[key].map { "\(key.rawValue)=\($0)" } }.joined(separator: " ")
+            let prefix = [
+                "SESSION schema=3 source=ipa_manifest version=\(batch.header.version) build=\(batch.header.build) os=\(batch.header.os) model=\(batch.header.model) launch=\(batch.launch) session=\(batch.session) mode=\(batch.mode.rawValue) seq=\(batch.sequence) clock=monotonic_us start_us=\(batch.startUs) end_us=\(batch.endUs) duration_us=\(batch.endUs - batch.startUs)",
+                "CONFIG snapshot=start \(initial)",
+                "CONFIG rev=\(batch.configRevision) snapshot=end \(config)",
+                "WINDOW offered=\(batch.totals.offered) aggregated=\(batch.totals.offered) aggregate_only=\(batch.totals.aggregateOnly) trace_accepted=\(batch.totals.accepted) trace_dropped=\(batch.totals.dropped) health_samples=\(batch.health.count) config_drops=\(batch.configDrops) lifecycle_drops=\(batch.milestoneDrops) trace_seq_first=\(batch.totals.detailFirst ?? 0) trace_seq_last=\(batch.totals.detailLast ?? 0)"
+            ] + batch.configChanges + batch.milestones
+            let light = Event.allCases.compactMap { event in batch.summaries[event].map { "LIGHT \(event.rawValue) \($0.line)" } }
+            let ordered = batch.samples.flatMap { $0 }.sorted { $0.sequence < $1.sequence }
+            let trace = ordered.map { sample in
+                let value = sample.value.map { " value=\($0) unit=\(sample.unit)" } ?? ""
+                return "TRACE \(sample.event.rawValue) t_us=\(sample.elapsed) op=\(sample.operation)\(value) event_seq=\(sample.sequence)"
             }
             var healthRows = batch.health.map { sample in
-                "HEALTH elapsed_us=\(sample.elapsed)" + HealthField.allCases.compactMap { field in
+                "HEALTH t_us=\(sample.elapsed)" + HealthField.allCases.compactMap { field in
                     sample.values[field].map { " \(field.rawValue)=\($0)" }
                 }.joined()
             }
-            healthRows.insert("SCOPE footprint=app_process_only cpu=app_percent_milli network=device_en0_pdp_ip0_only thermal=0_nominal_1_fair_2_serious_3_critical absent_fields=unavailable", at: 0)
-            var stats = batch.counters
-            stats[.writerFailures] = failures
-            stats[.pendingBatchDrops] = dropped
-            healthRows.append("COLLECTOR " + HealthField.allCases.compactMap { field in
-                stats[field].map { "\(field.rawValue)=\($0)" }
-            }.joined(separator: " "))
-
-            healthRows.append("SCOPE navigation_request_to_response=combined_wait_no_server_split main_delay=dispatched_probe_not_frame_latency collector_probe=sampled_producer_work_without_lock_wait")
+            healthRows.append("SCOPE footprint=app_process_only cpu=app_percent_milli network=device_interfaces thermal=ordinal battery=device_level frame=displaylink_proxy absent=unavailable")
+            healthRows.append("COLLECTOR writer_failures=\(failures) dropped_batches=\(dropped) dropped_batch_events=\(lostEvents) queue_peak=\(peak) trace_peak=\(ordered.count) health_drops=\(batch.counters[.healthDroppedSamples, default: 0]) producer_probes=\(batch.totals.probes) producer_ns_total=\(batch.totals.producerProbeTotal) lock_contended=\(batch.totals.contended) lock_wait_ns_total=\(batch.totals.lockProbeTotal)")
+            healthRows.append("WRITER queue_us=\(delay) prior_format_us=\(writerStats.formatUs) prior_write_us=\(writerStats.writeUs) prior_rotation_us=\(writerStats.rotationUs) bytes_total=\(writerStats.bytes) writes_total=\(writerStats.writes) rotations_total=\(writerStats.rotations) rotation_lost_bytes_total=\(writerStats.rotatedBytes) repaired_bytes_total=\(writerStats.repairedBytes) light_persisted_events_total=\(writerStats.lightPersistedEvents) trace_persisted_events_total=\(writerStats.tracePersistedEvents) storage_failures=\(writerStats.storageFailures) storage_skipped_batches=\(writerStats.storageSkippedBatches) storage_skipped_events=\(writerStats.storageSkippedEvents)")
+            var outputs: [(Stream, [String], UInt64)] = [(.light, light, batch.totals.offered)]
+            if batch.mode == .trace { outputs.append((.trace, trace, batch.totals.accepted)) }
+            outputs.append((.health, healthRows, 0))
+            writerStats.formatUs = (DispatchTime.now().uptimeNanoseconds - writeStart) / 1000
+            writerStats.rotationUs = 0
+            let ioStart = DispatchTime.now().uptimeNanoseconds
             var newFailures: UInt64 = 0
-            for (file, lines) in [(name, rows), ("MiniCC-Health.txt", healthRows)] {
-                do { try write(prefix + lines.joined(separator: "\n") + "\n", to: directory, file: file) }
-                catch { newFailures += 1 }
+            for (stream, records, events) in outputs {
+                do {
+                    try write(prefix + records, stream: stream, batch: batch, directory: directory)
+                    if stream == .light { writerStats.lightPersistedEvents &+= events }
+                    if stream == .trace { writerStats.tracePersistedEvents &+= events }
+                } catch {
+                    newFailures += 1
+                    let reason = error as NSError
+                    if reason.code == CocoaError.fileWriteOutOfSpace.rawValue && reason.domain == NSCocoaErrorDomain
+                        || reason.code == Int(ENOSPC) && reason.domain == NSPOSIXErrorDomain {
+                        writerStats.storageFailures += 1
+                        writerStats.storageBackoffUntil = now() + 30_000_000_000
+                    }
+                }
             }
+            writerStats.writeUs = (DispatchTime.now().uptimeNanoseconds - ioStart) / 1000
             lock.lock()
             writerFailures &+= newFailures
             lock.unlock()
         }
     }
 
-    private func write(_ text: String, to directory: URL, file: String) throws {
+    private enum Stream: String {
+        case light = "Light", trace = "Trace", health = "Health"
+        var byteLimit: Int {
+            switch self {
+            case .light: return 2 * 1024 * 1024
+            case .trace: return 16 * 1024 * 1024
+            case .health: return 1024 * 1024
+            }
+        }
+    }
+
+    private struct Tail {
+        var generation = UUID()
+        var validBytes = 0
+        var first = "-"
+        var last = "-"
+        var records = 0
+        var firstUs: UInt64 = 0
+        var lastUs: UInt64 = 0
+    }
+
+    /// A batch is bounded well below this scan. The file has an END line only after all
+    /// of that batch's records. A torn append is truncated to the prior complete footer.
+    private func inspect(_ handle: FileHandle, size: Int) throws -> Tail? {
+        try handle.seek(toOffset: 0)
+        let prefix = try handle.read(upToCount: 6) ?? Data()
+        guard prefix == Data("BEGIN ".utf8) || Data("BEGIN ".utf8).starts(with: prefix) else { return nil }
+        if let recent = try scanFooter(handle, size: size, budget: 256), recent.validBytes == size { return recent }
+        return try scanFooter(handle, size: size, budget: 256 * 1024) ?? (size <= 256 * 1024 ? Tail() : nil)
+    }
+
+    private func scanFooter(_ handle: FileHandle, size: Int, budget: Int) throws -> Tail? {
+        let scanStart = max(0, size - budget)
+        try handle.seek(toOffset: UInt64(scanStart))
+        let bytes = try handle.read(upToCount: size - scanStart) ?? Data()
+        var end = scanStart
+        var last: Tail?
+        for row in bytes.split(separator: 10, omittingEmptySubsequences: false).dropLast() {
+            end += row.count + 1
+            guard row.starts(with: "END ".utf8) else { continue }
+            let fields = String(decoding: row, as: UTF8.self).split(separator: " ")
+            guard fields.count == 7, let id = UUID(uuidString: String(fields[1])),
+                  Self.validStamp(fields[2]), Self.validStamp(fields[3]),
+                  let lines = Int(fields[4]), lines >= 0,
+                  let firstUs = UInt64(fields[5]), let lastUs = UInt64(fields[6]) else { continue }
+            last = Tail(generation: id, validBytes: end, first: String(fields[2]), last: String(fields[3]),
+                        records: lines, firstUs: firstUs, lastUs: lastUs)
+        }
+        return last
+    }
+
+    private static func validStamp(_ value: Substring) -> Bool {
+        let parts = value.split(separator: ":")
+        return parts.count == 2 && UUID(uuidString: String(parts[0])) != nil && UInt64(parts[1]) != nil
+    }
+
+    private func regularFileSize(_ url: URL) throws -> Int? {
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  let bytes = attributes[.size] as? NSNumber else { throw CocoaError(.fileReadUnknown) }
+            return bytes.intValue
+        } catch CocoaError.fileNoSuchFile { return nil }
+          catch CocoaError.fileReadNoSuchFile { return nil }
+    }
+
+    private func opened(_ url: URL) throws -> FileHandle {
+        let descriptor = open(url.path, O_RDWR | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else { throw CocoaError(.fileReadUnknown) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG), info.st_nlink == 1 else {
+            close(descriptor)
+            throw CocoaError(.fileReadUnknown)
+        }
+        return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    }
+
+    private func write(_ records: [String], stream: Stream, batch: Batch, directory: URL) throws {
         let files = FileManager.default
         try files.createDirectory(at: directory, withIntermediateDirectories: true)
         guard try files.attributesOfItem(atPath: directory.path)[.type] as? FileAttributeType == .typeDirectory else {
             throw CocoaError(.fileWriteInvalidFileName)
         }
         #if os(iOS)
-        var localDirectory = directory
-        if try localDirectory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup != true {
+        var local = directory
+        if try local.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup != true {
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
-            try localDirectory.setResourceValues(values)
+            try local.setResourceValues(values)
         }
         #endif
-        let url = directory.appendingPathComponent(file)
-        let data = Data(text.utf8)
-        guard data.count <= fileLimit else { throw CocoaError(.fileWriteOutOfSpace) }
-        let size: Int
-        do {
-            let attributes = try files.attributesOfItem(atPath: url.path)
-            guard attributes[.type] as? FileAttributeType == .typeRegular,
-                  let bytes = attributes[.size] as? NSNumber else {
-                throw CocoaError(.fileReadUnknown)
-            }
-            size = bytes.intValue
-        } catch CocoaError.fileNoSuchFile {
-            size = 0
-        } catch CocoaError.fileReadNoSuchFile {
-            size = 0
+        let url = directory.appendingPathComponent("MiniCC-\(stream.rawValue).txt")
+        let previous = directory.appendingPathComponent("MiniCC-\(stream.rawValue).previous.txt")
+        let limit = fileLimit ?? stream.byteLimit
+        let size = try regularFileSize(url) ?? 0
+        let handle = size == 0 ? nil : try opened(url)
+        defer { try? handle?.close() }
+        var tail: Tail? = Tail()
+        if let handle { tail = try inspect(handle, size: size) }
+        if let tail, tail.validBytes < size, let handle {
+            try handle.truncate(atOffset: UInt64(tail.validBytes))
+            writerStats.repairedBytes += size - tail.validBytes
         }
-        if size == 0 || size > fileLimit - data.count {
-            // A complete new batch, including its header, atomically replaces the old file.
+        let stamp = "\(batch.launch):\(batch.sequence)"
+        func payload(_ target: Tail, rotation: String? = nil) -> Data {
+            var lines = ["BEGIN stream=\(stream.rawValue) generation=\(target.generation) seq=\(batch.sequence) records=\(records.count)"]
+            if let rotation { lines.append(rotation) }
+            lines += records
+            let first = target.first == "-" ? stamp : target.first
+            let firstUs = target.first == "-" ? batch.startUs : target.firstUs
+            lines.append("END \(target.generation) \(first) \(stamp) \(target.records + records.count) \(firstUs) \(batch.endUs)")
+            return Data((lines.joined(separator: "\n") + "\n").utf8)
+        }
+        if let tail, let handle, tail.validBytes > 0 {
+            let data = payload(tail)
+            if tail.validBytes <= limit - data.count {
+                try handle.seek(toOffset: UInt64(tail.validBytes))
+                do { try handle.write(contentsOf: data) }
+                catch {
+                    try? handle.truncate(atOffset: UInt64(tail.validBytes))
+                    throw error
+                }
+                writerStats.bytes += data.count
+                writerStats.writes += 1
+                return
+            }
+        }
+        let rotate = size > 0 && (tail == nil || (tail?.validBytes ?? 0) > 0)
+        if rotate {
+            let start = DispatchTime.now().uptimeNanoseconds
+            defer { writerStats.rotationUs += (DispatchTime.now().uptimeNanoseconds - start) / 1000 }
+            let lost = try regularFileSize(previous) ?? 0
+            var prior: Tail?
+            if lost > 0 {
+                let old = try opened(previous)
+                defer { try? old.close() }
+                prior = try inspect(old, size: lost)
+            }
+            let kept = tail?.validBytes ?? size
+            let discardCurrent = kept > limit
+            let data = payload(Tail(), rotation: "ROTATION retained_bytes=\(discardCurrent ? 0 : kept) lost_bytes=\(lost + (discardCurrent ? kept : 0)) lost_records=\(prior.map { String($0.records) } ?? (lost == 0 ? "0" : "unavailable")) lost_first=\(prior?.first ?? "-") lost_last=\(prior?.last ?? "-") lost_first_us=\(prior.map { String($0.firstUs) } ?? "-") lost_last_us=\(prior.map { String($0.lastUs) } ?? "-")")
+            guard data.count <= limit else { throw CocoaError(.fileWriteOutOfSpace) }
+            if discardCurrent {
+                // Externally oversized files do not become a new retained generation.
+                throw CocoaError(.fileWriteOutOfSpace)
+            }
+            guard rename(url.path, previous.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            writerStats.rotations += 1
+            writerStats.rotatedBytes += lost
+            // If creation fails, the complete previous generation remains available.
             try data.write(to: url, options: .atomic)
+            writerStats.bytes += data.count
         } else {
-            let handle = try FileHandle(forWritingTo: url)
-            defer { try? handle.close() }
-            let originalSize = try handle.seekToEnd()
-            do { try handle.write(contentsOf: data) }
-            catch {
-                try? handle.truncate(atOffset: originalSize)
-                throw error
-            }
+            let data = payload(Tail())
+            guard data.count <= limit else { throw CocoaError(.fileWriteOutOfSpace) }
+            try data.write(to: url, options: .atomic)
+            writerStats.bytes += data.count
         }
+        writerStats.writes += 1
     }
 }

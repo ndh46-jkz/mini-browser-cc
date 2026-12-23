@@ -168,20 +168,33 @@ struct StateRegression {
                 BrowserTab(urlString: "https://example.org/fixture/\($0)", title: "Fixture \($0 % 32)")
             }
             var results: [DiagnosticsMode: [Double]] = [:]
+            var cacheResults: [DiagnosticsMode: [Double]] = [:]
             let modes = DiagnosticsMode.allCases
             for run in 0..<8 {
                 for offset in modes.indices {
                     let mode = modes[(run + offset) % modes.count]
                     let work = directory.appendingPathComponent("\(size)-\(run)-\(mode.rawValue)")
                     try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+                    let writer = DispatchQueue(label: "benchmark.diagnostics.slow")
                     let diagnostics = Diagnostics(directory: work.appendingPathComponent("Diagnostics"),
-                                                  scheduleBatch: { _, _ in })
+                                                  scheduleBatch: { _, _ in }, writerQueue: writer)
                     let store = BrowserStore(documents: work, diagnostics: diagnostics)
                     store.replaceTabs(fixture)
                     diagnostics.setMode(mode, tabCount: size)
+                    writer.suspend()
+                    let cached = store.tabListSnapshot()
+                    _ = cached.search("Fixture 0")
+                    let cacheStart = DispatchTime.now().uptimeNanoseconds
+                    var cachedCount = 0
+                    for _ in 0..<20_000 {
+                        cachedCount += store.tabListSnapshot().count
+                        cachedCount += cached.search("Fixture 0").count
+                    }
+                    let cacheMs = Double(DispatchTime.now().uptimeNanoseconds - cacheStart) / 1_000_000
+                    precondition(cachedCount > 20_000 * size, "cache fixture exercised both lookups")
                     let start = DispatchTime.now().uptimeNanoseconds
                     var checksum = 0
-                    for index in 0..<64 {
+                    for index in 0..<16 {
                         let tab = fixture[index]
                         _ = store.selectTab(tab.id)
                         let snapshot = store.tabListSnapshot()
@@ -192,18 +205,28 @@ struct StateRegression {
                         _ = store.requestTabClose(tab.id, staged: true)
                         store.undoPendingTabClose()
                         _ = store.updateMetadata(tabID: tab.id, url: tab.urlString, title: tab.title)
+                        if (index + 1).isMultiple(of: 8) {
+                            store.flushSaveState()
+                            diagnostics.flush {}
+                        }
                     }
                     let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-                    precondition(checksum > size * 64, "diagnostics fixture exercised list and search")
+                    precondition(checksum > size * 16, "diagnostics fixture exercised list and search")
                     diagnostics.setMode(.off)
+                    writer.resume()
                     let done = DispatchSemaphore(value: 0)
                     diagnostics.flush { done.signal() }
                     precondition(done.wait(timeout: .now() + 10) == .success, "diagnostics fixture drained")
-                    if run > 0 { results[mode, default: []].append(ms) }
+                    if run > 0 {
+                        results[mode, default: []].append(ms)
+                        cacheResults[mode, default: []].append(cacheMs)
+                    }
                 }
             }
             let medians = modes.map { results[$0]!.sorted()[3] }
-            print(String(format: "%d tabs · OFF %.3f ms · LIGHT %.3f ms (%+.2f%%) · TRACE %.3f ms (%+.2f%%)",
+            let cache = modes.map { cacheResults[$0]!.sorted()[3] }
+            print(String(format: "%d tabs · cache ms OFF/LIGHT/TRACE %.3f/%.3f/%.3f", size, cache[0], cache[1], cache[2]))
+            print(String(format: "%d tabs · mixed ms OFF %.3f ms · LIGHT %.3f ms (%+.2f%%) · TRACE %.3f ms (%+.2f%%)",
                          size, medians[0], medians[1], 100 * (medians[1] / medians[0] - 1),
                          medians[2], 100 * (medians[2] / medians[0] - 1)))
         }

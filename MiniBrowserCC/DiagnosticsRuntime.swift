@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import UIKit
 
 /// Main owns lifecycle switches. The sampler queue owns baselines and probes.
 final class DiagnosticsRuntime {
@@ -8,33 +9,77 @@ final class DiagnosticsRuntime {
     private var health: DispatchSourceTimer?
     private var epoch: UInt64 = 0
     private var mode: DiagnosticsMode = .off
+    private var frame: CADisplayLink?
+    private var frameResume: DispatchWorkItem?
+    private var ownsBatteryMonitoring = false
+    private let frameObserver = FrameObserver()
 
     deinit {
         probes?.cancel()
         health?.cancel()
+        frame?.invalidate()
+        frameResume?.cancel()
     }
 
-    func activate(_ mode: DiagnosticsMode, tabCount: Int) {
+    @MainActor
+    func activate(_ mode: DiagnosticsMode, tabCount: Int, captureContext: @escaping () -> Void) {
         if self.mode == mode, probes != nil { return }
         stopTimers()
         self.mode = mode
         Diagnostics.shared.setMode(mode, tabCount: tabCount)
+        Diagnostics.shared.setPaused(false)
         guard mode != .off, let session = Diagnostics.shared.begin() else { return }
+        Diagnostics.shared.milestone(.foreground)
+        if !UIDevice.current.isBatteryMonitoringEnabled {
+            UIDevice.current.isBatteryMonitoringEnabled = true
+            ownsBatteryMonitoring = true
+        }
+        if mode == .trace {
+            frameObserver.last = nil
+            let link = CADisplayLink(target: frameObserver, selector: #selector(FrameObserver.tick(_:)))
+            link.add(to: .main, forMode: .common)
+            frame = link
+        }
+
+        let probeNs: UInt64 = mode == .trace ? 250_000_000 : 1_000_000_000
+        let batteryInterval: UInt64 = mode == .trace ? 5_000_000_000 : 30_000_000_000
 
         let state = SamplingState()
         let probeInterval: DispatchTimeInterval = mode == .trace ? .milliseconds(250) : .seconds(1)
         let probeTimer = DispatchSource.makeTimerSource(queue: queue)
         probeTimer.schedule(deadline: .now() + probeInterval, repeating: probeInterval, leeway: .milliseconds(50))
+        state.expectedProbe = DispatchTime.now().uptimeNanoseconds + probeNs
         probeTimer.setEventHandler { [weak self] in
-            guard let self, !state.probePending, let timing = Diagnostics.shared.begin(in: session) else { return }
-            state.probePending = true
+            guard let self, let timing = Diagnostics.shared.begin(in: session, operation: true) else { return }
             let fired = DispatchTime.now().uptimeNanoseconds
+            let scheduled = state.expectedProbe
+            let gap = fired >= scheduled ? fired - scheduled : 0
+            let missed = gap / probeNs
+            state.expectedProbe = scheduled + (missed + 1) * probeNs
+            Diagnostics.shared.operationValue(.mainProbeScheduleGap, value: gap / 1000, unit: .us, operation: timing)
+            if missed > 0 { Diagnostics.shared.quantity(.mainProbeSkipped, missed) }
+            guard !state.probePending else {
+                Diagnostics.shared.quantity(.mainProbeSkipped, 1)
+                return
+            }
+            state.probePending = true
+            let readBattery = fired - state.lastBattery >= batteryInterval
+            if readBattery { state.lastBattery = fired }
             DispatchQueue.main.async {
-                // This includes OS scheduling delay and the main-queue wait, as observed by a real queued callback.
                 let delay = DispatchTime.now().uptimeNanoseconds - fired
                 Diagnostics.shared.end(.mainQueueDelay, timing)
                 if delay >= 100_000_000 { Diagnostics.shared.end(.mainStall, timing) }
-                self.queue.async { state.probePending = false }
+                let battery: (Float, Int)?
+                if readBattery, Diagnostics.shared.begin(in: session) != nil {
+                    captureContext()
+                    battery = (UIDevice.current.batteryLevel, UIDevice.current.batteryState.rawValue)
+                } else {
+                    battery = nil
+                }
+                self.queue.async {
+                    state.probePending = false
+                    if let battery { state.battery = battery }
+                }
             }
         }
         probes = probeTimer
@@ -49,28 +94,69 @@ final class DiagnosticsRuntime {
     }
 
     @discardableResult
+    @MainActor
     func stopTimers() -> UInt64 {
         epoch &+= 1
         probes?.cancel()
         probes = nil
         health?.cancel()
         health = nil
+        frameResume?.cancel()
+        frameResume = nil
+        frame?.invalidate()
+        frame = nil
+        if ownsBatteryMonitoring {
+            UIDevice.current.isBatteryMonitoringEnabled = false
+            ownsBatteryMonitoring = false
+        }
         return epoch
     }
 
+    @MainActor
     func finishBackground(_ ticket: UInt64, completion: @escaping () -> Void) {
-        if ticket == epoch {
-            mode = .off
-            Diagnostics.shared.setMode(.off)
-        }
+        if ticket == epoch { Diagnostics.shared.setPaused(true) }
         Diagnostics.shared.flush {
             if Thread.isMainThread { completion() }
             else { DispatchQueue.main.async(execute: completion) }
         }
     }
 
+    @MainActor
+    func memoryWarning() {
+        Diagnostics.shared.memoryWarning()
+        guard let frame else { return }
+        frame.isPaused = true
+        frameObserver.last = nil
+        frameResume?.cancel()
+        let delay = 30.0
+        let resume = DispatchWorkItem { [weak self, weak frame] in
+            guard let self, let frame, self.frame === frame else { return }
+            frame.isPaused = false
+            Diagnostics.shared.milestone(.frameResumed)
+        }
+        Diagnostics.shared.milestone(.framePaused)
+        frameResume = resume
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: resume)
+    }
+
+    private final class FrameObserver: NSObject {
+        var last: CFTimeInterval?
+
+        @MainActor @objc func tick(_ link: CADisplayLink) {
+            defer { last = link.timestamp }
+            guard let last, link.timestamp >= last else { return }
+            Diagnostics.shared.duration(.frameInterval, microseconds: UInt64((link.timestamp - last) * 1_000_000))
+        }
+    }
+
     private final class SamplingState {
         var probePending = false
+        var expectedProbe: UInt64 = 0
+        var lastBattery: UInt64 = 0
+        var battery: (level: Float, state: Int)?
+        private var previousSample: UInt64?
+        private var previousFootprint: UInt64?
+        private var peakFootprint: UInt64 = 0
         private var previousCPU: (at: TimeInterval, seconds: Double)?
         private var previousNetwork: NetworkMonitor.Counters?
 
@@ -81,7 +167,24 @@ final class DiagnosticsRuntime {
                 .thermalState: UInt64(process.thermalState.rawValue),
                 .lowPowerMode: process.isLowPowerModeEnabled ? 1 : 0
             ]
-            if let bytes = footprint() { values[.appFootprintBytes] = bytes }
+            let sampledAt = DispatchTime.now().uptimeNanoseconds
+            if let previousSample { values[.sampleIntervalUs] = (sampledAt - previousSample) / 1000 }
+            previousSample = sampledAt
+            values[.activeProbeCount] = probePending ? 1 : 0
+            if let battery {
+                if battery.level >= 0 { values[.batteryPermille] = UInt64(battery.level * 1000) }
+                if battery.state > 0 { values[.batteryState] = UInt64(battery.state) }
+            }
+            if let bytes = footprint() {
+                values[.appFootprintBytes] = bytes
+                peakFootprint = max(peakFootprint, bytes)
+                values[.appFootprintPeakBytes] = peakFootprint
+                if let previousFootprint {
+                    values[.appFootprintDeltaUpBytes] = bytes >= previousFootprint ? bytes - previousFootprint : 0
+                    values[.appFootprintDeltaDownBytes] = previousFootprint >= bytes ? previousFootprint - bytes : 0
+                }
+                previousFootprint = bytes
+            }
             if let cpu = cpuUsage(at: process.systemUptime) { values[.appCPUPercentMilli] = cpu }
             if let current = NetworkMonitor.readCounters() {
                 if let previousNetwork, let rates = NetworkMonitor.diagnosticsRates(from: previousNetwork, to: current) {

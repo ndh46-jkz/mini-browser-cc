@@ -159,6 +159,7 @@ struct TabsSheet: View {
     }
 
     var body: some View {
+        Diagnostics.shared.count(.tabsBody)
         let dupCount = store.duplicateTabCount
         let snapshot = store.tabListSnapshot()
         let clusters = searchText.isEmpty
@@ -211,6 +212,10 @@ struct TabsSheet: View {
             .listStyle(.insetGrouped)
             .compactSectionSpacing()
             .searchable(text: $searchText, prompt: "Tìm tab…")
+            .onChange(of: searchText) { input in
+                Diagnostics.shared.count(.tabsSearchAction)
+                Diagnostics.shared.configure([.searchActive: input.isEmpty ? 0 : 1])
+            }
             .safeAreaInset(edge: .bottom) {
                 if !pendingDeletedIDs.isEmpty {
                     HStack(spacing: 12) {
@@ -368,6 +373,8 @@ struct TabsSheet: View {
             }
             if isParentWithChildren && canExpand {
                 Button {
+                    let timing = Diagnostics.shared.begin()
+                    defer { Diagnostics.shared.end(.tabsGroupToggle, timing) }
                     withAnimation(.easeInOut(duration: 0.18)) {
                         if collapsedParents.contains(tab.id) {
                             collapsedParents.remove(tab.id)

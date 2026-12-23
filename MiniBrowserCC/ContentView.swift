@@ -566,6 +566,7 @@ struct ContentView: View {
                 let last = webController.video.snapshot
                 webController.video.update(.init(playing: playing, waiting: waiting, buffered: buffered,
                                                  host: host.isEmpty ? last.host : host))
+                Diagnostics.shared.configure([.video: playing ? 1 : 0])
                 networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: playing)
             }
             networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: webController.video.snapshot.playing)
@@ -576,6 +577,7 @@ struct ContentView: View {
             addressText = currentLiveURL()
             URLTextField.dismissKeyboard()
             if store.activeTab?.isHome != false { webController.detach() }
+            Diagnostics.shared.configure([.video: 0])
             networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: false)
             clearBlockedPopups()
         }
@@ -616,7 +618,11 @@ struct ContentView: View {
                 }
             }
         }
-        .sheet(isPresented: $showTabs, onDismiss: { store.finishTabClosesAndSave() }) {
+        .sheet(isPresented: $showTabs, onDismiss: {
+            Diagnostics.shared.count(.tabsSheetClose)
+            Diagnostics.shared.configure([.tabSheet: 0, .searchActive: 0])
+            store.finishTabClosesAndSave()
+        }) {
             TabsSheet(store: store, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
                 .onAppear {
                     Diagnostics.shared.end(.tabsSheet, tabsSheetTiming.start)
@@ -782,7 +788,10 @@ struct ContentView: View {
     }
 
     private func openTabsSheet() {
-        tabsSheetTiming.start = Diagnostics.shared.begin()
+        let operation = Diagnostics.shared.begin(operation: true)
+        tabsSheetTiming.start = operation
+        Diagnostics.shared.point(.tabsToolbar, in: operation)
+        Diagnostics.shared.configure([.tabSheet: 1])
         showTabs = true
     }
 
