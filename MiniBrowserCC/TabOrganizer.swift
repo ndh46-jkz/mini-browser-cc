@@ -1,0 +1,616 @@
+import SwiftUI
+
+struct TabFilterOptionsSheet: View {
+    let title: String
+    let options: [String]
+    let names: [String: String]
+    let selected: String
+    let choose: (String) -> Void
+    @State private var query = ""
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 118), spacing: 8)], spacing: 8) {
+                    ForEach(options.filter { query.isEmpty || (names[$0] ?? $0).localizedCaseInsensitiveContains(query) },
+                            id: \.self) { option in
+                        Button {
+                            choose(option)
+                            dismiss()
+                        } label: {
+                            Text(names[option] ?? option)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(option == selected ? .blue : .secondary)
+                        .accessibilityAddTraits(option == selected ? .isSelected : [])
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $query)
+            .toolbar { Button("Đóng") { dismiss() } }
+        }
+    }
+}
+
+struct TabNoteSheet: View {
+    let store: BrowserStore
+    let tabID: UUID
+    var onCommit: ((BrowserStore.OrganizerUndo?) -> Void)? = nil
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft = ""
+    @State private var original = ""
+    @State private var originalNote: String?
+    @State private var loaded = false
+    @State private var error: String?
+    @State private var confirmsDiscard = false
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if loaded {
+                    TextEditor(text: $draft)
+                        .accessibilityLabel("Ghi chú")
+                        .padding()
+                } else {
+                    Text("Tab không còn khả dụng.")
+                }
+            }
+            .navigationTitle("Ghi chú tab")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Đóng") {
+                        if draft == original { dismiss() } else { confirmsDiscard = true }
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Lưu") {
+                        guard loaded else { return }
+                        do {
+                            let undo = try store.saveTabNote(draft, on: tabID, replacing: originalNote)
+                            onCommit?(undo)
+                            dismiss()
+                        } catch {
+                            self.error = error.localizedDescription
+                        }
+                    }
+                    .disabled(!loaded || draft == original)
+                }
+                ToolbarItem(placement: .bottomBar) {
+                    Button("Xóa nội dung", role: .destructive) { draft = "" }
+                        .disabled(draft.isEmpty)
+                }
+            }
+            .confirmationDialog("Bỏ thay đổi ghi chú?", isPresented: $confirmsDiscard) {
+                Button("Bỏ thay đổi", role: .destructive) { dismiss() }
+            }
+            .alert("Không thể lưu", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(error ?? "") }
+        }
+        .interactiveDismissDisabled(draft != original)
+        .onAppear {
+            guard !loaded, let tab = store.tab(withID: tabID),
+                  !store.pendingDeletedIDs.contains(tabID) else { return }
+            draft = tab.note ?? ""
+            original = draft
+            originalNote = tab.note
+            loaded = true
+        }
+    }
+}
+
+struct TabMembershipSheet: View {
+    @ObservedObject var store: BrowserStore
+    let targets: Set<UUID>
+    let revision: UInt64
+    var removing = false
+    var canCreate = false
+    var onCommit: ((BrowserStore.OrganizerUndo?) -> Void)? = nil
+    @Environment(\.dismiss) private var dismiss
+    @State private var picked: Set<UUID> = []
+    @State private var initial: Set<UUID> = []
+    @State private var didLoad = false
+    @State private var query = ""
+    @State private var newName = ""
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if canCreate {
+                    Section("Tạo và gắn nhóm thẻ") {
+                        TextField("Tên nhóm thẻ", text: $newName)
+                        Button("Tạo và gắn") {
+                            guard let id = targets.first else { return }
+                            do {
+                                let undo = try store.editOrganizer(.createTag(newName, assigningTo: id), at: revision)
+                                onCommit?(undo)
+                                dismiss()
+                            } catch {
+                                self.error = error.localizedDescription
+                            }
+                        }
+                        .disabled(picked != initial || newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                ForEach(store.tagCatalog.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }) { tag in
+                    Button {
+                        if picked.remove(tag.id) == nil { picked.insert(tag.id) }
+                    } label: {
+                        HStack {
+                            Text(tag.name.isEmpty ? "Nhóm thẻ cũ (tên trống)" : tag.name)
+                            Spacer()
+                            if picked.contains(tag.id) { Image(systemName: "checkmark") }
+                        }
+                    }
+                    .accessibilityAddTraits(picked.contains(tag.id) ? .isSelected : [])
+                }
+            }
+            .searchable(text: $query)
+            .navigationTitle(canCreate ? "Nhóm thẻ" : "\(removing ? "Gỡ nhóm thẻ" : "Gắn nhóm thẻ") · \(targets.count) tab")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Hủy") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Lưu") {
+                        do {
+                            let remove = removing ? picked : initial.subtracting(picked)
+                            let add = removing ? [] : picked.subtracting(initial)
+                            let undo = try store.editOrganizer(.membership(targets, add: add, remove: remove), at: revision)
+                            onCommit?(undo)
+                            dismiss()
+                        } catch {
+                            self.error = error.localizedDescription
+                        }
+                    }
+                    .disabled(picked == initial)
+                }
+            }
+            .alert("Không thể lưu", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(error ?? "") }
+        }
+        .onAppear {
+            guard !didLoad else { return }
+            didLoad = true
+            if canCreate, targets.count == 1, let id = targets.first {
+                let assigned = Set(store.tab(withID: id)?.tagIDs ?? [])
+                initial = assigned
+                picked = assigned
+            }
+        }
+    }
+}
+
+struct TabOrganizer: View {
+    let store: BrowserStore
+    @ObservedObject private var changes: TabListChanges
+    @State private var query = ""
+    @State private var selected: Set<UUID> = []
+    @State private var tag: UUID?
+    @State private var domain = ""
+    @State private var route: Route?
+    @State private var confirmation: Confirmation?
+    @State private var error: String?
+    @State private var undo: BrowserStore.OrganizerUndo?
+    @State private var undoExpiry: Task<Void, Never>?
+    @State private var projection = Projection()
+
+    private final class Projection {
+        weak var snapshot: TabListSnapshot?
+        var query = ""
+        var tag: UUID?
+        var domain = ""
+        var rows: [BrowserTab] = []
+        var ids: Set<UUID> = []
+
+        func update(_ source: TabListSnapshot, query: String, tag: UUID?, domain: String) {
+            guard snapshot !== source || self.query != query || self.tag != tag || self.domain != domain else { return }
+            let timing = Diagnostics.shared.begin()
+            defer { Diagnostics.shared.end(.organizerProjection, timing) }
+            let candidates = source.clusters.flatMap { [$0.root] + $0.children }
+            let filter = Diagnostics.shared.begin()
+            defer { Diagnostics.shared.end(.organizerFilter, filter) }
+            let matches = query.isEmpty ? nil : Set(source.search(query).map(\.id))
+            rows = candidates.filter { tab in
+                (matches?.contains(tab.id) ?? true) &&
+                    (tag.map { tab.tagIDs?.contains($0) == true } ?? true) &&
+                    (domain.isEmpty || source.domain(for: tab) == domain)
+            }
+            ids = Set(rows.map(\.id))
+            snapshot = source
+            self.query = query
+            self.tag = tag
+            self.domain = domain
+        }
+
+        func clear() {
+            snapshot = nil
+            rows = []
+            ids = []
+        }
+    }
+
+    init(store: BrowserStore) {
+        self.store = store
+        _changes = ObservedObject(wrappedValue: store.tabListChanges)
+    }
+
+    private enum Route: Identifiable {
+        case note(UUID), tags(Set<UUID>, UInt64, Bool), parent(Set<UUID>, UInt64), catalog, domains
+        var id: Int {
+            switch self {
+            case .note: return 0
+            case .tags: return 1
+            case .parent: return 2
+            case .catalog: return 3
+            case .domains: return 4
+            }
+        }
+    }
+
+    private struct Confirmation {
+        let title: String
+        let action: () -> Void
+    }
+
+    var body: some View {
+        let snapshot = store.tabListSnapshot()
+        projection.update(snapshot, query: query, tag: tag, domain: domain)
+        let visible = projection.rows
+        let visibleIDs = projection.ids
+        let targets = selected.intersection(visibleIDs)
+        return List {
+            Section {
+                Button {
+                    route = .catalog
+                } label: {
+                    Label(tag.flatMap { id in snapshot.tags.first { $0.id == id }?.name } ?? "Nhóm thẻ", systemImage: "tag")
+                }
+                Button {
+                    route = .domains
+                } label: {
+                    Label(domain.isEmpty ? "Tất cả tên miền" : domain, systemImage: "globe")
+                }
+                if tag != nil || !domain.isEmpty {
+                    Button("Xóa bộ lọc") { tag = nil; domain = "" }
+                }
+            }
+            Section {
+                HStack {
+                    Text("Đã chọn \(targets.count)/\(visible.count)")
+                    Spacer()
+                    if selected.count > targets.count {
+                        Text("\(selected.count - targets.count) ngoài bộ lọc").foregroundColor(.secondary)
+                    }
+                }
+                if !visibleIDs.isEmpty {
+                    Button("Chọn mọi kết quả") {
+                        confirmation = Confirmation(title: "Chọn \(visibleIDs.count) kết quả hiện tại?") {
+                            selected = visibleIDs
+                        }
+                    }
+                }
+                if !selected.isEmpty { Button("Bỏ chọn tất cả") { selected.removeAll() } }
+                if !targets.isEmpty { actions(targets) }
+            }
+            Section {
+                ForEach(visible) { tab in
+                    Button {
+                        if selected.remove(tab.id) == nil { selected.insert(tab.id) }
+                    } label: {
+                        HStack {
+                            Image(systemName: selected.contains(tab.id) ? "checkmark.circle.fill" : "circle")
+                                .foregroundColor(.accentColor)
+                            if tab.groupRootID != nil {
+                                Image(systemName: "arrow.turn.down.right").foregroundColor(.secondary)
+                            }
+                            VStack(alignment: .leading) {
+                                Text(tab.title.isEmpty ? snapshot.domain(for: tab) : tab.title).lineLimit(1)
+                                Text(relationshipLabel(tab, snapshot: snapshot))
+                                    .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                            }
+                            Spacer()
+                            if tab.hasNote { Image(systemName: "note.text").foregroundColor(.secondary) }
+                            if tab.hasTags { Image(systemName: "tag").foregroundColor(.secondary) }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected.contains(tab.id) ? .isSelected : [])
+                }
+            }
+        }
+        .listStyle(.plain)
+        .navigationTitle("Tổ chức tab")
+        .searchable(text: $query, prompt: "Tìm tab")
+        .safeAreaInset(edge: .bottom) {
+            if let undo {
+                HStack {
+                    Button("Hoàn tác") {
+                        do { try store.undoOrganizer(undo) } catch { self.error = error.localizedDescription }
+                        clearUndo()
+                    }
+                    Spacer()
+                    Text("Đã áp dụng thay đổi").font(.subheadline)
+                    Spacer()
+                    Button(action: clearUndo) {
+                        Image(systemName: "xmark").accessibilityLabel("Đóng thông báo")
+                    }
+                }
+                .foregroundColor(.black)
+                .padding(12)
+                .background(Color.white)
+            }
+        }
+        .sheet(item: $route) { route in
+            switch route {
+            case let .note(id):
+                TabNoteSheet(store: store, tabID: id, onCommit: showUndo)
+            case let .tags(ids, revision, removing):
+                TabMembershipSheet(store: store, targets: ids, revision: revision, removing: removing, onCommit: showUndo)
+            case let .parent(ids, revision):
+                ParentTabSheet(store: store, targets: ids) { id in
+                    showUndo(try store.editOrganizer(.reparent(ids, to: id), at: revision))
+                }
+            case .catalog:
+                TagCatalogSheet(store: store, onCommit: showUndo) { tag = $0 }
+            case .domains:
+                TabFilterOptionsSheet(title: "Tên miền", options: snapshot.domains, names: [:], selected: domain) {
+                    domain = $0
+                }
+            }
+        }
+        .confirmationDialog(confirmation?.title ?? "", isPresented: Binding(
+            get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }), titleVisibility: .visible
+        ) {
+            if let confirmation {
+                Button("Xác nhận", action: confirmation.action)
+                Button("Hủy", role: .cancel) {}
+            }
+        }
+        .alert("Không thể cập nhật tab", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(error ?? "") }
+        .onAppear { Diagnostics.shared.count(.organizerOpen) }
+        .onDisappear {
+            clearUndo()
+            projection.clear()
+            Diagnostics.shared.count(.organizerClose)
+        }
+        .onChange(of: changes.revision) { _ in
+            if let tag, !store.tagCatalog.contains(where: { $0.id == tag }) { self.tag = nil }
+        }
+        .onChange(of: selected) { Diagnostics.shared.quantity(.organizerSelection, UInt64($0.count)) }
+    }
+
+    private func relationshipLabel(_ tab: BrowserTab, snapshot: TabListSnapshot) -> String {
+        if let root = tab.groupRootID, let parent = store.tab(withID: root) { return "Tab phụ · \(parent.title)" }
+        let children = snapshot.childCount(for: tab.id)
+        return children > 0 ? "Tab chính · \(children) tab phụ" : "Tab độc lập"
+    }
+
+    private func actions(_ ids: Set<UUID>) -> some View {
+        let revision = store.organizerRevision
+        let children = Set(ids.filter { store.tab(withID: $0)?.groupRootID != nil })
+        return Menu("Thao tác cho \(ids.count) tab") {
+            Button("Gắn nhóm thẻ") { route = .tags(ids, revision, false) }
+            Button("Gỡ nhóm thẻ") { route = .tags(ids, revision, true) }
+            Button("Chọn tab chính") {
+                if ids.contains(where: store.hasChildren) {
+                    error = "Hãy tách nhóm của tab chính trước khi chuyển tab đó thành tab phụ."
+                } else {
+                    route = .parent(ids, revision)
+                }
+            }
+            if !children.isEmpty {
+                Button("Tách tab phụ đã chọn") {
+                    routeConfirmation(.reparent(children, to: nil), at: revision, title: "Tách \(children.count) tab phụ?")
+                }
+            }
+            if ids.count == 1, let id = ids.first, let tab = store.tab(withID: id) {
+                Button("Ghi chú") { route = .note(id) }
+                if tab.groupRootID == nil, store.hasChildren(id) {
+                    Button("Tách nhóm") {
+                        let count = store.childTabs(of: id).count
+                        routeConfirmation(.dissolve(id), at: revision, title: "Tách \(count) tab phụ khỏi nhóm?")
+                    }
+                } else if let root = tab.groupRootID {
+                    Button("Đôn thành tab chính") {
+                        let count = store.childTabs(of: root).count + 1
+                        routeConfirmation(.promote(id), at: revision, title: "Đổi tab chính trong nhóm \(count) tab?")
+                    }
+                }
+            }
+        }
+    }
+
+    private func routeConfirmation(_ edit: BrowserStore.OrganizerEdit, at revision: UInt64, title: String) {
+        let timing = Diagnostics.shared.begin()
+        defer { Diagnostics.shared.end(.organizerPreparation, timing) }
+        confirmation = Confirmation(title: title) {
+            commit(edit, at: revision)
+        }
+    }
+
+    private func commit(_ edit: BrowserStore.OrganizerEdit, at revision: UInt64) {
+        do { showUndo(try store.editOrganizer(edit, at: revision)) }
+        catch { self.error = error.localizedDescription }
+    }
+
+    private func showUndo(_ value: BrowserStore.OrganizerUndo?) {
+        guard let value else { return }
+        clearUndo()
+        undo = value
+        undoExpiry = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: 6_000_000_000) } catch { return }
+            clearUndo()
+        }
+    }
+
+    private func clearUndo() {
+        undoExpiry?.cancel()
+        undoExpiry = nil
+        undo = nil
+    }
+}
+
+private struct ParentTabSheet: View {
+    let store: BrowserStore
+    let targets: Set<UUID>
+    let choose: (UUID) throws -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var candidate: BrowserTab?
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            List(options) { tab in
+                Button {
+                    candidate = tab
+                } label: {
+                    VStack(alignment: .leading) {
+                        Text(tab.title.isEmpty ? tab.domain : tab.title).lineLimit(1)
+                        Text(tab.urlString).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                    }
+                }
+            }
+            .searchable(text: $query, prompt: "Tìm tab chính")
+            .navigationTitle("Chọn tab chính")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Hủy") { dismiss() } }
+            .confirmationDialog(candidate.map { "Chuyển \(targets.count) tab vào “\($0.title)”?" } ?? "",
+                                isPresented: Binding(get: { candidate != nil }, set: { if !$0 { candidate = nil } }),
+                                titleVisibility: .visible) {
+                if let candidate {
+                    Button("Xác nhận") {
+                        do {
+                            try choose(candidate.id)
+                            dismiss()
+                        } catch {
+                            self.error = error.localizedDescription
+                        }
+                    }
+                }
+            }
+            .alert("Không thể chuyển tab", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(error ?? "") }
+        }
+    }
+
+    private var options: [BrowserTab] {
+        let timing = Diagnostics.shared.begin()
+        defer { Diagnostics.shared.end(.organizerParentSelector, timing) }
+        return store.tabs.filter {
+            $0.groupRootID == nil && !store.pendingDeletedIDs.contains($0.id) && !targets.contains($0.id) &&
+                (query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) ||
+                    $0.urlString.localizedCaseInsensitiveContains(query))
+        }
+    }
+}
+
+private struct TagCatalogSheet: View {
+    @ObservedObject var store: BrowserStore
+    let onCommit: (BrowserStore.OrganizerUndo?) -> Void
+    let filter: (UUID?) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var name = ""
+    @State private var renaming: UUID?
+    @State private var deleting: TabTag?
+    @State private var revision: UInt64?
+    @State private var error: String?
+
+    var body: some View {
+        let counts = membershipCounts
+        return NavigationStack {
+            List {
+                Section(renaming == nil ? "Tạo nhóm thẻ" : "Đổi tên nhóm thẻ") {
+                    TextField("Tên nhóm thẻ", text: $name)
+                    Button("Lưu") {
+                        if let renaming { apply(.renameTag(renaming, name)) }
+                        else { apply(.createTag(name)) }
+                    }
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if renaming != nil { Button("Hủy đổi tên") { reset() } }
+                }
+                Button("Tất cả nhóm thẻ") { filter(nil); dismiss() }
+                ForEach(store.tagCatalog.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }) { tag in
+                    HStack {
+                        Button {
+                            filter(tag.id)
+                            dismiss()
+                        } label: {
+                            Text(tag.name.isEmpty ? "Nhóm thẻ cũ (tên trống)" : tag.name)
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.borderless)
+                        Spacer()
+                        Text("\(counts[tag.id, default: 0])").foregroundColor(.secondary)
+                        Menu {
+                            Button("Đổi tên") {
+                                name = tag.name
+                                renaming = tag.id
+                                revision = store.organizerRevision
+                            }
+                            Button("Xóa nhóm thẻ", role: .destructive) {
+                                deleting = tag
+                                revision = store.organizerRevision
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle").accessibilityLabel("Quản lý nhóm thẻ")
+                        }
+                    }
+                }
+            }
+            .searchable(text: $query, prompt: "Tìm nhóm thẻ")
+            .navigationTitle("Quản lý nhóm thẻ")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Đóng") { dismiss() } }
+            .confirmationDialog(deleting.map { "Xóa nhóm khỏi \(counts[$0.id, default: 0]) tab?" } ?? "",
+                                isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                                titleVisibility: .visible) {
+                if let deleting {
+                    Button("Xóa nhóm thẻ", role: .destructive) { apply(.deleteTag(deleting.id)) }
+                }
+            }
+            .alert("Không thể cập nhật nhóm thẻ", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(error ?? "") }
+        }
+    }
+
+    private var membershipCounts: [UUID: Int] {
+        var counts: [UUID: Int] = [:]
+        for tab in store.tabs {
+            for id in tab.tagIDs ?? [] { counts[id, default: 0] += 1 }
+        }
+        return counts
+    }
+
+    private func apply(_ edit: BrowserStore.OrganizerEdit) {
+        do {
+            let undo = try store.editOrganizer(edit, at: revision ?? store.organizerRevision)
+            onCommit(undo)
+            reset()
+            if undo != nil { dismiss() }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func reset() {
+        renaming = nil
+        revision = nil
+        name = ""
+    }
+}

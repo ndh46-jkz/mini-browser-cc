@@ -5,7 +5,9 @@ struct HomeView: View {
     @Binding var focusSearch: Bool
     var onNavigate: (String) -> Void
     var onOpenBasecore: () -> Void
+    var onOpenPersonalTools: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var queryText = ""
     @State private var showImagePicker = false
     @State private var showAddBookmark = false
@@ -96,7 +98,7 @@ struct HomeView: View {
                         .shadow(color: .black.opacity(0.05), radius: 8, y: 3)
 
                         Button {
-                            withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
                                 showImagePicker.toggle()
                             }
                         } label: {
@@ -233,6 +235,16 @@ struct HomeView: View {
                     }
                 }
 
+                Button(action: onOpenPersonalTools) {
+                    Label("Công cụ cá nhân", systemImage: "wrench.and.screwdriver")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .background(Color(.secondarySystemGroupedBackground),
+                                    in: RoundedRectangle(cornerRadius: 13))
+                }
+                .buttonStyle(.plain)
+
                 // Read-only Basecore Card (chỉ hiện khi đã liên kết thư mục hoặc có bản backup cục bộ)
                 if hasAvailableBasecore {
                 Button {
@@ -277,7 +289,7 @@ struct HomeView: View {
         .background(Color(.systemGroupedBackground))
         .onTapGesture {
             if showImagePicker {
-                withAnimation(.easeOut(duration: 0.15)) {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
                     showImagePicker = false
                 }
             }

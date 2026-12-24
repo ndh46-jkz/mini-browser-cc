@@ -7,6 +7,8 @@ struct BlacklistSettingsView: View {
     @State private var newDomain = ""
     @State private var newPattern = ""
     @State private var notice = ""
+    @State private var showDomains = false
+    @State private var showPatterns = false
 
     var body: some View {
         List {
@@ -16,54 +18,64 @@ struct BlacklistSettingsView: View {
                     .foregroundColor(.secondary)
             }
 
-            Section("Tên miền banner bị chặn (\(store.blockedAdDomains.count))") {
-                HStack(spacing: 8) {
-                    TextField("vd: banner-example.com", text: $newDomain)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                        .submitLabel(.done)
-                        .onSubmit { addDomain() }
-                    Button("Thêm") { addDomain() }
-                        .disabled(newDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-                if store.blockedAdDomains.isEmpty {
-                    Text("Chưa có tên miền nào.")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                } else {
-                    ForEach(store.blockedAdDomains, id: \.self) { domain in
-                        Text(domain)
-                            .font(.system(size: 13, design: .monospaced))
-                    }
-                    .onDelete { offsets in
-                        let targets = offsets.map { store.blockedAdDomains[$0] }
-                        targets.forEach { store.removeBlockedAdDomain($0) }
+            Section {
+                DisclosureGroup("Tên miền banner bị chặn (\(store.blockedAdDomains.count))", isExpanded: $showDomains) {
+                    if showDomains {
+                        HStack(spacing: 8) {
+                            TextField("vd: banner-example.com", text: $newDomain)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                                .submitLabel(.done)
+                                .onSubmit { addDomain() }
+                            Button("Thêm") { addDomain() }
+                                .disabled(newDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                        if store.blockedAdDomains.isEmpty {
+                            Text("Chưa có tên miền nào.")
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                        } else {
+                            ForEach(store.blockedAdDomains.reversed(), id: \.self) { domain in
+                                Text(domain)
+                                    .font(.system(size: 13, design: .monospaced))
+                            }
+                            .onDelete { offsets in
+                                let newestFirst = Array(store.blockedAdDomains.reversed())
+                                let targets = offsets.map { newestFirst[$0] }
+                                targets.forEach { store.removeBlockedAdDomain($0) }
+                            }
+                        }
                     }
                 }
             }
 
-            Section("Mẫu đường dẫn media rác (\(store.blockedMediaPatterns.count))") {
-                HStack(spacing: 8) {
-                    TextField("vd: /static/media/banner-", text: $newPattern)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                        .submitLabel(.done)
-                        .onSubmit { addPattern() }
-                    Button("Thêm") { addPattern() }
-                        .disabled(newPattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-                if store.blockedMediaPatterns.isEmpty {
-                    Text("Chưa có mẫu đường dẫn nào.")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                } else {
-                    ForEach(store.blockedMediaPatterns, id: \.self) { pattern in
-                        Text(pattern)
-                            .font(.system(size: 13, design: .monospaced))
-                    }
-                    .onDelete { offsets in
-                        let targets = offsets.map { store.blockedMediaPatterns[$0] }
-                        targets.forEach { store.removeBlockedMediaPattern($0) }
+            Section {
+                DisclosureGroup("Mẫu đường dẫn media rác (\(store.blockedMediaPatterns.count))", isExpanded: $showPatterns) {
+                    if showPatterns {
+                        HStack(spacing: 8) {
+                            TextField("vd: /static/media/banner-", text: $newPattern)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                                .submitLabel(.done)
+                                .onSubmit { addPattern() }
+                            Button("Thêm") { addPattern() }
+                                .disabled(newPattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                        if store.blockedMediaPatterns.isEmpty {
+                            Text("Chưa có mẫu đường dẫn nào.")
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                        } else {
+                            ForEach(store.blockedMediaPatterns.reversed(), id: \.self) { pattern in
+                                Text(pattern)
+                                    .font(.system(size: 13, design: .monospaced))
+                            }
+                            .onDelete { offsets in
+                                let newestFirst = Array(store.blockedMediaPatterns.reversed())
+                                let targets = offsets.map { newestFirst[$0] }
+                                targets.forEach { store.removeBlockedMediaPattern($0) }
+                            }
+                        }
                     }
                 }
             }
