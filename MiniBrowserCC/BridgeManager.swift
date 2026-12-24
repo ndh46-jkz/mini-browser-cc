@@ -42,6 +42,44 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
             .appendingPathComponent("Extensions/xamvn/xamvn_bundle.js")
     }
 
+    private(set) static var installedBundleRevision: UInt64 = 0
+    private static var cachedBundleState: (loaded: Bool, result: Result<InstalledExtensionBundle, ExtensionManifestError>?) = (false, nil)
+
+    static func invalidateManifestCache() {
+        installedBundleRevision &+= 1
+        cachedBundleState = (false, nil)
+    }
+
+    /// Loads, validates, and caches an immutable (revision, script, manifest) snapshot once.
+    /// External file edits in Documents do NOT alter the running snapshot until app restart or explicit re-import.
+    static func installedBundle() -> Result<InstalledExtensionBundle, ExtensionManifestError>? {
+        if cachedBundleState.loaded { return cachedBundleState.result }
+        guard FileManager.default.fileExists(atPath: xamvnBundleURL.path) else {
+            cachedBundleState = (true, nil)
+            return nil
+        }
+        guard let data = try? Data(contentsOf: xamvnBundleURL),
+              let script = String(data: data, encoding: .utf8) else {
+            let failure: Result<InstalledExtensionBundle, ExtensionManifestError> = .failure(.invalidEncoding)
+            cachedBundleState = (true, failure)
+            return failure
+        }
+        let parsed = ExtensionOriginManifest.makeBundle(script: script, revision: installedBundleRevision)
+        cachedBundleState = (true, parsed)
+        return parsed
+    }
+
+    static func installedManifest() -> Result<ExtensionManifestResult, ExtensionManifestError>? {
+        installedBundle().map { $0.map(\.manifest) }
+    }
+
+    static func isEligibleOriginURL(_ urlString: String, trust: ExtensionTrust = ExtensionTrust()) -> Bool {
+        guard let url = URL(string: urlString),
+              let origin = ExtensionOrigin(url: url),
+              case .success(let bundle)? = installedBundle() else { return false }
+        return ExtensionOriginManifest.isEligible(origin: origin, manifest: bundle.manifest, trust: trust)
+    }
+
     static func installedXamvnInfo() -> String? {
         let url = xamvnBundleURL
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
@@ -49,12 +87,23 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
             return nil
         }
         let kb = Double(size) / 1024.0
+        let modeNote: String
+        switch installedManifest() {
+        case .success(.declaredSiteIDs(let siteIDs)):
+            modeNote = "\(siteIDs.count) site ID"
+        case .success(.legacyNoHeader):
+            modeNote = "legacy"
+        case .failure:
+            modeNote = "lỗi header"
+        case nil:
+            modeNote = "không đọc được"
+        }
         if let mod = attrs[.modificationDate] as? Date {
             let df = DateFormatter()
             df.dateFormat = "dd/MM HH:mm"
-            return String(format: "Đã cài (%.1f KB · %@)", kb, df.string(from: mod))
+            return String(format: "Đã cài (%.1f KB · %@ · %@)", kb, modeNote, df.string(from: mod))
         }
-        return String(format: "Đã cài (%.1f KB)", kb)
+        return String(format: "Đã cài (%.1f KB · %@)", kb, modeNote)
     }
 
     @discardableResult
@@ -63,11 +112,32 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
         defer { if accessing { sourceURL.stopAccessingSecurityScopedResource() } }
         do {
             let data = try Data(contentsOf: sourceURL)
+            guard let script = String(data: data, encoding: .utf8) else {
+                return .failure(ExtensionManifestError.invalidEncoding)
+            }
+            let manifest: ExtensionManifestResult
+            switch ExtensionOriginManifest.parse(script) {
+            case .success(let parsed):
+                manifest = parsed
+            case .failure(let error):
+                // Fail closed: do NOT overwrite currently installed bundle or bump revision on invalid import.
+                return .failure(error)
+            }
             let dest = xamvnBundleURL
             try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: dest, options: .atomic)
+            // Publish new immutable snapshot + advance revision ONLY after atomic write succeeds.
+            let nextRevision = installedBundleRevision &+ 1
+            let bundle = InstalledExtensionBundle(revision: nextRevision, script: script, manifest: manifest)
+            installedBundleRevision = nextRevision
+            cachedBundleState = (true, .success(bundle))
             let kb = Double(data.count) / 1024.0
-            return .success(String(format: "Đã nhập xamvn_bundle.js (%.1f KB).", kb))
+            switch manifest {
+            case .declaredSiteIDs(let siteIDs):
+                return .success(String(format: "Đã nhập xenforo.js (%.1f KB · %d site ID hợp lệ).", kb, siteIDs.count))
+            case .legacyNoHeader:
+                return .success(String(format: "Đã nhập xenforo.js legacy (%.1f KB). Chỉ chạy trên origin đã cấp quyền trước đó.", kb))
+            }
         } catch {
             return .failure(error)
         }
@@ -108,11 +178,14 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
     }
 
     func pageDidFinish() {
+        if let existing = document, existing.bundleRevision != Self.installedBundleRevision {
+            invalidateDocument()
+        }
         guard document == nil, let url = webView?.url,
-              url.host?.lowercased().contains("xamvn") == true,
               let origin = ExtensionOrigin(url: url),
-              FileManager.default.fileExists(atPath: Self.xamvnBundleURL.path) else { return }
-        let candidate = ExtensionDocument(origin: origin)
+              case .success(let manifest)? = Self.installedManifest(),
+              ExtensionOriginManifest.isEligible(origin: origin, manifest: manifest, trust: trust) else { return }
+        let candidate = ExtensionDocument(origin: origin, bundleRevision: Self.installedBundleRevision)
         document = candidate
         if trust.allows(origin) {
             inject(candidate)
@@ -122,12 +195,20 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
     }
 
     func approve(_ candidate: ExtensionDocument) -> Bool {
+        if let existing = document, existing.bundleRevision != Self.installedBundleRevision {
+            invalidateDocument()
+            return false
+        }
         guard isCurrent(candidate), isActiveTab else { return false }
         trust.approve(candidate.origin)
         return true
     }
 
     func applyTrust(for origin: ExtensionOrigin) {
+        if let existing = document, existing.bundleRevision != Self.installedBundleRevision {
+            invalidateDocument()
+            return
+        }
         guard let document, document.origin == origin, isCurrent(document), trust.allows(origin) else { return }
         onTrustRequest?(nil)
         inject(document)
@@ -138,16 +219,24 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
     }
 
     private func isCurrent(_ candidate: ExtensionDocument) -> Bool {
-        guard document == candidate, let url = webView?.url,
+        guard document == candidate,
+              case .success(let bundle)? = Self.installedBundle(),
+              ExtensionOriginManifest.admits(document: candidate, bundle: bundle, trust: trust),
+              let url = webView?.url,
               ExtensionOrigin(url: url) == candidate.origin,
               store?.tabs.contains(where: { $0.id == tabID && !$0.isHome }) == true else { return false }
         return true
     }
 
     private func inject(_ candidate: ExtensionDocument) {
-        guard !injected, isCurrent(candidate), let webView,
-              let bundleScript = try? String(contentsOf: Self.xamvnBundleURL, encoding: .utf8),
-              !bundleScript.isEmpty else { return }
+        // Inject ONLY the exact validated script bytes bound to candidate's snapshot (no second disk read).
+        guard !injected,
+              case .success(let bundle)? = Self.installedBundle(),
+              ExtensionOriginManifest.admits(document: candidate, bundle: bundle, trust: trust),
+              isCurrent(candidate),
+              let webView else { return }
+        let bundleScript = bundle.script
+        guard !bundleScript.isEmpty else { return }
         let environment: [String: Any] = [
             "version": "0.2.1",
             "hasBridge": true,

@@ -95,7 +95,7 @@ struct SettingsSheet: View {
                     }
                 }
 
-                Section("Extension (XamVN)") {
+                Section("Extension (XenForo)") {
                     HStack {
                         Text("Trạng thái")
                         Spacer()
@@ -103,7 +103,7 @@ struct SettingsSheet: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
-                    Button("Nhập Extension (.js)") {
+                    Button("Nhập xenforo.js") {
                         activePicker = .extJS
                     }
                     if !extStatusMsg.isEmpty {

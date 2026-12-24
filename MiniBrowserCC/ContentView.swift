@@ -255,7 +255,7 @@ struct ContentView: View {
                 }
             }
             .padding(.trailing, 14)
-            .padding(.bottom, (store.presentedTab?.isXamVN == true) ? 68 : 14)
+            .padding(.bottom, (store.presentedTab.map { BridgeManager.isEligibleOriginURL($0.urlString) } == true) ? 68 : 14)
             .zIndex(25)
         }
     }
