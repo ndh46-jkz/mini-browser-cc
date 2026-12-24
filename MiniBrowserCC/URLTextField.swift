@@ -161,14 +161,15 @@ struct URLTextField: UIViewRepresentable {
     }
 }
 
-/// Nút UIKit kết hợp Tap + Long-Press ổn định tuyệt đối trên iOS 18.
+/// UIKit arbitrates tap and hold in the same hit area.
 /// Tắt safeAreaRegions trên UIHostingController để nút KHÔNG bị nhô lên khi mở bàn phím.
 struct TapAndLongPressButton<Appearance: Equatable, Content: View>: UIViewRepresentable {
     let appearance: Appearance
     let label: String
     var minimumDuration: TimeInterval = 0.38
     var onTap: () -> Void
-    var onLongPress: () -> Void
+    var longPressLabel: String? = nil
+    var onLongPress: (() -> Void)?
     @ViewBuilder var content: () -> Content
 
     func makeCoordinator() -> Coordinator {
@@ -180,7 +181,8 @@ struct TapAndLongPressButton<Appearance: Equatable, Content: View>: UIViewRepres
         container.isAccessibilityElement = true
         container.accessibilityTraits = .button
         container.accessibilityLabel = label
-        container.activate = { [weak coordinator = context.coordinator] in coordinator?.handleTap() }
+        container.activate = { [weak coordinator = context.coordinator] in coordinator?.onTap() }
+        updateAccessibilityActions(on: container, coordinator: context.coordinator)
         container.backgroundColor = .clear
         container.clipsToBounds = false
 
@@ -201,7 +203,7 @@ struct TapAndLongPressButton<Appearance: Equatable, Content: View>: UIViewRepres
         ])
         context.coordinator.host = host
 
-        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap))
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         let longPress = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleLongPress(_:)))
         longPress.minimumPressDuration = minimumDuration
         tap.require(toFail: longPress)
@@ -215,10 +217,24 @@ struct TapAndLongPressButton<Appearance: Equatable, Content: View>: UIViewRepres
         context.coordinator.onTap = onTap
         context.coordinator.onLongPress = onLongPress
         if uiView.accessibilityLabel != label { uiView.accessibilityLabel = label }
+        updateAccessibilityActions(on: uiView, coordinator: context.coordinator)
         if context.coordinator.appearance != appearance {
             context.coordinator.appearance = appearance
             context.coordinator.host?.rootView = content()
         }
+    }
+
+    private func updateAccessibilityActions(on view: UIView, coordinator: Coordinator) {
+        guard onLongPress != nil, let longPressLabel else {
+            if view.accessibilityCustomActions != nil { view.accessibilityCustomActions = nil }
+            return
+        }
+        guard view.accessibilityCustomActions?.first?.name != longPressLabel else { return }
+        view.accessibilityCustomActions = [UIAccessibilityCustomAction(name: longPressLabel) { [weak coordinator] _ in
+            guard let action = coordinator?.onLongPress else { return false }
+            action()
+            return true
+        }]
     }
 
     private final class AccessibleButtonView: UIView {
@@ -234,22 +250,37 @@ struct TapAndLongPressButton<Appearance: Equatable, Content: View>: UIViewRepres
     final class Coordinator: NSObject {
         var appearance: Appearance
         var onTap: () -> Void
-        var onLongPress: () -> Void
+        var onLongPress: (() -> Void)?
+        private var press = ToolbarLongPress()
         var host: UIHostingController<Content>?
 
-        init(appearance: Appearance, onTap: @escaping () -> Void, onLongPress: @escaping () -> Void) {
+        init(appearance: Appearance, onTap: @escaping () -> Void, onLongPress: (() -> Void)?) {
             self.appearance = appearance
             self.onTap = onTap
             self.onLongPress = onLongPress
         }
 
-        @objc func handleTap() {
+        private func isInside(_ recognizer: UIGestureRecognizer) -> Bool {
+            guard let view = recognizer.view else { return false }
+            return view.bounds.contains(recognizer.location(in: view))
+        }
+
+        @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended, isInside(recognizer) else { return }
             onTap()
         }
 
         @objc func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
-            if recognizer.state == .began {
-                onLongPress()
+            switch recognizer.state {
+            case .began:
+                press.begin(isInside(recognizer) ? onLongPress : nil)
+            case .changed:
+                if !isInside(recognizer) { press.cancel() }
+            case .ended:
+                let action = press.finish(inside: isInside(recognizer))
+                action?()
+            default:
+                press.cancel()
             }
         }
     }

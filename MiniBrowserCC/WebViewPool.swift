@@ -3,6 +3,16 @@ import Foundation
 import WebKit
 import Combine
 
+// Only the URL menu watches video presence, independently of playback telemetry.
+final class ToolbarVideoAvailability: ObservableObject {
+    let objectWillChange = ObservableObjectPublisher()
+
+    func refresh() {
+        // Eviction can occur during WebViewHost's updateUIView.
+        DispatchQueue.main.async { [weak self] in self?.objectWillChange.send() }
+    }
+}
+
 /// LRU pool giữ tối đa 3 WKWebView sống trong RAM để xem PiP không bị ngắt khi đổi qua lại giữa 2-3 tab.
 final class WebViewPool: ObservableObject {
     static let maxLiveWebViews = 3
@@ -21,6 +31,7 @@ final class WebViewPool: ObservableObject {
     private var ruleRequests: [UUID: RuleRequest] = [:]
     private var failedModes: [UUID: AdBlockMode] = [:]
     private var videoFrames: [UUID: WKFrameInfo] = [:]
+    let videoAvailability = ToolbarVideoAvailability()
     private var lastDiagAt: [UUID: Date] = [:]
     private var pipOwnership = PiPOwnership()
     @Published private(set) var activePiPTabID: UUID? = nil
@@ -55,6 +66,10 @@ final class WebViewPool: ObservableObject {
         // The initial callback reads the current store URL after rules are installed.
         guard initialLoads[tabID] == nil else { return }
         coordinators[tabID]?.load(URLRequest(url: url), in: wv, explicitTransientNavigation: explicitTransientNavigation)
+    }
+
+    func hasKnownVideo(for tabID: UUID) -> Bool {
+        videoFrames[tabID] != nil
     }
 
     func mountedWebView(for tabID: UUID) -> WKWebView? { entries[tabID] }
@@ -303,13 +318,15 @@ final class WebViewPool: ObservableObject {
     }
 
     func recordVideoFrame(_ frame: WKFrameInfo, for tabID: UUID, reason: String = "scan") {
-        if reason == "play" || videoFrames[tabID] == nil {
+        let firstFrame = videoFrames[tabID] == nil
+        if reason == "play" || firstFrame {
             videoFrames[tabID] = frame
         }
+        if firstFrame { videoAvailability.refresh() }
     }
 
     func clearNavigationState(for tabID: UUID) {
-        videoFrames.removeValue(forKey: tabID)
+        if videoFrames.removeValue(forKey: tabID) != nil { videoAvailability.refresh() }
         pipOwnership.clear(tabID: tabID)
         publishPiPOwner()
     }
@@ -399,7 +416,7 @@ final class WebViewPool: ObservableObject {
         appliedModes.removeValue(forKey: tabID)
         ruleRequests.removeValue(forKey: tabID)
         failedModes.removeValue(forKey: tabID)
-        videoFrames.removeValue(forKey: tabID)
+        if videoFrames.removeValue(forKey: tabID) != nil { videoAvailability.refresh() }
         lastDiagAt.removeValue(forKey: tabID)
         initialLoads.removeValue(forKey: tabID)
         pipOwnership.clear(tabID: tabID)

@@ -136,6 +136,7 @@ struct StateRegression {
             try verifyTabPresentation(in: directory, size: size)
         }
         try verifyNativeHome(in: dir.appendingPathComponent("native-home"))
+        try verifyToolbarRouting(in: dir.appendingPathComponent("toolbar"))
         let dedupDirectory = dir.appendingPathComponent("dedup")
         try files.createDirectory(at: dedupDirectory, withIntermediateDirectories: false)
         try verifyDeduplication(in: dedupDirectory)
@@ -464,6 +465,64 @@ struct StateRegression {
         store.flushSaveState()
         let reopened = BrowserStore(documents: dir, diagnostics: Diagnostics(directory: nil))
         precondition(reopened.contentFeedback.actionID == nil && reopened.closedDate(for: equivalent) != nil)
+    }
+
+    private static func verifyToolbarRouting(in directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let store = BrowserStore(documents: directory, diagnostics: Diagnostics(directory: nil))
+        let first = BrowserTab(urlString: "https://example.org/first", title: "First")
+        let second = BrowserTab(urlString: "https://example.org/second", title: "Second")
+        store.replaceTabs([first, second])
+        store.selectTab(first.id)
+        store.flushSaveState()
+        let stateURL = directory.appendingPathComponent("minibrowser_state.json")
+        let saved = try Data(contentsOf: stateURL)
+        let revision = store.tabListChanges.revision
+        let document = UUID()
+        let selection = UUID()
+        func context(tab: BrowserTab, documentID: UUID? = document, selectionID: UUID = selection,
+                     homeID: UUID? = nil, isTemporary: Bool = false, location: String? = nil) -> ToolbarContext {
+            ToolbarContext(tabID: tab.id, homeID: homeID, documentID: documentID, selectionID: selectionID,
+                           isHome: homeID != nil, isTemporary: isTemporary, location: location ?? tab.urlString)
+        }
+        let original = context(tab: first)
+
+        var hits = 0
+        var press = ToolbarLongPress()
+        for iteration in 1...20 {
+            press.begin { hits += 1 }
+            press.finish(inside: true)?()
+            press.finish(inside: true)?()
+            precondition(hits == iteration)
+            press.begin { hits += 100 }
+            press.cancel()
+            press.finish(inside: true)?()
+            press.begin { hits += 100 }
+            press.finish(inside: false)?()
+            precondition(hits == iteration)
+        }
+
+        precondition(original.permits(original, in: store))
+        precondition(!original.permits(context(tab: first, documentID: UUID()), in: store))
+        precondition(!original.permits(context(tab: first, selectionID: UUID()), in: store))
+        precondition(!original.permits(context(tab: first, location: first.urlString + "#changed"), in: store))
+        precondition(!original.permits(context(tab: first, isTemporary: true), in: store))
+        let home = context(tab: first, homeID: UUID())
+        precondition(home.permits(home, in: store))
+        precondition(!home.permits(context(tab: first, homeID: UUID()), in: store))
+        precondition(!original.permits(home, in: store))
+        precondition(store.tabListChanges.revision == revision)
+        store.flushSaveState()
+        let unchanged = try Data(contentsOf: stateURL)
+        precondition(unchanged == saved)
+
+        store.selectTab(second.id)
+        precondition(!original.permits(context(tab: second), in: store))
+        precondition(!original.permits(original, in: store))
+        _ = store.requestTabClose(first.id, undoable: true)
+        precondition(!original.permits(original, in: store))
+        precondition(store.tabs.map(\.id) == [second.id])
+        precondition(store.undoLastAction() && store.tabs.map(\.id) == [first.id, second.id])
     }
 
     private static func verifyNativeHome(in directory: URL) throws {

@@ -5,9 +5,9 @@ struct HomeView: View {
     @Binding var focusSearch: Bool
     var onNavigate: (String) -> Void
     var onOpenBasecore: () -> Void
+    var onOpenPersonalTools: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var showPersonalTools = false
     @State private var queryText = ""
     @State private var showImagePicker = false
     @State private var showAddBookmark = false
@@ -235,9 +235,7 @@ struct HomeView: View {
                     }
                 }
 
-                Button {
-                    showPersonalTools = true
-                } label: {
+                Button(action: onOpenPersonalTools) {
                     Label("Công cụ cá nhân", systemImage: "wrench.and.screwdriver")
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
@@ -295,11 +293,6 @@ struct HomeView: View {
                     showImagePicker = false
                 }
             }
-        }
-        .alert("Công cụ cá nhân", isPresented: $showPersonalTools) {
-            Button("Xong", role: .cancel) {}
-        } message: {
-            Text("Chưa có công cụ mới trong phiên bản này.")
         }
         .alert(editingBookmark == nil ? "Thêm dấu trang" : "Sửa dấu trang", isPresented: $showAddBookmark) {
             TextField("Tên hiển thị", text: $bmTitle)

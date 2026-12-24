@@ -374,6 +374,39 @@ enum TabFilterSection: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+// Native recognizers decide whether a press is recognized. Capture the action
+// at recognition and release it at most once, after a valid touch-up.
+struct ToolbarLongPress {
+    private var action: (() -> Void)?
+
+    mutating func begin(_ action: (() -> Void)?) { self.action = action }
+    mutating func cancel() { action = nil }
+
+    mutating func finish(inside: Bool) -> (() -> Void)? {
+        defer { cancel() }
+        return inside ? action : nil
+    }
+}
+
+struct ToolbarContext: Equatable {
+    let tabID: UUID?
+    let homeID: UUID?
+    let documentID: UUID?
+    let selectionID: UUID
+    let isHome: Bool
+    let isTemporary: Bool
+    // In-memory only. Also detects same-document URL changes.
+    let location: String?
+
+    func permits(_ current: ToolbarContext, in store: BrowserStore) -> Bool {
+        guard self == current else { return false }
+        if isHome { return true }
+        guard let tabID else { return false }
+        return store.presentedTabID == tabID && store.tabForRendering(tabID) != nil
+            && !store.pendingDeletedIDs.contains(tabID)
+    }
+}
+
 // A Home presentation carries only the destination policy for a future submission.
 enum NativeHomeIntent {
     case newTab
