@@ -38,11 +38,13 @@ struct GroupPickerSheet: View {
     @State private var newGroupName = ""
 
     private var currentGroup: String? {
-        store.tabs.first(where: { $0.id == tab.id })?.groupTag
+        store.tab(withID: tab.id)?.groupTag
     }
 
     var body: some View {
-        NavigationView {
+        let groups = store.availableGroups
+        let selectedGroup = currentGroup
+        return NavigationView {
             List {
                 Section("Tạo nhóm mới") {
                     HStack(spacing: 8) {
@@ -56,9 +58,9 @@ struct GroupPickerSheet: View {
                     }
                 }
 
-                if !store.availableGroups.isEmpty {
+                if !groups.isEmpty {
                     Section("Nhóm có sẵn") {
-                        ForEach(store.availableGroups, id: \.self) { group in
+                        ForEach(groups, id: \.self) { group in
                             Button {
                                 store.assignGroup(group, to: tab.id)
                                 onDone?("Đã thêm vào \"\(group)\"")
@@ -68,7 +70,7 @@ struct GroupPickerSheet: View {
                                     Text(group)
                                         .foregroundColor(.primary)
                                     Spacer()
-                                    if currentGroup?.caseInsensitiveCompare(group) == .orderedSame {
+                                    if selectedGroup?.caseInsensitiveCompare(group) == .orderedSame {
                                         Image(systemName: "checkmark")
                                             .foregroundColor(.blue)
                                             .font(.subheadline.bold())
@@ -79,7 +81,7 @@ struct GroupPickerSheet: View {
                     }
                 }
 
-                if let existing = currentGroup, !existing.isEmpty {
+                if let existing = selectedGroup, !existing.isEmpty {
                     Section {
                         Button("Bỏ khỏi nhóm \"\(existing)\"", role: .destructive) {
                             store.assignGroup(nil, to: tab.id)
@@ -116,27 +118,49 @@ struct GroupPickerSheet: View {
 /// - Thanh lọc gom 2 mục lớn: Nhóm thẻ | Domain (kèm Tất cả).
 /// - Không có `#id`, không có trái tim Yêu thích, không có nút `⋯` trên thẻ tab (chỉ nhấn giữ).
 /// - Tên nhóm nằm ở cuối bên phải (trước mũi tên gập / nút `×`); tiêu đề & URL dài tự cắt `…` cách một khoảng.
+private final class TabSheetExpansion: ObservableObject {
+    @Published private(set) var collapsed: Set<UUID>
+
+    init(store: BrowserStore) {
+        let snapshot = store.tabListSnapshot()
+        let activeRoot = store.tabListActiveRootID(in: snapshot)
+        collapsed = Set(snapshot.clusters.lazy.filter { $0.id != activeRoot }.map(\.id))
+    }
+
+    func toggle(_ id: UUID) {
+        if collapsed.contains(id) { collapsed.remove(id) }
+        else { collapsed.insert(id) }
+    }
+}
+
 struct TabsSheet: View {
-    @ObservedObject var store: BrowserStore
-    var liveTabIDs: Set<UUID> = []
-    var activePiPTabID: UUID? = nil
+    let store: BrowserStore
+    @ObservedObject private var listChanges: TabListChanges
+    @StateObject private var expansion: TabSheetExpansion
+    let webPool: WebViewPool
     @Environment(\.dismiss) var dismiss
     @State private var searchText = ""
     @State private var filterSection: TabFilterSection = .all
     @State private var selectedChip: String = ""
-    @State private var collapsedParents: Set<UUID> = []
     @State private var groupTargetTab: BrowserTab?
     @State private var closeConfirmation: TabCloseConfirmation?
     @State private var dismissAfterClose = false
-    private var pendingDeletedIDs: Set<UUID> { store.pendingDeletedIDs }
 
-    init(store: BrowserStore, liveTabIDs: Set<UUID>, activePiPTabID: UUID?) {
+    let feedbackID: UUID
+    var onSelect: (BrowserTab) -> Void
+
+    init(store: BrowserStore, webPool: WebViewPool, feedbackID: UUID, onSelect: @escaping (BrowserTab) -> Void) {
         self.store = store
-        self.liveTabIDs = liveTabIDs
-        self.activePiPTabID = activePiPTabID
-        let rootID = store.tabListActiveRootID
-        _collapsedParents = State(initialValue: Set(store.tabListSnapshot().clusters.lazy
-            .filter { $0.id != rootID }.map(\.id)))
+        self.webPool = webPool
+        self.feedbackID = feedbackID
+        self.onSelect = onSelect
+        _listChanges = ObservedObject(wrappedValue: store.tabListChanges)
+        _expansion = StateObject(wrappedValue: TabSheetExpansion(store: store))
+    }
+
+    private func finishPresentation() {
+        store.endFeedbackSurface(.tabs(feedbackID))
+        dismiss()
     }
 
     private func requestClose(_ tab: BrowserTab, markChecked: Bool = false, dismissOnClose: Bool = false) {
@@ -144,32 +168,42 @@ struct TabsSheet: View {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         withAnimation(.easeOut(duration: 0.16)) {
             closeConfirmation = store.requestTabClose(tab.id, checkedURL: markChecked ? live.urlString : nil,
-                                                     staged: !markChecked)
+                                                     undoable: true)
         }
         dismissAfterClose = dismissOnClose
-        if dismissOnClose && closeConfirmation == nil { dismiss() }
+        if dismissOnClose && closeConfirmation == nil { finishPresentation() }
     }
 
-    private var chipOptions: [String] {
-        switch filterSection {
+    private func chipOptions(for section: TabFilterSection, in snapshot: TabListSnapshot) -> [String] {
+        switch section {
         case .all: return []
-        case .group: return store.tabListSnapshot().groups
-        case .domain: return store.tabListSnapshot().domains
+        case .group: return snapshot.groups
+        case .domain: return snapshot.domains
         }
     }
 
     var body: some View {
+        Diagnostics.shared.count(.tabsBody)
         let dupCount = store.duplicateTabCount
         let snapshot = store.tabListSnapshot()
-        let clusters = searchText.isEmpty
-            ? snapshot.clusters(filter: filterSection, chip: selectedChip, activeRootID: store.tabListActiveRootID)
+        let flatRows = searchText.isEmpty
+            ? TabListSnapshot.flatRows(
+                in: snapshot.clusters(filter: filterSection, chip: selectedChip,
+                                      activeRootID: store.tabListActiveRootID(in: snapshot)),
+                collapsed: expansion.collapsed
+            )
             : []
         return NavigationView {
             List {
+                if let session = store.transientSession, !session.isPresented {
+                    Button("Quay lại tab đang xem tạm") {
+                        if store.resumeTransient(session.id) { finishPresentation() }
+                    }
+                }
                 if dupCount > 0 {
                     Button {
                         store.commitPendingTabCloses()
-                        _ = store.removeDuplicateTabs(liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID)
+                        _ = store.removeDuplicateTabs(liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
                     } label: {
                         Label("Dọn \(dupCount) tab trùng (ưu tiên giữ PiP & trong hệ thống)", systemImage: "sparkles")
                             .foregroundColor(.orange)
@@ -178,32 +212,27 @@ struct TabsSheet: View {
                 }
 
                 if searchText.isEmpty {
-                    filterHeaderSection
+                    filterHeaderSection(snapshot)
                 }
 
                 if !searchText.isEmpty {
                     let matched = snapshot.search(searchText)
                     Section("Kết quả tìm kiếm (\(matched.count))") {
                         ForEach(matched) { tab in
-                            tabRow(tab, isChild: tab.groupRootID != nil, childCount: snapshot.childCount(for: tab.id), isExpanded: false, canExpand: false)
+                            tabRow(tab, in: snapshot, isChild: tab.groupRootID != nil, childCount: snapshot.childCount(for: tab.id), isExpanded: false, canExpand: false)
                         }
                     }
-                } else if clusters.isEmpty {
+                } else if flatRows.isEmpty {
                     Text(filterSection == .group ? "Chưa có thẻ nào trong nhóm này." : "Không có thẻ nào khớp.")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.vertical, 20)
                 } else {
-                    ForEach(clusters) { cluster in
-                        let isExpanded = !collapsedParents.contains(cluster.root.id)
-                        Section {
-                            tabRow(cluster.root, isChild: false, childCount: cluster.children.count, isExpanded: isExpanded)
-                            if isExpanded {
-                                ForEach(cluster.children) { child in
-                                    tabRow(child, isChild: true, childCount: 0, isExpanded: false)
-                                }
-                            }
+                    Section {
+                        ForEach(flatRows) { row in
+                            tabRow(row.tab, in: snapshot, isChild: row.isChild,
+                                   childCount: row.childCount, isExpanded: row.isExpanded)
                         }
                     }
                 }
@@ -211,36 +240,15 @@ struct TabsSheet: View {
             .listStyle(.insetGrouped)
             .compactSectionSpacing()
             .searchable(text: $searchText, prompt: "Tìm tab…")
-            .safeAreaInset(edge: .bottom) {
-                if !pendingDeletedIDs.isEmpty {
-                    HStack(spacing: 12) {
-                        Image(systemName: "trash.slash")
-                            .foregroundColor(.white.opacity(0.9))
-                        Text("Đã ẩn \(pendingDeletedIDs.count) thẻ")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(.white)
-                        Spacer()
-                        Button("Hoàn tác") {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                                store.undoPendingTabClose()
-                            }
-                        }
-                        .font(.subheadline.bold())
-                        .foregroundColor(.yellow)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .background(Color(white: 0.16).opacity(0.96))
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .shadow(color: .black.opacity(0.25), radius: 10, y: 4)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 8)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
+            .onChange(of: searchText) { input in
+                Diagnostics.shared.count(.tabsSearchAction)
+                Diagnostics.shared.configure([.searchActive: input.isEmpty ? 0 : 1])
+            }
+            .overlay(alignment: .bottom) {
+                UndoFeedback(store: store, state: store.contentFeedback, surface: .tabs(feedbackID))
             }
             .tabCloseDialog($closeConfirmation, store: store) { choice in
-                if dismissAfterClose && choice != .promote { dismiss() }
+                if dismissAfterClose && choice != .promote { finishPresentation() }
             }
             .navigationTitle("Tab (\(snapshot.count))")
             .toolbar {
@@ -248,13 +256,13 @@ struct TabsSheet: View {
                     Button("Tab mới") {
                         store.commitPendingTabCloses()
                         store.openNewTab(urlString: URLNormalizer.homeURL, title: "Trang chủ", activate: true, groupRootID: nil)
-                        dismiss()
+                        finishPresentation()
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Xong") {
                         store.commitPendingTabCloses()
-                        dismiss()
+                        finishPresentation()
                     }
                 }
             }
@@ -264,8 +272,9 @@ struct TabsSheet: View {
         }
     }
 
-    private var filterHeaderSection: some View {
-        Section {
+    private func filterHeaderSection(_ snapshot: TabListSnapshot) -> some View {
+        let chipOptions = chipOptions(for: filterSection, in: snapshot)
+        return Section {
             Picker("Bộ lọc", selection: $filterSection) {
                 ForEach(TabFilterSection.allCases) { sec in
                     Text(sec.rawValue).tag(sec)
@@ -276,7 +285,7 @@ struct TabsSheet: View {
                 if newSection == .all {
                     selectedChip = ""
                 } else {
-                    selectedChip = chipOptions.first ?? ""
+                    selectedChip = self.chipOptions(for: newSection, in: snapshot).first ?? ""
                 }
             }
 
@@ -311,8 +320,70 @@ struct TabsSheet: View {
         }
     }
 
-    private func tabRow(_ tab: BrowserTab, isChild: Bool, childCount: Int, isExpanded: Bool, canExpand: Bool = true) -> some View {
-        let isActive = store.activeTabID == tab.id
+    private func tabRow(_ tab: BrowserTab, in snapshot: TabListSnapshot, isChild: Bool,
+                        childCount: Int, isExpanded: Bool, canExpand: Bool = true) -> some View {
+        TabListRow(
+            tab: tab,
+            displayTitle: tab.title.isEmpty ? snapshot.domain(for: tab) : tab.title,
+            isActive: store.presentedTabID == tab.id,
+            isChild: isChild, childCount: childCount, isExpanded: isExpanded, canExpand: canExpand,
+            select: {
+                store.commitPendingTabCloses()
+                if let live = store.tab(withID: tab.id), store.selectTab(tab.id) { onSelect(live) }
+                finishPresentation()
+            },
+            toggle: { expansion.toggle(tab.id) },
+            close: { checked, dismissOnClose in
+                requestClose(tab, markChecked: checked, dismissOnClose: dismissOnClose)
+            },
+            chooseGroup: {
+                if let live = store.tab(withID: tab.id) { groupTargetTab = live }
+            },
+            detach: {
+                store.commitPendingTabCloses()
+                store.detachChildTab(tab.id)
+            },
+            openChild: {
+                store.commitPendingTabCloses()
+                if let live = store.tab(withID: tab.id) {
+                    store.openChildTab(urlString: URLNormalizer.homeURL, from: live)
+                    finishPresentation()
+                }
+            },
+            copyBranch: {
+                UIPasteboard.general.string = store.tabListSnapshot().exportGroupURLs(rootID: tab.id)
+            }
+        )
+        .equatable()
+    }
+}
+
+private struct TabListRow: View, Equatable {
+    let tab: BrowserTab
+    let displayTitle: String
+    let isActive: Bool
+    let isChild: Bool
+    let childCount: Int
+    let isExpanded: Bool
+    let canExpand: Bool
+    let select: () -> Void
+    let toggle: () -> Void
+    let close: (Bool, Bool) -> Void
+    let chooseGroup: () -> Void
+    let detach: () -> Void
+    let openChild: () -> Void
+    let copyBranch: () -> Void
+
+    // Actions belong to the same sheet and tab ID. Mutating actions resolve live data.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.tab.id == rhs.tab.id && lhs.tab.urlString == rhs.tab.urlString &&
+        lhs.tab.groupTag == rhs.tab.groupTag && lhs.displayTitle == rhs.displayTitle &&
+        lhs.isActive == rhs.isActive && lhs.isChild == rhs.isChild &&
+        lhs.childCount == rhs.childCount && lhs.isExpanded == rhs.isExpanded &&
+        lhs.canExpand == rhs.canExpand
+    }
+
+    var body: some View {
         let isParentWithChildren = !isChild && childCount > 0
         return HStack(spacing: 8) {
             if isChild {
@@ -327,13 +398,9 @@ struct TabsSheet: View {
                     .frame(width: 7, height: 7)
             }
 
-            Button {
-                store.commitPendingTabCloses()
-                if store.tab(withID: tab.id) != nil { store.activeTabID = tab.id }
-                dismiss()
-            } label: {
+            Button(action: select) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(tab.title.isEmpty ? store.tabListSnapshot().domain(for: tab) : tab.title)
+                    Text(displayTitle)
                         .font(isActive ? .subheadline.bold() : .subheadline)
                         .foregroundColor(isActive ? .blue : .primary)
                         .lineLimit(1)
@@ -368,13 +435,9 @@ struct TabsSheet: View {
             }
             if isParentWithChildren && canExpand {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        if collapsedParents.contains(tab.id) {
-                            collapsedParents.remove(tab.id)
-                        } else {
-                            collapsedParents.insert(tab.id)
-                        }
-                    }
+                    let timing = Diagnostics.shared.begin()
+                    defer { Diagnostics.shared.end(.tabsGroupToggle, timing) }
+                    withAnimation(.easeInOut(duration: 0.18)) { toggle() }
                 } label: {
                     HStack(spacing: 3) {
                         Text("\(childCount)")
@@ -411,7 +474,7 @@ struct TabsSheet: View {
         )
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
-                requestClose(tab)
+                close(false, false)
             } label: {
                 Label("Đóng", systemImage: isParentWithChildren ? "trash" : "xmark.circle.fill")
             }
@@ -419,45 +482,39 @@ struct TabsSheet: View {
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
             if (isChild || childCount == 0) && !tab.isHome {
                 Button {
-                    requestClose(tab, markChecked: true)
+                    close(true, false)
                 } label: {
-                    Label("Đã check", systemImage: "checkmark.circle.fill")
+                    Label("Đã kiểm tra", systemImage: "checkmark.circle.fill")
                 }
                 .tint(.green)
             }
         }
         .contextMenu {
             Button("Thêm vào nhóm thẻ", systemImage: "folder.badge.plus") {
-                groupTargetTab = tab
+                chooseGroup()
             }
             if !tab.isHome {
-                Button("Đóng & Đã check", systemImage: "checkmark.circle") {
-                    requestClose(tab, markChecked: true, dismissOnClose: true)
+                Button("Đóng & Đã kiểm tra", systemImage: "checkmark.circle") {
+                    close(true, true)
                 }
                 Button("Copy link sạch", systemImage: "doc.on.doc") {
                     UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(tab.urlString)
                 }
             }
             if isChild {
-                Button("Tách khỏi tab mẹ", systemImage: "arrow.up.right.square") {
-                    store.commitPendingTabCloses()
-                    store.detachChildTab(tab.id)
+                Button("Tách khỏi tab chính", systemImage: "arrow.up.right.square") {
+                    detach()
                 }
             } else {
-                let childrenCount = store.tabListSnapshot().childCount(for: tab.id)
-                Button("Mở tab con mới", systemImage: "plus.rectangle.on.rectangle") {
-                    store.commitPendingTabCloses()
-                    if let live = store.tab(withID: tab.id) {
-                        store.openChildTab(urlString: URLNormalizer.homeURL, from: live)
-                        dismiss()
-                    }
+                Button("Mở tab phụ mới", systemImage: "plus.rectangle.on.rectangle") {
+                    openChild()
                 }
-                if childrenCount > 0 {
+                if childCount > 0 {
                     Button("Copy toàn bộ URL của nhánh", systemImage: "doc.on.doc.fill") {
-                        UIPasteboard.general.string = store.tabListSnapshot().exportGroupURLs(rootID: tab.id)
+                        copyBranch()
                     }
                     Button("Đóng", systemImage: "trash", role: .destructive) {
-                        requestClose(tab)
+                        close(false, false)
                     }
                 }
             }
@@ -470,7 +527,7 @@ extension View {
     func tabCloseDialog(_ request: Binding<TabCloseConfirmation?>, store: BrowserStore,
                         onClosed: @escaping (TabBranchClose) -> Void = { _ in }) -> some View {
         confirmationDialog(
-            "Đóng tab mẹ này?",
+            "Đóng tab chính này?",
             isPresented: Binding(
                 get: { request.wrappedValue != nil },
                 set: { if !$0 { request.wrappedValue = nil } }
@@ -483,13 +540,13 @@ extension View {
             }
             Button("Cả nhánh (\(confirmation.childIDs.count + 1))", role: .destructive) { complete(.branch) }
             Button("Đôn tab con") { complete(.promote) }
-            Button("Rã nhánh") { complete(.dissolve) }
+            Button("Tách nhóm") { complete(.dissolve) }
             Button("Hủy", role: .cancel) {}
         } message: { confirmation in
             if confirmation.checkedURL != nil {
-                Text("Tab mẹ có \(confirmation.childIDs.count) tab con. Chỉ tab mẹ được đánh dấu Đã check.")
+                Text("Tab chính có \(confirmation.childIDs.count) tab phụ. Chỉ tab chính được đánh dấu Đã kiểm tra.")
             } else {
-                Text("Tab mẹ có \(confirmation.childIDs.count) tab con. Chọn cách đóng để tránh xóa nhầm.")
+                Text("Tab chính có \(confirmation.childIDs.count) tab phụ. Chọn cách đóng để tránh xóa nhầm.")
             }
         }
     }

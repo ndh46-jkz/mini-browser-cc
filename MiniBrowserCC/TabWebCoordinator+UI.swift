@@ -84,27 +84,44 @@ extension TabWebCoordinator: WKUIDelegate {
             }
         }
 
-        onOpenInGroup(tab, url.absoluteString, true)
+        guard observes(webView) else { return nil }
+        if bridge?.store?.transientSession?.tab.id == tab.id {
+            followTransientPopup(navigationAction, in: webView)
+            return nil
+        }
+        onOpenInGroup(tab, url.absoluteString, selectedController(for: webView) != nil)
         return nil
     }
 
     func webViewDidClose(_ webView: WKWebView) {
-        DispatchQueue.main.async { [weak self] in
-            self?.controller?.onAuthPopup?(nil)
+        DispatchQueue.main.async { [weak self, weak webView] in
+            if let webView { self?.controller?.onAuthPopupClosed?(webView) }
         }
     }
 
-    private func makeImageSearchSubmenu(imageURLString: String, currentTab: BrowserTab) -> UIMenu {
-        let encoded = imageURLString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? imageURLString
-        let yandexURL = "https://yandex.com/images/search?rpt=imageview&url=\(encoded)"
-        let bingURL = "https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:\(encoded)"
+    private func makeImageSearchSubmenu(imageURLString: String, currentTab: BrowserTab,
+                                        isCurrent: @escaping () -> Bool) -> UIMenu {
+        var yandex = URLComponents()
+        yandex.scheme = "https"
+        yandex.host = "yandex.com"
+        yandex.path = "/images/search"
+        yandex.queryItems = [URLQueryItem(name: "rpt", value: "imageview"), URLQueryItem(name: "url", value: imageURLString)]
+        var bing = URLComponents()
+        bing.scheme = "https"
+        bing.host = "www.bing.com"
+        bing.path = "/images/search"
+        bing.queryItems = [URLQueryItem(name: "view", value: "detailv2"), URLQueryItem(name: "iss", value: "sbi"),
+                           URLQueryItem(name: "q", value: "imgurl:" + imageURLString)]
         let searchYandex = UIAction(title: "Yandex Images", image: UIImage(systemName: "magnifyingglass")) { [weak self] _ in
-            self?.onOpenInGroup(currentTab, yandexURL, true)
+            guard isCurrent(), let url = yandex.url else { return }
+            self?.onOpenInGroup(currentTab, url.absoluteString, true)
         }
         let searchBing = UIAction(title: "Bing Visual Search", image: UIImage(systemName: "magnifyingglass")) { [weak self] _ in
-            self?.onOpenInGroup(currentTab, bingURL, true)
+            guard isCurrent(), let url = bing.url else { return }
+            self?.onOpenInGroup(currentTab, url.absoluteString, true)
         }
         let copyImg = UIAction(title: "Copy link ảnh", image: UIImage(systemName: "doc.on.doc")) { _ in
+            guard isCurrent() else { return }
             UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(imageURLString)
         }
         return UIMenu(
@@ -121,62 +138,104 @@ extension TabWebCoordinator: WKUIDelegate {
         let currentTab = self.tab
         let linkURL = elementInfo.linkURL
 
-        webView.evaluateJavaScript("window.__miniccLastImageURL || ''") { [weak self] result, _ in
-            let rawImg = (result as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let validImageURL: String? = (rawImg.hasPrefix("http://") || rawImg.hasPrefix("https://")) ? rawImg : nil
+        guard let selection = selectedController(for: webView)?.selectionEpoch else {
+            completionHandler(nil)
+            return
+        }
+        let epoch = pageEpoch.value
+        let gesture = imageGesture.flatMap {
+            $0.epoch == epoch && $0.selection == selection &&
+            ProcessInfo.processInfo.systemUptime - $0.time < 3 ? $0 : nil
+        }
+        let isCurrent = { [weak self, weak webView] in
+            guard let self, let webView else { return false }
+            return self.pageEpoch.value == epoch && self.selectedController(for: webView)?.selectionEpoch == selection
+        }
+        webView.evaluateJavaScript("window.__miniccImageAtGesture?.() || null",
+                                   in: gesture?.frame, in: Self.imageWorld) { [weak self, weak webView] result in
+            guard let self, let webView, isCurrent() else {
+                completionHandler(nil)
+                return
+            }
+            var validImageURL: String?
+            if case .success(let value) = result, let image = value as? [String: String],
+               gesture.map({ $0.token == image["token"] && $0.token == self.imageGesture?.token }) ?? true,
+               (image["link"] ?? "") == (linkURL?.absoluteString ?? ""),
+               let source = image["src"], let url = URL(string: source), url.host != nil,
+               ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+                validImageURL = source
+            }
 
             // Ảnh đứng riêng (không bọc trong link) — chỉ thay menu nếu bắt được link ảnh http(s) hợp lệ
             guard let linkURL = linkURL else {
-                guard let imgStr = validImageURL, let self = self else {
+                guard let imgStr = validImageURL else {
                     completionHandler(nil)
                     return
                 }
-                let config = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
-                    guard let self = self else { return nil }
-                    let searchMenu = self.makeImageSearchSubmenu(imageURLString: imgStr, currentTab: currentTab)
+                let config = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self, weak webView] suggested in
+                    guard let self, let webView, self.pageEpoch.value == epoch, self.selectedController(for: webView) != nil else { return nil }
+                    let searchMenu = self.makeImageSearchSubmenu(imageURLString: imgStr, currentTab: currentTab, isCurrent: isCurrent)
                     let openImg = UIAction(title: "Mở ảnh ở tab mới", image: UIImage(systemName: "arrow.up.right.square")) { [weak self] _ in
+                        guard isCurrent() else { return }
                         self?.onOpenInGroup(currentTab, imgStr, true)
                     }
-                    return UIMenu(title: URL(string: imgStr)?.host ?? "Ảnh", children: [searchMenu, openImg])
+                    return UIMenu(title: URL(string: imgStr)?.host ?? "Ảnh", children: suggested + [searchMenu, openImg])
                 }
                 completionHandler(config)
                 return
             }
 
             let urlStr = linkURL.absoluteString
-            let config = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+            let config = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self, weak webView] _ in
+                guard let webView, self?.pageEpoch.value == epoch, self?.selectedController(for: webView) != nil else { return nil }
+                if self?.bridge?.store?.transientSession?.tab.id == currentTab.id {
+                    let open = UIAction(title: "Mở liên kết", image: UIImage(systemName: "arrow.right.square")) { _ in
+                        guard isCurrent() else { return }
+                        self?.onOpenInGroup(currentTab, urlStr, true)
+                    }
+                    let copy = UIAction(title: "Copy link sạch", image: UIImage(systemName: "doc.on.doc")) { _ in
+                        guard isCurrent() else { return }
+                        UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(urlStr)
+                    }
+                    return UIMenu(title: linkURL.host ?? urlStr, children: [open, copy])
+                }
                 var items: [UIMenuElement] = [
                     UIAction(title: "Mở trong nhóm (chuyển tới)", image: UIImage(systemName: "arrow.right.square")) { _ in
+                        guard isCurrent() else { return }
                         self?.onOpenInGroup(currentTab, urlStr, true)
                     },
                     UIAction(title: "Mở trong nhóm (nền)", image: UIImage(systemName: "rectangle.stack.badge.plus")) { _ in
+                        guard isCurrent() else { return }
                         self?.onOpenInGroup(currentTab, urlStr, false)
                     },
                     UIAction(title: "Mở tab ngoài (chuyển tới)", image: UIImage(systemName: "plus.square")) { _ in
+                        guard isCurrent() else { return }
                         self?.onOpenOutside(urlStr, true)
                     },
                     UIAction(title: "Mở tab ngoài (nền)", image: UIImage(systemName: "plus.square.on.square")) { _ in
+                        guard isCurrent() else { return }
                         self?.onOpenOutside(urlStr, false)
                     },
                     // D3: Cho phép mở bản sao bỏ qua luật chặn trùng khi người dùng chủ động muốn đối chiếu
                     UIAction(title: "Mở bản sao", image: UIImage(systemName: "doc.on.doc.fill")) { _ in
+                        guard isCurrent() else { return }
                         self?.onOpenDuplicate(currentTab, urlStr)
                     },
                     UIAction(title: "Copy link sạch", image: UIImage(systemName: "doc.on.doc")) { _ in
+                        guard isCurrent() else { return }
                         UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(urlStr)
                     }
                 ]
                 if let imgStr = validImageURL, let self = self {
-                    items.append(self.makeImageSearchSubmenu(imageURLString: imgStr, currentTab: currentTab))
+                    items.append(self.makeImageSearchSubmenu(imageURLString: imgStr, currentTab: currentTab, isCurrent: isCurrent))
                 }
                 if let store = self?.bridge?.store, store.showBlockDomainMenu {
                     let domain = BrowserStore.normalizeAdDomain(linkURL.absoluteString)
                     if !domain.isEmpty {
                         items.append(
                             UIAction(title: "Chặn tên miền này", image: UIImage(systemName: "hand.raised.slash"), attributes: .destructive) { [weak self] _ in
-                                guard let self = self, let store = self.bridge?.store else { return }
+                                guard isCurrent(), let self, let store = self.bridge?.store else { return }
                                 if let added = store.addBlockedAdDomain(domain) {
-                                    self.controller?.poolRef?.syncCustomBlockRules(for: store)
                                     self.controller?.poolRef?.onBlockDomainNotice?("Đã chặn \(added)")
                                 } else {
                                     self.controller?.poolRef?.onBlockDomainNotice?("Tên miền đã có trong danh sách chặn")
