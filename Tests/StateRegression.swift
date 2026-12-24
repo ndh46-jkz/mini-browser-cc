@@ -1415,6 +1415,78 @@ extension StateRegression {
         malformedStore.flushSaveState()
         let unchanged = try Data(contentsOf: state)
         precondition(unchanged == malformedBytes)
+        // EA-P1: Dissolve keeps all tabs & metadata, rejects staged close & stale revision, supports Undo & relaunch.
+        let p1Dir = try organizerDirectory(base, "ea-p1-dissolve")
+        let p1Store = BrowserStore(documents: p1Dir)
+        let p1Root = BrowserTab(urlString: "https://example.org/p1-root", title: "Root", groupTag: "LegacyRoot")
+        let p1ChildA = BrowserTab(urlString: "https://example.org/p1-a", title: "Child A", groupRootID: p1Root.id, groupTag: "LegacyA")
+        let p1ChildB = BrowserTab(urlString: "https://example.org/p1-b", title: "Child B", groupRootID: p1Root.id, groupTag: "LegacyB")
+        let p1Other = BrowserTab(urlString: "https://example.org/p1-other", title: "Other")
+        p1Store.replaceTabs([p1Root, p1ChildA, p1ChildB, p1Other])
+        _ = try p1Store.editOrganizer(.createTag("KeepTag"), at: p1Store.organizerRevision)
+        let keepTagID = p1Store.tagCatalog[0].id
+        _ = try p1Store.editOrganizer(.membership([p1Root.id, p1ChildA.id], add: [keepTagID], remove: []), at: p1Store.organizerRevision)
+        _ = try p1Store.editOrganizer(.note(p1ChildA.id, "KeepNoteA"), at: p1Store.organizerRevision)
+        _ = try p1Store.editOrganizer(.note(p1Root.id, "KeepNoteRoot"), at: p1Store.organizerRevision)
+
+        // Staged pending close must block .dissolve WITHOUT deleting or finalizing the staged tab.
+        _ = p1Store.requestTabClose(p1Other.id, staged: true, undoable: true)
+        precondition(p1Store.pendingDeletedIDs.contains(p1Other.id))
+        let tabsBeforeRejectedDissolve = p1Store.tabs
+        var pendingRejected = false
+        do {
+            _ = try p1Store.editOrganizer(.dissolve(p1Root.id), at: p1Store.organizerRevision)
+        } catch BrowserStore.OrganizerError.pending {
+            pendingRejected = true
+        }
+        precondition(pendingRejected)
+        precondition(p1Store.pendingDeletedIDs.contains(p1Other.id))
+        precondition(p1Store.tabs == tabsBeforeRejectedDissolve)
+        p1Store.undoPendingTabClose()
+        precondition(!p1Store.pendingDeletedIDs.contains(p1Other.id))
+
+        // Stale revision must reject without mutating graph.
+        let staleRev = p1Store.organizerRevision - 1
+        var staleRejected = false
+        do {
+            _ = try p1Store.editOrganizer(.dissolve(p1Root.id), at: staleRev)
+        } catch BrowserStore.OrganizerError.stale {
+            staleRejected = true
+        }
+        precondition(staleRejected)
+        precondition(p1Store.tab(withID: p1ChildA.id)?.groupRootID == p1Root.id)
+
+        // Valid dissolve preserves all identities, groupTag, tagIDs and notes; Undo restores exact graph.
+        let dissolveUndo = try p1Store.editOrganizer(.dissolve(p1Root.id), at: p1Store.organizerRevision)
+        precondition(p1Store.tabs.count == 4)
+        precondition(p1Store.tab(withID: p1Root.id)?.groupRootID == nil)
+        precondition(p1Store.tab(withID: p1ChildA.id)?.groupRootID == nil)
+        precondition(p1Store.tab(withID: p1ChildB.id)?.groupRootID == nil)
+        precondition(p1Store.tab(withID: p1Root.id)?.groupTag == "LegacyRoot")
+        precondition(p1Store.tab(withID: p1ChildA.id)?.groupTag == "LegacyA")
+        precondition(p1Store.tab(withID: p1ChildB.id)?.groupTag == "LegacyB")
+        precondition(p1Store.tab(withID: p1Root.id)?.tagIDs == [keepTagID])
+        precondition(p1Store.tab(withID: p1ChildA.id)?.tagIDs == [keepTagID])
+        precondition(p1Store.tab(withID: p1Root.id)?.note == "KeepNoteRoot")
+        precondition(p1Store.tab(withID: p1ChildA.id)?.note == "KeepNoteA")
+
+        // Undo at valid revision restores parent-child links.
+        precondition(dissolveUndo != nil)
+        try p1Store.undoOrganizer(dissolveUndo!)
+        precondition(p1Store.tab(withID: p1ChildA.id)?.groupRootID == p1Root.id)
+        precondition(p1Store.tab(withID: p1ChildB.id)?.groupRootID == p1Root.id)
+
+        // Dissolve again, persist and relaunch.
+        _ = try p1Store.editOrganizer(.dissolve(p1Root.id), at: p1Store.organizerRevision)
+        p1Store.flushSaveState()
+        let p1Relaunch = BrowserStore(documents: p1Dir)
+        precondition(p1Relaunch.tabs.count == 4)
+        precondition(p1Relaunch.tab(withID: p1ChildA.id)?.groupRootID == nil)
+        precondition(p1Relaunch.tab(withID: p1ChildB.id)?.groupRootID == nil)
+        precondition(p1Relaunch.tab(withID: p1ChildA.id)?.groupTag == "LegacyA")
+        precondition(p1Relaunch.tab(withID: p1ChildA.id)?.tagIDs == [keepTagID])
+        precondition(p1Relaunch.tab(withID: p1ChildA.id)?.note == "KeepNoteA")
+        precondition(p1Relaunch.tab(withID: p1Root.id)?.note == "KeepNoteRoot")
         print("EA organizer migration, recovery, transaction and metadata regressions passed")
     }
 

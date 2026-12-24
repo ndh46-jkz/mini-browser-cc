@@ -88,7 +88,7 @@ struct ContentView: View {
     @State private var groupPickerTabID: UUID?
     @State private var quickNotice: (id: UUID, message: String)?
     @State private var quickNoticeWorkItem: DispatchWorkItem?
-    @State private var statusToast: (id: UUID, message: String, isSevere: Bool)?
+    @State private var statusToast: (id: UUID, message: String, isSevere: Bool, tabID: UUID?, url: String)?
     @State private var copyNoticeID: UUID?
     @State private var copyNoticeTask: Task<Void, Never>?
     @State private var statusToastWorkItem: DispatchWorkItem?
@@ -152,17 +152,25 @@ struct ContentView: View {
         }
     }
 
+    private func clearStatusToast() {
+        statusToastWorkItem?.cancel()
+        statusToastWorkItem = nil
+        statusToast = nil
+    }
+
     private func showStatusToast(_ message: String, isSevere: Bool) {
         guard isSevere || statusToast?.isSevere != true else { return }
         statusToastWorkItem?.cancel()
         let id = UUID()
-        statusToast = (id, message, isSevere)
-        guard !isSevere else { return }
+        let currentTab = store.presentedTabID
+        let currentURL = URLNormalizer.normalize(currentLiveURL())
+        statusToast = (id, message, isSevere, currentTab, currentURL)
+        let delay: TimeInterval = isSevere ? 6.0 : 3.2
         let work = DispatchWorkItem {
             if statusToast?.id == id { statusToast = nil }
         }
         statusToastWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.2, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private var feedbackNoticeID: UUID? {
@@ -233,11 +241,14 @@ struct ContentView: View {
                     } label: {
                         Label("Media (\(webController.detectedMediaURLs.count))", systemImage: "film.stack")
                             .font(.caption.bold())
+                            .foregroundStyle(Color(red: 32 / 255, green: 32 / 255, blue: 36 / 255))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
-                            .background(.ultraThinMaterial)
-                            .clipShape(Capsule())
-                            .shadow(radius: 4)
+                            .background(Color(red: 237 / 255, green: 237 / 255, blue: 239 / 255), in: RoundedRectangle(cornerRadius: 12))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .strokeBorder(Color(red: 32 / 255, green: 32 / 255, blue: 36 / 255).opacity(0.24), lineWidth: 1)
+                            )
                     }
                 }
             }
@@ -276,6 +287,12 @@ struct ContentView: View {
                                 guard store.updateMetadata(tabID: changedID, url: newURL, title: newTitle) else { return }
                                 if home == nil && store.presentedTabID == changedID && !isURLEditing && addressText != newURL {
                                     addressText = newURL
+                                }
+                                if let st = statusToast, st.tabID == changedID {
+                                    let normalizedNew = URLNormalizer.normalize(newURL)
+                                    if !normalizedNew.isEmpty && normalizedNew != st.url {
+                                        clearStatusToast()
+                                    }
                                 }
                             },
                             onOpenInGroup: { [weak store, weak pool = webPool] srcTab, urlStr, activate in
@@ -461,6 +478,7 @@ struct ContentView: View {
             Diagnostics.shared.configure([.video: 0])
             networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: false)
             clearBlockedPopups()
+            clearStatusToast()
         }
         .onChange(of: webPool.activePiPTabID) { _ in cleanTransientIfNeeded() }
         .onChange(of: store.checkedOpenPrompt) { checkedPromptForDialog = $0 }

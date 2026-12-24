@@ -6,14 +6,21 @@ private let feedbackText = Color(red: 32 / 255, green: 32 / 255, blue: 36 / 255)
 private let feedbackSecondary = Color(red: 87 / 255, green: 87 / 255, blue: 94 / 255)
 private let feedbackAction = Color(red: 0, green: 82 / 255, blue: 170 / 255)
 
+private let feedbackBorder = Color(red: 32 / 255, green: 32 / 255, blue: 36 / 255).opacity(0.24)
+private let feedbackDivider = Color(red: 32 / 255, green: 32 / 255, blue: 36 / 255).opacity(0.14)
+
 struct CopyFeedback: View {
     var body: some View {
         Label("Đã sao chép", systemImage: "checkmark")
-            .font(.footnote.weight(.medium))
+            .font(.subheadline.weight(.semibold))
             .foregroundStyle(feedbackText)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
             .background(feedbackBackground, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(feedbackBorder, lineWidth: 1)
+            )
             .padding(.bottom, 4)
             .allowsHitTesting(false)
             .transition(.opacity)
@@ -29,40 +36,62 @@ struct FeedbackBanner: View {
     var close: () -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 0) {
             if let actionTitle, let action {
                 Button(action: action) {
-                    Text(actionTitle).font(.footnote.weight(.medium))
-                        .frame(minHeight: 44)
+                    Text(actionTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(feedbackAction)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 50)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(feedbackAction)
+                Rectangle()
+                    .fill(feedbackDivider)
+                    .frame(width: 1, height: 28)
             }
-            Image(systemName: icon)
-                .foregroundStyle(feedbackSecondary)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(message).font(.footnote.weight(.medium)).foregroundStyle(feedbackText).lineLimit(2)
-                if let detail {
-                    Text(detail).font(.caption2).foregroundStyle(feedbackSecondary).lineLimit(1)
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(feedbackSecondary)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(message)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(feedbackText)
+                        .lineLimit(2)
+                    if let detail {
+                        Text(detail)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(feedbackSecondary)
+                            .lineLimit(1)
+                    }
                 }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
             Spacer(minLength: 0)
+            Rectangle()
+                .fill(feedbackDivider)
+                .frame(width: 1, height: 28)
             Button(action: close) {
                 Image(systemName: "xmark")
-                    .font(.caption)
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(feedbackSecondary)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 48, height: 50)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Đóng thông báo")
         }
-        .padding(.leading, 12)
-        .background(feedbackBackground, in: RoundedRectangle(cornerRadius: 13))
-        .padding(.horizontal, 14)
-        .padding(.vertical, 4)
+        .background(feedbackBackground, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(feedbackBorder, lineWidth: 1)
+        )
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
         .transition(.opacity)
     }
 }

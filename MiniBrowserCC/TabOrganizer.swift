@@ -333,21 +333,16 @@ struct TabOrganizer: View {
         .searchable(text: $query, prompt: "Tìm tab")
         .safeAreaInset(edge: .bottom) {
             if let undo {
-                HStack {
-                    Button("Hoàn tác") {
+                FeedbackBanner(
+                    message: "Đã áp dụng thay đổi",
+                    icon: "arrow.uturn.backward",
+                    actionTitle: "Hoàn tác",
+                    action: {
                         do { try store.undoOrganizer(undo) } catch { self.error = error.localizedDescription }
                         clearUndo()
-                    }
-                    Spacer()
-                    Text("Đã áp dụng thay đổi").font(.subheadline)
-                    Spacer()
-                    Button(action: clearUndo) {
-                        Image(systemName: "xmark").accessibilityLabel("Đóng thông báo")
-                    }
-                }
-                .foregroundColor(.black)
-                .padding(12)
-                .background(Color.white)
+                    },
+                    close: clearUndo
+                )
             }
         }
         .sheet(item: $route) { route in

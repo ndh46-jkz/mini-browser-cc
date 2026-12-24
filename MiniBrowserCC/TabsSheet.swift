@@ -94,9 +94,20 @@ struct TabsSheet: View {
             }
         }
     }
+    private struct DissolveTarget: Identifiable {
+        let id: UUID
+        let title: String
+        let childCount: Int
+        let revision: UInt64
+    }
+
     @State private var editor: Editor?
     @State private var closeConfirmation: TabCloseConfirmation?
     @State private var dismissAfterClose = false
+    @State private var dissolveTarget: DissolveTarget?
+    @State private var organizerUndo: BrowserStore.OrganizerUndo?
+    @State private var organizerUndoTask: Task<Void, Never>?
+    @State private var organizerError: String?
 
     let feedbackID: UUID
     var onSelect: (BrowserTab) -> Void
@@ -134,6 +145,7 @@ struct TabsSheet: View {
             ? TabListSnapshot.flatRows(in: snapshot.clusters(filter: filterSection, chip: chip, activeRootID: nil),
                                        collapsed: collapsed).map(\.id)
             : snapshot.search(searchText).map(\.id)
+        clearOrganizerUndo()
         savePosition(snapshot: snapshot, rows: ids, chip: chip)
         store.endFeedbackSurface(.tabs(feedbackID))
         dismiss()
@@ -182,6 +194,33 @@ struct TabsSheet: View {
             do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
             guard !Task.isCancelled else { return }
             copyNotice = false
+        }
+    }
+
+    private func showOrganizerUndo(_ value: BrowserStore.OrganizerUndo?) {
+        clearOrganizerUndo()
+        guard let value else { return }
+        organizerUndo = value
+        organizerUndoTask = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: 6_000_000_000) } catch { return }
+            guard !Task.isCancelled else { return }
+            organizerUndo = nil
+        }
+    }
+
+    private func clearOrganizerUndo() {
+        organizerUndoTask?.cancel()
+        organizerUndoTask = nil
+        organizerUndo = nil
+    }
+
+    private func performDissolve(_ target: DissolveTarget) {
+        // Giữ nguyên guard pending close của BrowserStore.editOrganizer — KHÔNG tự commit tab đang chờ xóa.
+        do {
+            let undo = try store.editOrganizer(.dissolve(target.id), at: target.revision)
+            showOrganizerUndo(undo)
+        } catch {
+            organizerError = error.localizedDescription
         }
     }
 
@@ -287,6 +326,7 @@ struct TabsSheet: View {
                         savePosition(snapshot: snapshot, rows: ids, chip: chip)
                     }
                     copyTask?.cancel()
+                    clearOrganizerUndo()
                 }
                 .searchable(text: $searchText, prompt: "Tìm tab…")
                 .onChange(of: searchText) { input in
@@ -294,11 +334,48 @@ struct TabsSheet: View {
                     Diagnostics.shared.configure([.searchActive: input.isEmpty ? 0 : 1])
                 }
                 .overlay(alignment: .bottom) {
-                    UndoFeedback(store: store, state: store.contentFeedback, surface: .tabs(feedbackID),
-                                 showCopy: copyNotice)
+                    if let undo = organizerUndo {
+                        FeedbackBanner(
+                            message: "Đã rã nhóm",
+                            icon: "arrow.uturn.backward",
+                            actionTitle: "Hoàn tác",
+                            action: {
+                                do { try store.undoOrganizer(undo) } catch { organizerError = error.localizedDescription }
+                                clearOrganizerUndo()
+                            },
+                            close: clearOrganizerUndo
+                        )
+                    } else {
+                        UndoFeedback(store: store, state: store.contentFeedback, surface: .tabs(feedbackID),
+                                     showCopy: copyNotice)
+                    }
                 }
                 .tabCloseDialog($closeConfirmation, store: store) { choice in
                     if dismissAfterClose && choice != .promote { finishPresentation() }
+                }
+                .confirmationDialog(
+                    "Rã nhóm",
+                    isPresented: Binding(get: { dissolveTarget != nil }, set: { if !$0 { dissolveTarget = nil } }),
+                    titleVisibility: .visible,
+                    presenting: dissolveTarget
+                ) { target in
+                    Button("Rã nhóm") {
+                        dissolveTarget = nil
+                        performDissolve(target)
+                    }
+                    Button("Hủy", role: .cancel) {
+                        dissolveTarget = nil
+                    }
+                } message: { target in
+                    Text("Rã nhóm “\(target.title)” và giữ nguyên tab chính cùng \(target.childCount) tab phụ? Nhãn và ghi chú vẫn được giữ nguyên.")
+                }
+                .alert("Không thể rã nhóm", isPresented: Binding(
+                    get: { organizerError != nil },
+                    set: { if !$0 { organizerError = nil } }
+                )) {
+                    Button("Đóng", role: .cancel) { organizerError = nil }
+                } message: {
+                    Text(organizerError ?? "")
                 }
                 .navigationTitle("Tab (\(snapshot.count))")
                 .toolbar {
@@ -444,9 +521,23 @@ struct TabsSheet: View {
                 UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(url)
                 showCopyNotice()
             },
-            copyBranch: {
-                UIPasteboard.general.string = store.tabListSnapshot().exportGroupURLs(rootID: id)
-                showCopyNotice()
+            dissolveGroup: {
+                guard let live = store.tab(withID: id), live.groupRootID == nil else {
+                    organizerError = "Tab không còn khả dụng."
+                    return
+                }
+                let currentSnapshot = store.tabListSnapshot()
+                let count = currentSnapshot.childCount(for: id)
+                guard count > 0 else {
+                    organizerError = "Nhóm này hiện không có tab phụ."
+                    return
+                }
+                dissolveTarget = DissolveTarget(
+                    id: id,
+                    title: live.title.isEmpty ? currentSnapshot.domain(for: live) : live.title,
+                    childCount: count,
+                    revision: store.organizerRevision
+                )
             }
         )
         .equatable()
@@ -475,7 +566,7 @@ private struct TabListRow: View, Equatable {
     let detach: () -> Void
     let openChild: () -> Void
     let copyLink: () -> Void
-    let copyBranch: () -> Void
+    let dissolveGroup: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     // Actions belong to the same sheet and tab ID. Mutating actions resolve live data.
@@ -586,6 +677,9 @@ private struct TabListRow: View, Equatable {
             Button("Thêm vào nhóm thẻ", systemImage: "folder.badge.plus") {
                 chooseGroup()
             }
+            Button("Ghi chú thẻ", systemImage: "note.text") {
+                editNote()
+            }
             if !isHome {
                 Button("Đóng & Đã kiểm tra", systemImage: "checkmark.circle") {
                     close(true, true)
@@ -603,8 +697,8 @@ private struct TabListRow: View, Equatable {
                     openChild()
                 }
                 if childCount > 0 {
-                    Button("Copy toàn bộ URL của nhánh", systemImage: "doc.on.doc.fill") {
-                        copyBranch()
+                    Button("Rã nhóm", systemImage: "rectangle.split.3x1") {
+                        dissolveGroup()
                     }
                     Button("Đóng", systemImage: "trash", role: .destructive) {
                         close(false, false)
