@@ -49,16 +49,34 @@ struct ContentView: View {
     @State private var addressDraftTabID: UUID?
     @State private var addressText: String = ""
     @State private var isURLEditing = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var home: (id: UUID, intent: NativeHomeIntent, origin: UUID?)?
     @State private var focusHomeSearch = false
     @State private var focusBottomURL = false
     @State private var showTabs = false
+    @State private var tabsFeedbackID: UUID?
+    @State private var settingsFeedbackID: UUID?
+    @State private var tabsSelection: BrowserTab?
+    @State private var tabsSheetTiming = SheetTiming()
+    @State private var tabsContinuity = TabsSheetContinuity()
+
+    private final class SheetTiming {
+        var start: Diagnostics.Timing?
+    }
     @State private var closeConfirmation: TabCloseConfirmation?
     @State private var showSettings = false
     @State private var showBasecore = false
     @State private var showMediaSheet = false
     @State private var authPopupWebView: WKWebView? = nil
-    @State private var showBackHistory = false
-    @State private var backHistorySnapshot: [HistoryEntry] = []
+    @State private var authOriginTabID: UUID?
+    @State private var checkedPromptForDialog: CheckedOpenPrompt?
+    private struct BackHistoryPresentation: Identifiable {
+        let id = UUID()
+        let context: ToolbarContext
+        let entries: [HistoryEntry]
+    }
+    @State private var backHistory: BackHistoryPresentation?
+    @State private var personalTools = PersonalToolsPresentation()
 
     // Toast "Đã check" 2s + nút bút chì ghi chú (gắn đúng entryID)
     @State private var editingCheckedEntryID: UUID?
@@ -68,30 +86,37 @@ struct ContentView: View {
     @State private var blockedPopupURLs: [String] = []
     @State private var popupDismissWorkItem: DispatchWorkItem?
     @State private var groupPickerTabID: UUID?
-    @State private var quickNotice: String?
+    @State private var quickNotice: (id: UUID, message: String)?
     @State private var quickNoticeWorkItem: DispatchWorkItem?
-    @State private var statusToast: (message: String, isSevere: Bool)?
+    @State private var statusToast: (id: UUID, message: String, isSevere: Bool)?
+    @State private var copyNoticeID: UUID?
+    @State private var copyNoticeTask: Task<Void, Never>?
     @State private var statusToastWorkItem: DispatchWorkItem?
     @State private var showURLStatusSheet = false
     @State private var showNetworkPopover = false
 
     private var activeTabIsParentWithChildren: Bool {
-        guard let active = store.activeTab, active.groupRootID == nil else { return false }
+        guard let active = store.presentedTab, active.groupRootID == nil else { return false }
         return store.hasChildren(active.id)
     }
 
     private var activeTabIsHome: Bool {
-        store.activeTab?.isHome ?? true
+        home != nil || store.presentedTab?.isHome != false
+    }
+
+    private var homeMotion: Animation? {
+        guard !reduceMotion, webPool.activePiPTabID == nil, !webController.video.snapshot.playing else { return nil }
+        return .easeOut(duration: 0.20)
     }
 
     private var isSmartHomeFromHold: Bool {
-        guard let tab = store.activeTab, tab.isHome else { return false }
+        guard let tab = store.presentedTab, tab.isHome else { return false }
         return tab.isHomeFromHold == true && tab.prevTabID != nil
     }
 
-    /// True khi đang ở tab Trang chủ mở do nhấn giữ nút Tabs, hoặc ở trang đầu tiên của 1 Tab con.
+    /// Smart Back vẫn thuộc browser và các tab Trang chủ cũ.
     private var isSmartBackActive: Bool {
-        guard let tab = store.activeTab else { return false }
+        guard home == nil, let tab = store.presentedTab else { return false }
         if isSmartHomeFromHold { return true }
         guard !tab.isHome else { return false }
         guard store.smartBackParent(for: tab) != nil else { return false }
@@ -100,38 +125,54 @@ struct ContentView: View {
 
     /// Ưu tiên URL thật trực tiếp từ WKWebView để menu thanh URL không dùng nhầm link cũ.
     private func currentLiveURL() -> String {
-        if let tab = store.activeTab, !tab.isHome, let live = webPool.mountedWebView(for: tab.id)?.url?.absoluteString, !live.isEmpty, live != "about:blank" {
+        if let tab = store.presentedTab, !tab.isHome, let live = webPool.mountedWebView(for: tab.id)?.url?.absoluteString, !live.isEmpty, live != "about:blank" {
             return live
         }
-        return store.activeTab?.urlString ?? URLNormalizer.homeURL
+        return store.presentedTab?.urlString ?? URLNormalizer.homeURL
     }
 
     private func showQuickNotice(_ message: String) {
         quickNoticeWorkItem?.cancel()
-        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-            quickNotice = message
-        }
+        let id = UUID()
+        quickNotice = (id, message)
         let work = DispatchWorkItem {
-            withAnimation(.easeOut(duration: 0.2)) {
-                quickNotice = nil
-            }
+            if quickNotice?.id == id { quickNotice = nil }
         }
         quickNoticeWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: work)
     }
 
-    private func showStatusToast(_ message: String, isSevere: Bool) {
-        statusToastWorkItem?.cancel()
-        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-            statusToast = (message, isSevere)
+    private func showCopyNotice() {
+        copyNoticeTask?.cancel()
+        let id = UUID()
+        copyNoticeID = id
+        copyNoticeTask = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+            if copyNoticeID == id { copyNoticeID = nil }
         }
+    }
+
+    private func showStatusToast(_ message: String, isSevere: Bool) {
+        guard isSevere || statusToast?.isSevere != true else { return }
+        statusToastWorkItem?.cancel()
+        let id = UUID()
+        statusToast = (id, message, isSevere)
+        guard !isSevere else { return }
         let work = DispatchWorkItem {
-            withAnimation(.easeOut(duration: 0.2)) {
-                statusToast = nil
-            }
+            if statusToast?.id == id { statusToast = nil }
         }
         statusToastWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.2, execute: work)
+    }
+
+    private var feedbackNoticeID: UUID? {
+        if let statusToast, statusToast.isSevere { return statusToast.id }
+        if let copyNoticeID { return copyNoticeID }
+        if let seen = store.activeSeenToast { return seen.id }
+        if let duplicate = store.activeDuplicateToast { return duplicate.id }
+        if let checked = store.activeCheckedToast { return checked.id }
+        if let opened = store.activeOpenedToast { return opened.id }
+        return statusToast?.id ?? quickNotice?.id
     }
 
     private var urlStatusDotColor: Color {
@@ -146,11 +187,6 @@ struct ContentView: View {
             if code >= 400 { return .orange }
         }
         return .green
-    }
-
-    private var activeChecked: CheckedEntry? {
-        guard let url = store.activeTab?.urlString else { return nil }
-        return store.checkedEntry(for: url)
     }
 
     private var authPopupPresented: Binding<Bool> {
@@ -206,7 +242,7 @@ struct ContentView: View {
                 }
             }
             .padding(.trailing, 14)
-            .padding(.bottom, (store.activeTab?.isXamVN == true) ? 68 : 14)
+            .padding(.bottom, (store.presentedTab?.isXamVN == true) ? 68 : 14)
             .zIndex(25)
         }
     }
@@ -214,94 +250,87 @@ struct ContentView: View {
     var body: some View {
         ZStack(alignment: .top) {
             VStack(spacing: 0) {
-                // Giữ biểu ngữ banner xanh "Đã check" nổi bật (v0.2.8: phóng to cho dễ thấy)
-                if let checked = activeChecked {
-                    VStack(spacing: 0) {
-                        HStack(spacing: 12) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.title2.weight(.bold))
-                                .foregroundColor(.green)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("ĐÃ CHECK")
-                                    .font(.headline.weight(.bold))
-                                    .foregroundColor(.primary)
-                                if !checked.note.isEmpty {
-                                    Text(checked.note)
-                                        .font(.subheadline)
-                                        .foregroundColor(.primary.opacity(0.85))
-                                        .lineLimit(2)
-                                }
-                            }
-                            Spacer()
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                        .background(Color.green.opacity(0.22))
-                        Rectangle()
-                            .fill(Color.green)
-                            .frame(height: 3)
-                    }
-                }
-
-                if let active = store.activeTab, !active.isHome,
+                if let active = store.presentedTab, !active.isHome,
+                   store.transientSession?.tab.id != active.id,
                    let document = webPool.extensionTrustRequests[active.id] {
                     Button("Cho phép extension trên trang này") {
                         extensionApproval = ExtensionApproval(tabID: active.id, document: document)
                     }
                     .font(.footnote)
                     .padding(.vertical, 6)
+                    .opacity(home == nil ? 1 : 0)
+                    .accessibilityHidden(home != nil)
+                    .allowsHitTesting(home == nil)
                 }
 
                 ZStack(alignment: .bottomTrailing) {
-                    if let tab = store.activeTab {
-                        if tab.isHome {
+                    if let tab = store.presentedTab, !tab.isHome {
+                        WebViewHost(
+                            tab: tab,
+                            adBlockMode: store.adBlockMode,
+                            searchEngine: store.searchEngine,
+                            store: store,
+                            controller: webController,
+                            pool: webPool,
+                            onPageChange: { changedID, newURL, newTitle in
+                                guard store.updateMetadata(tabID: changedID, url: newURL, title: newTitle) else { return }
+                                if home == nil && store.presentedTabID == changedID && !isURLEditing && addressText != newURL {
+                                    addressText = newURL
+                                }
+                            },
+                            onOpenInGroup: { [weak store, weak pool = webPool] srcTab, urlStr, activate in
+                                guard let store, let pool else { return }
+                                if store.transientSession?.tab.id == srcTab.id {
+                                    if activate { Self.navigateTransient(store: store, pool: pool, url: urlStr) }
+                                    return
+                                }
+                                guard !store.interceptCheckedOpen(urlStr) else { return }
+                                store.openChildTab(urlString: urlStr, from: srcTab, activate: activate, liveTabIDs: pool.liveTabIDs, activePiPTabID: pool.activePiPTabID)
+                            },
+                            onOpenOutside: { [weak store, weak pool = webPool] urlStr, activate in
+                                guard let store, let pool else { return }
+                                if store.transientSession?.isPresented == true {
+                                    if activate { Self.navigateTransient(store: store, pool: pool, url: urlStr) }
+                                    return
+                                }
+                                guard !store.interceptCheckedOpen(urlStr) else { return }
+                                store.openNewTab(urlString: urlStr, title: "Đang tải…", activate: activate, groupRootID: nil, liveTabIDs: pool.liveTabIDs, activePiPTabID: pool.activePiPTabID)
+                            },
+                            onOpenDuplicate: { [weak store] srcTab, urlStr in
+                                guard let store, store.transientSession?.tab.id != srcTab.id,
+                                      !store.interceptCheckedOpen(urlStr) else { return }
+                                store.openChildTab(urlString: urlStr, from: srcTab, activate: true, bypassDedup: true)
+                            },
+                            onShareFile: { fileURL in
+                                shareFileURL = fileURL
+                            },
+                            onBlockPopup: { popupURL in
+                                if !blockedPopupURLs.contains(popupURL) {
+                                    blockedPopupURLs.append(popupURL)
+                                }
+                                schedulePopupToastDismiss()
+                            }
+                        )
+                        .id(tab.id)
+                        .accessibilityHidden(home != nil)
+                        .allowsHitTesting(home == nil)
+                    }
+
+                    ZStack {
+                        if activeTabIsHome {
                             HomeView(
                                 store: store,
                                 focusSearch: $focusHomeSearch,
-                                onNavigate: { target in
-                                    navigateActiveTab(to: target)
-                                },
-                                onOpenBasecore: {
-                                    showBasecore = true
-                                }
+                                onNavigate: navigateActiveTab,
+                                onOpenBasecore: { showBasecore = true },
+                                onOpenPersonalTools: openPersonalTools
                             )
-                            .id(tab.id)
-                        } else {
-                            WebViewHost(
-                                tab: tab,
-                                adBlockMode: store.adBlockMode,
-                                searchEngine: store.searchEngine,
-                                store: store,
-                                controller: webController,
-                                pool: webPool,
-                                onPageChange: { changedID, newURL, newTitle in
-                                    guard store.updateMetadata(tabID: changedID, url: newURL, title: newTitle) else { return }
-                                    if store.activeTabID == changedID && !isURLEditing && addressText != newURL {
-                                        addressText = newURL
-                                    }
-                                },
-                                onOpenInGroup: { srcTab, urlStr, activate in
-                                    store.openChildTab(urlString: urlStr, from: srcTab, activate: activate, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
-                                },
-                                onOpenOutside: { urlStr, activate in
-                                    store.openNewTab(urlString: urlStr, title: "Đang tải…", activate: activate, groupRootID: nil, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
-                                },
-                                onOpenDuplicate: { srcTab, urlStr in
-                                    store.openChildTab(urlString: urlStr, from: srcTab, activate: true, bypassDedup: true)
-                                },
-                                onShareFile: { fileURL in
-                                    shareFileURL = fileURL
-                                },
-                                onBlockPopup: { popupURL in
-                                    if !blockedPopupURLs.contains(popupURL) {
-                                        blockedPopupURLs.append(popupURL)
-                                    }
-                                    schedulePopupToastDismiss()
-                                }
-                            )
-                            .id(tab.id)
+                            .transition(homeMotion == nil ? .identity : .move(edge: .bottom))
                         }
                     }
+                    .animation(homeMotion, value: home != nil)
+                    .allowsHitTesting(activeTabIsHome)
+                    .zIndex(1)
 
                     // Thanh thông báo chặn cửa sổ bật lên kiểu Cốc Cốc (Mở lại / Đóng)
                     if !activeTabIsHome && !blockedPopupURLs.isEmpty {
@@ -316,8 +345,8 @@ struct ContentView: View {
                                 Button {
                                     let urlsToOpen = blockedPopupURLs
                                     clearBlockedPopups()
-                                    if let current = store.activeTab {
-                                        for (idx, u) in urlsToOpen.enumerated() {
+                                    if let current = store.presentedTab, store.transientSession?.tab.id != current.id {
+                                        for (idx, u) in urlsToOpen.enumerated() where !store.interceptCheckedOpen(u) {
                                             store.openChildTab(urlString: u, from: current, activate: idx == urlsToOpen.count - 1, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
                                         }
                                     }
@@ -352,199 +381,55 @@ struct ContentView: View {
                     floatingBottomRightOverlay
                 }
 
-                PageProgressBar(progress: webController.progress, tabID: store.activeTabID, isHome: activeTabIsHome)
+                PageProgressBar(progress: webController.progress, tabID: store.presentedTabID, isHome: activeTabIsHome)
                 bottomBar
             }
 
-            // Toast nổi trên cao — xếp dọc để thông báo nhóm không che mất nút Ghi chú của "Đã check"
-            VStack(spacing: 8) {
-            if let dup = store.activeDuplicateToast {
-                HStack(spacing: 10) {
-                    Image(systemName: dup.isAdoption ? "folder.badge.plus" : "arrow.uturn.right.circle.fill")
-                        .font(.body.weight(.bold))
-                        .foregroundColor(.white)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(dup.message)
-                            .font(.caption.bold())
-                            .foregroundColor(.white)
-                            .lineLimit(2)
-                        Text(dup.title)
-                            .font(.caption2)
-                            .foregroundColor(.white.opacity(0.88))
-                            .lineLimit(1)
+            FeedbackSurface(store: store, state: store.contentFeedback,
+                            importantMessage: statusToast?.isSevere == true ? statusToast?.message : nil,
+                            dismissImportant: { statusToast = nil },
+                            contextMessage: store.activeSeenToast?.title,
+                            noticeID: feedbackNoticeID) {
+                if let st = statusToast, st.isSevere {
+                    FeedbackBanner(message: st.message) { if statusToast?.id == st.id { statusToast = nil } }
+                } else if copyNoticeID != nil {
+                    CopyFeedback()
+                } else if let seen = store.activeSeenToast {
+                    FeedbackBanner(message: seen.title, detail: seen.subtitle,
+                                   icon: seen.isChecked ? "checkmark.circle" : "clock.arrow.circlepath") {
+                        store.dismissSeenToast(id: seen.id)
                     }
-                    Spacer(minLength: 4)
-                    if dup.canUndo {
-                        Button("Hoàn tác") {
-                            store.undoAdoption(tabID: dup.tabID)
-                        }
-                        .font(.caption.bold())
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(Color.white.opacity(0.22))
-                        .clipShape(Capsule())
+                } else if let dup = store.activeDuplicateToast {
+                    FeedbackBanner(message: dup.message, detail: dup.title, icon: "arrow.turn.up.right") {
+                        store.dismissDuplicateToast(id: dup.id)
                     }
-                    Button {
-                        store.dismissDuplicateToast()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption.bold())
-                            .foregroundColor(.white.opacity(0.9))
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
-                    }
+                } else if let toast = store.activeCheckedToast {
+                    FeedbackBanner(message: "Đã kiểm tra", actionTitle: "Ghi chú", action: {
+                        guard store.activeCheckedToast?.id == toast.id else { return }
+                        draftNote = store.checkedEntries.first(where: { $0.id == toast.entryID })?.note ?? ""
+                        editingCheckedEntryID = toast.entryID
+                        store.dismissCheckedToast(id: toast.id)
+                    }) { store.dismissCheckedToast(id: toast.id) }
+                } else if let opened = store.activeOpenedToast {
+                    FeedbackBanner(message: opened.label, actionTitle: "Chuyển tới",
+                                   action: { store.selectOpenedToast(opened) }) { store.dismissOpenedToast(id: opened.id) }
+                } else if let st = statusToast {
+                    FeedbackBanner(message: st.message) { if statusToast?.id == st.id { statusToast = nil } }
+                } else if let notice = quickNotice {
+                    FeedbackBanner(message: notice.message) { if quickNotice?.id == notice.id { quickNotice = nil } }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background((dup.isAdoption ? Color.blue : Color(white: 0.22)).opacity(0.96))
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .shadow(color: .black.opacity(0.28), radius: 12, y: 5)
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .zIndex(55)
             }
-            if let toast = store.activeCheckedToast {
-                HStack(spacing: 10) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundColor(.green)
-                    Text("Đã check")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer(minLength: 4)
-                    Button {
-                        let targetID = toast.entryID
-                        let existingNote = store.checkedEntries.first(where: { $0.id == targetID })?.note ?? ""
-                        draftNote = existingNote
-                        editingCheckedEntryID = targetID
-                        store.dismissCheckedToast()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "pencil")
-                                .font(.caption.weight(.bold))
-                            Text("Ghi chú")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .foregroundColor(.blue)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.blue.opacity(0.14))
-                        .clipShape(Capsule())
-                    }
-                }
-                .padding(.leading, 14)
-                .padding(.trailing, 8)
-                .padding(.vertical, 8)
-                .background(.ultraThickMaterial)
-                .clipShape(Capsule())
-                .shadow(color: .black.opacity(0.16), radius: 12, y: 5)
-                .padding(.horizontal, 24)
-                .padding(.top, 10)
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .zIndex(50)
-            }
-            if let opened = store.activeOpenedToast {
-                HStack(spacing: 10) {
-                    Image(systemName: "plus.square.on.square")
-                        .foregroundColor(.blue)
-                    Text(opened.label)
-                        .font(.subheadline.weight(.medium))
-                    Spacer(minLength: 4)
-                    Button("Chuyển tới") {
-                        store.activeTabID = opened.tabID
-                        store.dismissOpenedToast()
-                    }
-                    .font(.subheadline.bold())
-                    .foregroundColor(.blue)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .background(.ultraThickMaterial)
-                .clipShape(Capsule())
-                .shadow(color: .black.opacity(0.16), radius: 12, y: 5)
-                .padding(.horizontal, 24)
-                .padding(.top, 10)
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .zIndex(49)
-            } else if let seen = store.activeSeenToast {
-                HStack(spacing: 10) {
-                    Image(systemName: seen.isChecked ? "checkmark.circle.fill" : "clock.arrow.circlepath")
-                        .font(.body.weight(.semibold))
-                        .foregroundColor(.white)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(seen.title)
-                            .font(.caption.bold())
-                            .foregroundColor(.white)
-                            .lineLimit(1)
-                        Text(seen.subtitle)
-                            .font(.caption2)
-                            .foregroundColor(.white.opacity(0.88))
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 4)
-                    Button {
-                        store.dismissSeenToast()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption.bold())
-                            .foregroundColor(.white.opacity(0.9))
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background((seen.isChecked ? Color.green.opacity(0.9) : Color(white: 0.25).opacity(0.94)))
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .shadow(color: .black.opacity(0.24), radius: 10, y: 4)
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .zIndex(48)
-            } else if let st = statusToast {
-                HStack(spacing: 8) {
-                    Image(systemName: st.isSevere ? "exclamationmark.triangle.fill" : "exclamationmark.circle.fill")
-                        .foregroundColor(st.isSevere ? .red : .orange)
-                    Text(st.message)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(2)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .background(.ultraThickMaterial)
-                .clipShape(Capsule())
-                .shadow(color: .black.opacity(0.18), radius: 12, y: 5)
-                .padding(.horizontal, 20)
-                .padding(.top, 10)
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .zIndex(52)
-            } else if let notice = quickNotice {
-                HStack(spacing: 8) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundColor(.green)
-                    Text(notice)
-                        .font(.subheadline.weight(.medium))
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .background(.ultraThickMaterial)
-                .clipShape(Capsule())
-                .shadow(color: .black.opacity(0.16), radius: 12, y: 5)
-                .padding(.horizontal, 24)
-                .padding(.top, 10)
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .zIndex(48)
-            }
-            }
+
         }
         .onAppear {
             webController.isSelected = { [weak store] id in
-                store?.activeTabID == id && store?.activeTab?.isHome == false
+                store?.presentedTabID == id && store?.presentedTab?.isHome == false
             }
-            addressText = store.activeTab?.urlString ?? URLNormalizer.homeURL
-            store.onTabClosed = { closedID in
-                webPool.remove(tabID: closedID)
+            addressText = activeTabIsHome ? "" : currentLiveURL()
+            store.onTabClosed = { [weak pool = webPool] closedID in
+                pool?.remove(tabID: closedID)
             }
+            webPool.onCopyLink = showCopyNotice
             webPool.onPiPDiagnostic = { msg in
                 showQuickNotice(msg)
             }
@@ -555,35 +440,56 @@ struct ContentView: View {
                 showStatusToast(msg, isSevere: isSevere)
             }
             webPool.onVideoNetState = { tabID, playing, waiting, buffered, host in
-                guard tabID == store.activeTabID, let view = webPool.mountedWebView(for: tabID),
+                guard tabID == store.presentedTabID, let view = webPool.mountedWebView(for: tabID),
                       webController.presents(view, tabID: tabID) else { return }
                 let last = webController.video.snapshot
                 webController.video.update(.init(playing: playing, waiting: waiting, buffered: buffered,
                                                  host: host.isEmpty ? last.host : host))
+                Diagnostics.shared.configure([.video: playing ? 1 : 0])
                 networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: playing)
             }
             networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: webController.video.snapshot.playing)
         }
-        .onChange(of: store.activeTabID) { _ in
+        .onChange(of: store.presentedTabID) { id in
+            if let home, home.origin != id { self.home = nil }
+            cleanTransientIfNeeded()
             addressDraftTabID = nil
             isURLEditing = false
-            addressText = currentLiveURL()
-            URLTextField.dismissKeyboard()
-            if store.activeTab?.isHome != false { webController.detach() }
+            addressText = activeTabIsHome ? "" : currentLiveURL()
+            if home == nil { URLTextField.dismissKeyboard() }
+            if store.presentedTab?.isHome != false { webController.detach() }
+            Diagnostics.shared.configure([.video: 0])
             networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: false)
             clearBlockedPopups()
         }
-        .onChange(of: activeTabIsHome) { home in
-            if home {
-                if let id = store.activeTabID { webPool.remove(tabID: id) }
+        .onChange(of: webPool.activePiPTabID) { _ in cleanTransientIfNeeded() }
+        .onChange(of: store.checkedOpenPrompt) { checkedPromptForDialog = $0 }
+        .confirmationDialog("Nội dung đã kiểm tra", isPresented: Binding(
+            get: { checkedPromptForDialog != nil },
+            set: { if !$0 { checkedPromptForDialog = nil } }
+        ), titleVisibility: .visible, presenting: checkedPromptForDialog) { prompt in
+            Button("Xem tạm") {
+                if store.openTransient(prompt) {
+                    home = nil
+                } else {
+                    showQuickNotice("Đang có phiên xem tạm hoặc yêu cầu đã thay đổi.")
+                    store.dismissCheckedOpenPrompt(prompt.id)
+                }
+            }
+            Button("Hủy", role: .cancel) { store.dismissCheckedOpenPrompt(prompt.id) }
+        }
+        .onChange(of: store.presentedTab?.isHome) { legacyHome in
+            if legacyHome == true, let tab = store.presentedTab, tab.isHome {
+                webPool.remove(tabID: tab.id)
                 webController.detach()
             }
         }
-        .tabCloseDialog($closeConfirmation, store: store) { choice in
-            if choice == .promote { showTabs = true }
+        .tabCloseDialog($closeConfirmation, store: store)
+        .onChange(of: store.autoPiPOnFullscreen) { _ in
+            webPool.syncMediaPreferences(for: store)
         }
-        .onChange(of: store.autoPiPOnFullscreen) { enabled in
-            webPool.syncAutoPiP(enabled: enabled)
+        .onChange(of: store.pipSpeed2x) { _ in
+            webPool.syncMediaPreferences(for: store)
         }
         .onChange(of: store.networkOverlayMode) { mode in
             networkMonitor.update(mode: mode, isVideoPlaying: webController.video.snapshot.playing)
@@ -607,15 +513,43 @@ struct ContentView: View {
                 }
             }
         }
-        .sheet(isPresented: $showTabs, onDismiss: { store.finishTabClosesAndFlush() }) {
-            TabsSheet(store: store, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
+        .sheet(isPresented: $showTabs, onDismiss: {
+            Diagnostics.shared.count(.tabsSheetClose)
+            Diagnostics.shared.configure([.tabSheet: 0, .searchActive: 0])
+            if let id = tabsFeedbackID { store.endFeedbackSurface(.tabs(id)) }
+            store.finishTabClosesAndSave()
+            if let tab = tabsSelection, store.presentedTabID == tab.id {
+                store.showSeenToastIfNeeded(for: tab.urlString)
+            }
+            tabsSelection = nil
+            tabsFeedbackID = nil
+        }) {
+            if let id = tabsFeedbackID {
+                TabsSheet(store: store, webPool: webPool, feedbackID: id, continuity: tabsContinuity,
+                          onSelect: {
+                              home = nil
+                              addressText = $0.urlString
+                              tabsSelection = $0
+                          },
+                          onResumeTransient: { home = nil },
+                          onOpenHome: { presentHome($0, focusSearch: false) })
+                    .onAppear {
+                        Diagnostics.shared.end(.tabsSheet, tabsSheetTiming.start)
+                        tabsSheetTiming.start = nil
+                    }
+            }
         }
-        .sheet(isPresented: $showSettings) {
-            SettingsSheet(store: store, onTriggerPiP: {
-                if let activeID = store.activeTabID {
-                    webPool.triggerPiP(for: activeID)
-                }
-            })
+        .sheet(isPresented: $showSettings, onDismiss: {
+            if let id = settingsFeedbackID { store.endFeedbackSurface(.settings(id)) }
+            settingsFeedbackID = nil
+        }) {
+            if let id = settingsFeedbackID {
+                SettingsSheet(store: store, feedbackID: id, onTriggerPiP: {
+                    if let activeID = store.presentedTabID {
+                        webPool.triggerPiP(for: activeID)
+                    }
+                })
+            }
         }
         .sheet(isPresented: $showBasecore) {
             BasecoreView(store: store)
@@ -631,7 +565,10 @@ struct ContentView: View {
                 }
             )
         }
-        .sheet(isPresented: authPopupPresented) {
+        .sheet(isPresented: authPopupPresented, onDismiss: {
+            authOriginTabID = nil
+            cleanTransientIfNeeded()
+        }) {
             if let popupWV = authPopupWebView {
                 AuthPopupSheet(webView: popupWV) {
                     authPopupWebView = nil
@@ -640,7 +577,11 @@ struct ContentView: View {
         }
         .onAppear {
             webController.onAuthPopup = { popupWV in
+                authOriginTabID = store.presentedTabID
                 authPopupWebView = popupWV
+            }
+            webController.onAuthPopupClosed = { popup in
+                if authPopupWebView === popup { authPopupWebView = nil }
             }
         }
         .sheet(isPresented: $showURLStatusSheet) {
@@ -656,11 +597,19 @@ struct ContentView: View {
                 video: webController.video
             )
         }
-        .sheet(isPresented: $showBackHistory) {
-            BackHistorySheet(entries: backHistorySnapshot) { item in
-                webController.go(to: item.item)
+        .sheet(item: $backHistory) { history in
+            BackHistorySheet(entries: history.entries) { entry in
+                guard backHistory?.id == history.id else { return }
+                backHistory = nil
+                guard history.context == toolbarContext(),
+                      webController.webView?.backForwardList.backList.contains(where: { $0 === entry.item }) == true else {
+                    showStaleToolbarContext()
+                    return
+                }
+                webController.go(to: entry.item)
             }
         }
+        .background { PersonalToolsNotice(presentation: personalTools) }
         .sheet(isPresented: Binding(
             get: { shareFileURL != nil },
             set: { if !$0 { shareFileURL = nil } }
@@ -679,7 +628,7 @@ struct ContentView: View {
                 secondaryButton: .cancel(Text("Hủy"))
             )
         }
-        .alert("Ghi chú lý do Đã check", isPresented: Binding(
+        .alert("Ghi chú lý do Đã kiểm tra", isPresented: Binding(
             get: { editingCheckedEntryID != nil },
             set: { if !$0 { editingCheckedEntryID = nil } }
         )) {
@@ -698,11 +647,45 @@ struct ContentView: View {
         }
     }
 
+    private func cleanTransientIfNeeded() {
+        guard let id = store.transientSession?.id else { return }
+        store.cleanTransient(id, pipTabID: webPool.activePiPTabID, authTabID: authOriginTabID)
+    }
+
+    private static func navigateTransient(store: BrowserStore, pool: WebViewPool, url: String) {
+        guard let session = store.transientSession, session.isPresented,
+              let scheme = URL(string: url)?.scheme?.lowercased(), scheme == "http" || scheme == "https"
+        else { return }
+        if URLNormalizer.normalize(url) != session.initialKey, store.interceptCheckedOpen(url) { return }
+        pool.loadIfExists(tabID: session.tab.id, urlString: url, explicitTransientNavigation: true)
+    }
+
     private func navigateActiveTab(to raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, var tab = store.activeTab else { return }
+        guard !trimmed.isEmpty else { return }
         URLTextField.dismissKeyboard()
         let target = URLNormalizer.coerceInputToURL(trimmed, engine: store.searchEngine)
+        if target == URLNormalizer.homeURL {
+            if home == nil, store.presentedTab?.isHome != true { presentHome(.newTab, focusSearch: false) }
+            return
+        }
+        if let intent = home?.intent {
+            guard !store.interceptCheckedOpen(target) else { return }
+            guard intent.open(target, in: store, liveTabIDs: webPool.liveTabIDs,
+                              activePiPTabID: webPool.activePiPTabID) else {
+                showQuickNotice("Tab gốc đã đóng.")
+                return
+            }
+            home = nil
+            addressText = currentLiveURL()
+            return
+        }
+        guard var tab = store.presentedTab else { return }
+        if store.transientSession?.tab.id == tab.id {
+            Self.navigateTransient(store: store, pool: webPool, url: target)
+            return
+        }
+        if store.interceptCheckedOpen(target) { return }
         if target.lowercased() != URLNormalizer.homeURL,
            let existing = store.bestExistingTab(matching: target, excluding: tab.id, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID) {
             let currentHasChildren = store.hasChildren(tab.id)
@@ -712,24 +695,26 @@ struct ContentView: View {
             if tab.isHome, let parentRootID = tab.groupRootID, !currentHasChildren, !currentHasGroup {
                 let blankID = tab.id
                 if let adopted = store.adoptStandaloneTab(existing, into: parentRootID) {
-                    store.activeTabID = adopted.id
+                    store.selectTab(adopted.id)
                     store.closeTransientTab(blankID)
-                    store.showDuplicateToast(for: adopted, customMessage: "Đã đưa vào nhóm", isAdoption: true, canUndo: true)
+                    if !store.showSeenToastIfNeeded(for: target) {
+                        store.showDuplicateToast(for: adopted, customMessage: "Đã thêm vào nhóm")
+                    }
                     return
                 }
-                store.activeTabID = existing.id
+                store.selectTab(existing.id)
                 store.closeTransientTab(blankID)
-                store.showDuplicateToast(for: existing)
+                if !store.showSeenToastIfNeeded(for: target) { store.showDuplicateToast(for: existing) }
                 return
             }
             if tab.isHomeFromHold == true && !currentHasChildren && !currentHasGroup {
                 let holdID = tab.id
-                store.activeTabID = existing.id
+                store.selectTab(existing.id)
                 store.closeTransientTab(holdID)
             } else {
-                store.activeTabID = existing.id
+                store.selectTab(existing.id)
             }
-            store.showDuplicateToast(for: existing)
+            if !store.showSeenToastIfNeeded(for: target) { store.showDuplicateToast(for: existing) }
             return
         }
         tab.urlString = target
@@ -765,22 +750,48 @@ struct ContentView: View {
         blockedPopupURLs = []
     }
 
+    private func openTabsSheet() {
+        guard tabsFeedbackID == nil, settingsFeedbackID == nil else { return }
+        let operation = Diagnostics.shared.begin(operation: true)
+        tabsSheetTiming.start = operation
+        Diagnostics.shared.point(.tabsToolbar, in: operation)
+        Diagnostics.shared.configure([.tabSheet: 1])
+        let id = UUID()
+        tabsFeedbackID = id
+        tabsSelection = nil
+        store.setFeedbackSurface(.tabs(id))
+        showTabs = true
+    }
+
+    private func presentHome(_ intent: NativeHomeIntent, focusSearch: Bool) {
+        URLTextField.dismissKeyboard()
+        addressDraftTabID = nil
+        isURLEditing = false
+        addressText = ""
+        home = (UUID(), intent, store.presentedTabID)
+        focusHomeSearch = focusSearch
+    }
+
     private func handleBackTap() {
         URLTextField.dismissKeyboard()
-        guard let tab = store.activeTab else { return }
+        if home != nil {
+            home = nil
+            addressText = store.presentedTab?.isHome == false ? currentLiveURL() : ""
+            return
+        }
+        guard let tab = store.presentedTab else { return }
         if tab.isHome {
             if tab.isHomeFromHold == true, let prevID = tab.prevTabID {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 let holdID = tab.id
                 if store.tab(withID: prevID) != nil {
-                    store.activeTabID = prevID
+                    store.selectTab(prevID)
                 }
                 store.closeTransientTab(holdID)
             } else if let parentID = store.smartBackParent(for: tab) {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                store.activeTabID = parentID
+                store.selectTab(parentID)
                 if store.isNewChild(tab.id) && tab.wasAdopted != true { store.closeTransientTab(tab.id) }
-                store.saveState()
             }
             return
         }
@@ -790,41 +801,168 @@ struct ContentView: View {
         } else if !view.isLoading, let parentID = store.smartBackParent(for: tab) {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             let mayClose = tab.wasAdopted != true && webPool.isAtInitialChildItem(for: tab.id)
-            store.activeTabID = parentID
+            store.selectTab(parentID)
             if mayClose { store.closeTransientTab(tab.id) }
-            store.saveState()
         }
+    }
+
+    private func openPersonalTools() {
+        guard settingsFeedbackID == nil, tabsFeedbackID == nil else { return }
+        personalTools.show()
+    }
+
+    private func openSettings() {
+        guard settingsFeedbackID == nil, tabsFeedbackID == nil, !personalTools.isPresented else { return }
+        let id = UUID()
+        settingsFeedbackID = id
+        store.setFeedbackSurface(.settings(id))
+        showSettings = true
+    }
+
+    private func toolbarContext() -> ToolbarContext {
+        let tabID = store.presentedTabID
+        let isHome = activeTabIsHome
+        return ToolbarContext(tabID: tabID, homeID: home?.id,
+                              documentID: isHome ? nil : tabID.flatMap(webPool.navigationEpoch(for:)),
+                              selectionID: webController.selectionEpoch,
+                              isHome: isHome, isTemporary: store.transientSession?.isPresented == true,
+                              location: isHome ? nil : currentLiveURL())
+    }
+
+    private func showStaleToolbarContext() {
+        showQuickNotice("Trang vừa thay đổi. Hãy mở lại menu.")
+    }
+
+    private func openBackHistory(for tabID: UUID?, selectionID: UUID) {
+        guard !activeTabIsHome, let tabID, store.presentedTabID == tabID,
+              webController.selectionEpoch == selectionID,
+              let view = webController.webView, webController.presents(view, tabID: tabID) else { return }
+        let entries = webController.backHistoryItems
+        guard !entries.isEmpty else { return }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        backHistory = BackHistoryPresentation(context: toolbarContext(), entries: entries)
+    }
+
+    private func canTriggerToolbarPiP(for tabID: UUID) -> Bool {
+        webPool.activePiPTabID == nil && webPool.hasKnownVideo(for: tabID)
+            && webPool.hasLiveWebView(for: tabID)
+    }
+
+    @ViewBuilder private var urlActions: some View {
+        let context = toolbarContext()
+        Button("Dán & mở", systemImage: "doc.on.clipboard") {
+            runURLAction(context) {
+                if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
+                    navigateActiveTab(to: pasted)
+                }
+            }
+        }
+        if !context.isHome, let tabID = context.tabID, let location = context.location {
+            if canTriggerToolbarPiP(for: tabID) {
+                Button("Bật PiP", systemImage: "pip.enter") {
+                    runURLAction(context) {
+                        guard canTriggerToolbarPiP(for: tabID) else {
+                            showQuickNotice("PiP hiện không khả dụng cho tab này.")
+                            return
+                        }
+                        webPool.triggerPiP(for: tabID)
+                    }
+                }
+            }
+            Button("Copy link sạch", systemImage: "link") {
+                runURLAction(context) {
+                    UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(location)
+                    showCopyNotice()
+                }
+            }
+            if !context.isTemporary {
+                Button("Thêm vào nhóm", systemImage: "folder.badge.plus") {
+                    runURLAction(context) { groupPickerTabID = tabID }
+                }
+            }
+            let key = URLNormalizer.normalize(location)
+            if let bookmark = store.bookmarks.first(where: { URLNormalizer.normalize($0.urlString) == key }) {
+                Button("Xóa dấu trang", systemImage: "star.slash", role: .destructive) {
+                    runURLAction(context) {
+                        guard store.bookmarks.contains(where: { $0.id == bookmark.id && $0.urlString == bookmark.urlString }) else {
+                            showQuickNotice("Dấu trang đã thay đổi.")
+                            return
+                        }
+                        store.removeBookmark(bookmark.id)
+                        showQuickNotice("Đã xóa khỏi dấu trang")
+                    }
+                }
+            } else {
+                Button("Thêm dấu trang", systemImage: "star") {
+                    runURLAction(context) {
+                        guard !store.containsBookmark(urlString: location) else { return }
+                        let tab = store.presentedTab
+                        let title = tab?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let fallback = tab?.domain ?? location
+                        store.addBookmark(title: (title.isEmpty || title == "Đang tải…") ? fallback : title, urlString: location)
+                        showQuickNotice("Đã thêm dấu trang")
+                    }
+                }
+            }
+            Button("Đóng", systemImage: "xmark.circle", role: .destructive) {
+                runURLAction(context) {
+                    if context.isTemporary {
+                        store.leaveTransient()
+                        cleanTransientIfNeeded()
+                    } else {
+                        closeConfirmation = store.requestTabClose(tabID, undoable: true)
+                    }
+                }
+            }
+            if !context.isTemporary {
+                Button("Đóng & Đã kiểm tra", systemImage: "checkmark.circle", role: .destructive) {
+                    runURLAction(context) {
+                        guard store.tab(withID: tabID)?.normalizedKey == URLNormalizer.normalize(location) else {
+                            showStaleToolbarContext()
+                            return
+                        }
+                        closeConfirmation = store.requestTabClose(tabID, checkedURL: location, undoable: true)
+                    }
+                }
+            }
+        }
+    }
+
+    private func runURLAction(_ context: ToolbarContext, perform: () -> Void) {
+        guard context.permits(toolbarContext(), in: store) else {
+            showStaleToolbarContext()
+            return
+        }
+        perform()
     }
 
     private enum ToolbarAppearance: Equatable {
         case back(icon: String, smart: Bool, home: Bool)
         case tabs(count: Int, duplicates: Bool)
+        case menu
     }
 
     private var bottomBar: some View {
         let smartBack = isSmartBackActive
-        let backIcon = smartBack ? (store.activeTab?.wasAdopted == true ? "arrow.uturn.backward.circle" : "arrow.uturn.left") : "chevron.left"
+        let backIcon = smartBack ? (store.presentedTab?.wasAdopted == true ? "arrow.uturn.backward.circle" : "arrow.uturn.left") : "chevron.left"
+        let canReturnToBrowser = home != nil && store.presentedTab?.isHome == false
+        let tabID = store.presentedTabID
+        let selectionID = webController.selectionEpoch
         let tabCount = store.tabs.count
         let hasDuplicates = store.duplicateTabCount > 0
         return HStack(alignment: .center, spacing: 6) {
             // Nút Quay lại dùng UIKit Tap+LongPress (tự đổi sang Smart Back ↩ xanh khi ở đầu Tab con)
             TapAndLongPressButton(
-                appearance: ToolbarAppearance.back(icon: backIcon, smart: smartBack, home: activeTabIsHome),
+                appearance: ToolbarAppearance.back(icon: backIcon, smart: smartBack, home: activeTabIsHome && !canReturnToBrowser),
                 label: "Quay lại",
                 onTap: handleBackTap,
-                onLongPress: {
-                    guard !activeTabIsHome else { return }
-                    let items = webController.backHistoryItems
-                    if !items.isEmpty {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        backHistorySnapshot = items
-                        showBackHistory = true
-                    }
-                }
+                longPressLabel: "Lịch sử tab",
+                onLongPress: !activeTabIsHome && webController.canGoBack
+                    ? { openBackHistory(for: tabID, selectionID: selectionID) } : nil
             ) {
                 Image(systemName: backIcon)
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(smartBack ? .blue : (activeTabIsHome ? .secondary : .primary))
+                    .foregroundColor(smartBack ? .blue : (activeTabIsHome && !canReturnToBrowser ? .secondary : .primary))
                     .frame(width: 34, height: 34)
                     .background(smartBack ? Color.blue.opacity(0.14) : Color.clear)
                     .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -832,19 +970,22 @@ struct ContentView: View {
             .frame(width: 44, height: 44)
 
             HStack(spacing: 4) {
-                if !activeTabIsHome {
-                    Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        showURLStatusSheet = true
-                    } label: {
-                        Circle()
-                            .fill(urlStatusDotColor)
-                            .frame(width: 7, height: 7)
-                            .frame(width: 18, height: 28)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
+                Button {
+                    guard !activeTabIsHome else { return }
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    showURLStatusSheet = true
+                } label: {
+                    Circle()
+                        .fill(urlStatusDotColor)
+                        .frame(width: 7, height: 7)
+                        .frame(width: 18, height: 28)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Trạng thái trang")
+                .opacity(activeTabIsHome ? 0 : 1)
+                .disabled(activeTabIsHome)
+                .accessibilityHidden(activeTabIsHome)
                 URLTextField(
                     placeholder: "URL / tìm kiếm",
                     text: $addressText,
@@ -852,18 +993,18 @@ struct ContentView: View {
                     textAlignment: .center,
                     onEditingChanged: { editing in
                         isURLEditing = editing
-                        if editing { addressDraftTabID = store.activeTabID }
+                        if editing { addressDraftTabID = store.presentedTabID }
                     }
                 ) {
-                    guard let draftID = addressDraftTabID, draftID == store.activeTabID else {
-                        addressText = currentLiveURL()
+                    guard home != nil || (addressDraftTabID != nil && addressDraftTabID == store.presentedTabID) else {
+                        addressText = activeTabIsHome ? "" : currentLiveURL()
                         return
                     }
                     addressDraftTabID = nil
                     navigateActiveTab(to: addressText)
                 }
             }
-            .padding(.leading, activeTabIsHome ? 10 : 4)
+            .padding(.leading, 4)
             .padding(.trailing, 10)
             .frame(height: 36)
             .background(Color(.secondarySystemBackground))
@@ -875,87 +1016,33 @@ struct ContentView: View {
                         lineWidth: 1
                     )
             )
-            .contextMenu {
-                Button("Dán & mở", systemImage: "doc.on.clipboard") {
-                    if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
-                        navigateActiveTab(to: pasted)
-                    }
-                }
-                if !activeTabIsHome {
-                    Button("Bật PiP", systemImage: "pip.enter") {
-                        if let activeID = store.activeTabID {
-                            webPool.triggerPiP(for: activeID)
-                        }
-                    }
-                    Button("Copy link sạch", systemImage: "link") {
-                        let live = currentLiveURL()
-                        UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(live)
-                        showQuickNotice("Đã copy link sạch")
-                    }
-                    Button("Thêm vào nhóm", systemImage: "folder.badge.plus") {
-                        if let tab = store.activeTab {
-                            groupPickerTabID = tab.id
-                        }
-                    }
-                    if store.containsBookmark(urlString: currentLiveURL()) {
-                        Button("Xóa dấu trang", systemImage: "star.slash") {
-                            let norm = URLNormalizer.normalize(currentLiveURL())
-                            if let item = store.bookmarks.first(where: { URLNormalizer.normalize($0.urlString) == norm }) {
-                                store.removeBookmark(item.id)
-                                showQuickNotice("Đã xóa khỏi dấu trang")
-                            }
-                        }
-                    } else {
-                        Button("Thêm dấu trang", systemImage: "star") {
-                            let live = currentLiveURL()
-                            let title = store.activeTab?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                            let fallback = store.activeTab?.domain ?? live
-                            store.addBookmark(title: (title.isEmpty || title == "Đang tải…") ? fallback : title, urlString: live)
-                            showQuickNotice("Đã thêm dấu trang")
-                        }
-                    }
-                    Button("Đóng", systemImage: "xmark.circle", role: .destructive) {
-                        if let tab = store.activeTab {
-                            closeConfirmation = store.requestTabClose(tab.id)
-                        }
-                    }
-                    Button("Đóng & Đã check", systemImage: "checkmark.circle") {
-                        if let tab = store.activeTab {
-                            let live = webController.activeTabID == tab.id ? currentLiveURL() : tab.urlString
-                            closeConfirmation = store.requestTabClose(tab.id, checkedURL: live)
-                        }
-                    }
-                }
-            }
+            .modifier(ToolbarURLContextMenu(videoAvailability: webPool.videoAvailability) { urlActions })
 
             // Nút Tabs vuông dùng UIKit Tap+LongPress (cố định khung 34x36 để không nhô khi bật phím)
             TapAndLongPressButton(
                 appearance: ToolbarAppearance.tabs(count: tabCount, duplicates: hasDuplicates),
                 label: "Tab (\(tabCount))",
                 onTap: {
+                    guard !personalTools.isPresented else { return }
                     URLTextField.dismissKeyboard()
-                    showTabs = true
+                    openTabsSheet()
                 },
-                onLongPress: {
-                    guard !activeTabIsHome, let current = store.activeTab else { return }
-                    URLTextField.dismissKeyboard()
+                longPressLabel: "Trang chủ",
+                onLongPress: activeTabIsHome ? nil : {
+                    guard !activeTabIsHome, store.presentedTabID == tabID, webController.selectionEpoch == selectionID,
+                          !personalTools.isPresented else { return }
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    store.openNewTab(
-                        urlString: URLNormalizer.homeURL,
-                        title: "Trang chủ",
-                        activate: true,
-                        isHomeFromHold: true,
-                        prevTabID: current.id
-                    )
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
-                        focusHomeSearch = true
-                    }
+                    presentHome(.newTab, focusSearch: true)
                 }
             ) {
                 ZStack(alignment: .topTrailing) {
                     Text("\(tabCount)")
                         .font(.caption.bold())
-                        .frame(width: 28, height: 28)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.65)
+                        .padding(.horizontal, 3)
+                        .frame(width: tabCount > 999 ? 38 : 28, height: 28)
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary, lineWidth: 1.5))
                     if hasDuplicates {
                         Circle()
@@ -968,14 +1055,19 @@ struct ContentView: View {
             }
             .frame(width: 44, height: 44)
 
-            Button {
-                showSettings = true
-            } label: {
+            TapAndLongPressButton(
+                appearance: ToolbarAppearance.menu,
+                label: "Cài đặt",
+                onTap: openSettings,
+                longPressLabel: "Công cụ cá nhân",
+                onLongPress: openPersonalTools
+            ) {
                 Image(systemName: "ellipsis.circle")
                     .font(.system(size: 18))
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
+            .frame(width: 44, height: 44)
         }
         .frame(height: 52)
         .padding(.horizontal, 10)
@@ -983,6 +1075,39 @@ struct ContentView: View {
     }
 }
 
+
+private struct ToolbarURLContextMenu<MenuItems: View>: ViewModifier {
+    @ObservedObject var videoAvailability: ToolbarVideoAvailability
+    @ViewBuilder var menuItems: () -> MenuItems
+
+    func body(content: Content) -> some View {
+        content.contextMenu { menuItems() }
+    }
+}
+
+// Only the alert host observes this local presentation state.
+private final class PersonalToolsPresentation: ObservableObject {
+    @Published var isPresented = false
+
+    func show() {
+        if !isPresented { isPresented = true }
+    }
+}
+
+private struct PersonalToolsNotice: View {
+    @ObservedObject var presentation: PersonalToolsPresentation
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .alert("Công cụ cá nhân", isPresented: $presentation.isPresented) {
+                Button("Xong", role: .cancel) {}
+            } message: {
+                Text("Chưa có công cụ mới trong phiên bản này.")
+            }
+    }
+}
 
 private struct PageProgressBar: View {
     @ObservedObject var progress: LoadProgressState

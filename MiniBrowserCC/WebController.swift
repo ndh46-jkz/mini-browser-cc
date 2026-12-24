@@ -55,6 +55,7 @@ final class WebController: ObservableObject {
     weak var poolRef: WebViewPool?
     private(set) var activeTabID: UUID?
     private var selection = CallbackEpoch()
+    var selectionEpoch: UUID { selection.value }
     private var navigation = CallbackEpoch()
     private var stall = CallbackEpoch()
     var isSelected: ((UUID) -> Bool)?
@@ -98,6 +99,7 @@ final class WebController: ObservableObject {
     @Published var redirectChain: [String] = []
     var lastNavStartAt: Date? = nil
     var onStatusToast: ((String, Bool) -> Void)?
+    var onAuthPopupClosed: ((WKWebView) -> Void)?
     var onAuthPopup: ((WKWebView?) -> Void)?
     private var lastDiagnoseAt: [String: Date] = [:]
     private var stallWorkItem: DispatchWorkItem? = nil
@@ -235,16 +237,6 @@ final class WebController: ObservableObject {
         }
     }
 
-    func applyAdBlock(mode: AdBlockMode) {
-        guard let wv = webView else { return }
-        if currentMode != mode {
-            currentMode = mode
-        }
-        AdBlockManager.shared.apply(mode: mode, to: wv.configuration.userContentController) { [weak wv] in
-            wv?.reload()
-        }
-    }
-
     func scanMedia(blockedPatterns: [String] = []) {
         let js = """
         (() => {
@@ -260,7 +252,9 @@ final class WebController: ObservableObject {
         let epoch = selection.value
         let page = navigation.value
         let url = webView.url
+        let timing = Diagnostics.shared.begin()
         webView.evaluateJavaScript(js) { [weak self, weak webView] result, _ in
+            defer { Diagnostics.shared.end(.mediaScan, timing) }
             if let list = result as? [String] {
                 let lowerPatterns = blockedPatterns.map { $0.lowercased() }.filter { !$0.isEmpty }
                 let filtered = lowerPatterns.isEmpty ? list : list.filter { url in

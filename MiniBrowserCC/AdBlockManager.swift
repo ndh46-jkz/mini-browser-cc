@@ -1,14 +1,21 @@
 import Foundation
+import CryptoKit
 import WebKit
 
 final class AdBlockManager {
     static let shared = AdBlockManager()
     private init() {}
 
-    /// Cache trên RAM để đổi/mở tab mới dùng ngay (0ms), không đọc lại & compile lại file JSON lớn.
+    private final class ApplyState: NSObject {
+        var request = UUID()
+        var installed: [WKContentRuleList] = []
+    }
+
+    // Main-queue state. Controllers are weak keys so eviction releases their request state.
+    private let states = NSMapTable<WKUserContentController, ApplyState>.weakToStrongObjects()
     private var memoryCache: [String: WKContentRuleList] = [:]
-    private let cacheVersion = "v023"
-    private var applyTokens: [ObjectIdentifier: Int] = [:]
+    private var pending: [String: [(WKContentRuleList?) -> Void]] = [:]
+    private let resourceQueue = DispatchQueue(label: "minicc.adblock.resources", qos: .userInitiated)
 
     func fileNames(for mode: AdBlockMode) -> [String] {
         switch mode {
@@ -19,77 +26,87 @@ final class AdBlockManager {
         }
     }
 
-    func apply(mode: AdBlockMode, to controller: WKUserContentController, completion: @escaping () -> Void) {
-        DispatchQueue.main.async {
-            let key = ObjectIdentifier(controller)
-            let token = (self.applyTokens[key] ?? 0) + 1
-            self.applyTokens[key] = token
-
+    func apply(mode: AdBlockMode, to controller: WKUserContentController, metric: Diagnostics.Timing?, completion: @escaping (Bool) -> Void) {
+        DispatchQueue.main.async { [weak controller] in
+            guard let controller else { return }
+            let state = self.states.object(forKey: controller) ?? ApplyState()
+            self.states.setObject(state, forKey: controller)
+            let request = UUID()
+            state.request = request
             let files = self.fileNames(for: mode)
-            guard !files.isEmpty else {
-                controller.removeAllContentRuleLists()
-                completion()
+            let group = DispatchGroup()
+            var loaded = [WKContentRuleList?](repeating: nil, count: files.count)
+            for (index, name) in files.enumerated() {
+                group.enter()
+                self.load(name, metric: metric) { list in
+                    loaded[index] = list
+                    group.leave()
+                }
+            }
+            group.notify(queue: .main) { [weak controller] in
+                guard let controller, state.request == request else { return }
+                let ordered = loaded.compactMap { $0 }
+                // On failure keep the last complete set. A new controller retains the
+                // existing fallback of applying any rules that were available.
+                if ordered.count == files.count || state.installed.isEmpty {
+                    let attachment = Diagnostics.shared.begin(in: metric)
+                    defer { Diagnostics.shared.end(.adBlockAttach, attachment) }
+                    controller.removeAllContentRuleLists()
+                    for list in ordered { controller.add(list) }
+                    state.installed = ordered
+                }
+                completion(ordered.count == files.count)
+            }
+        }
+    }
+
+    private func load(_ name: String, metric: Diagnostics.Timing?, completion: @escaping (WKContentRuleList?) -> Void) {
+        if let cached = memoryCache[name] {
+            Diagnostics.shared.count(.adBlockCacheHit)
+            completion(cached)
+            return
+        }
+        Diagnostics.shared.count(.adBlockCacheMiss)
+        if pending[name] != nil { pending[name]?.append(completion); return }
+        pending[name] = [completion]
+        resourceQueue.async {
+            guard let url = Bundle.main.url(forResource: name, withExtension: "txt"),
+                  let data = try? Data(contentsOf: url), let json = String(data: data, encoding: .utf8) else {
+                self.finish(name, list: nil)
                 return
             }
-
-            let group = DispatchGroup()
-            var loaded: [(Int, WKContentRuleList)] = []
-            let lock = NSLock()
-
-            for (index, name) in files.enumerated() {
-                let identifier = "cc_adblock_\(self.cacheVersion)_\(name)"
-                if let cached = self.memoryCache[identifier] {
-                    lock.lock()
-                    loaded.append((index, cached))
-                    lock.unlock()
-                    continue
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let identifier = "cc_adblock_v1_\(name)_\(digest)"
+            DispatchQueue.main.async {
+                let defaultStore: WKContentRuleListStore? = WKContentRuleListStore.default()
+                guard let store = defaultStore else {
+                    self.finish(name, list: nil)
+                    return
                 }
-
-                group.enter()
-                WKContentRuleListStore.default().lookUpContentRuleList(forIdentifier: identifier) { [weak self] existing, _ in
-                    if let existing = existing {
-                        DispatchQueue.main.async {
-                            self?.memoryCache[identifier] = existing
+                let lookup = Diagnostics.shared.begin(in: metric)
+                store.lookUpContentRuleList(forIdentifier: identifier) { list, _ in
+                    Diagnostics.shared.end(.adBlockLookup, lookup)
+                    if let list {
+                        self.finish(name, list: list)
+                    } else {
+                        let compile = Diagnostics.shared.begin(in: metric)
+                        store.compileContentRuleList(forIdentifier: identifier, encodedContentRuleList: json) { list, _ in
+                            Diagnostics.shared.end(.adBlockCompile, compile)
+                            self.finish(name, list: list)
                         }
-                        lock.lock()
-                        loaded.append((index, existing))
-                        lock.unlock()
-                        group.leave()
-                        return
-                    }
-
-                    guard let url = Bundle.main.url(forResource: name, withExtension: "txt"),
-                          let json = try? String(contentsOf: url, encoding: .utf8) else {
-                        group.leave()
-                        return
-                    }
-
-                    WKContentRuleListStore.default().compileContentRuleList(
-                        forIdentifier: identifier,
-                        encodedContentRuleList: json
-                    ) { [weak self] ruleList, _ in
-                        if let ruleList = ruleList {
-                            DispatchQueue.main.async {
-                                self?.memoryCache[identifier] = ruleList
-                            }
-                            lock.lock()
-                            loaded.append((index, ruleList))
-                            lock.unlock()
-                        }
-                        group.leave()
                     }
                 }
+                if store == nil { self.finish(name, list: nil) }
             }
+        }
+    }
 
-            group.notify(queue: .main) {
-                guard self.applyTokens[key] == token else { return }
-                controller.removeAllContentRuleLists()
-                let ordered = loaded.sorted { $0.0 < $1.0 }.map { $0.1 }
-                for ruleList in ordered {
-                    controller.add(ruleList)
-                }
-                completion()
-            }
+    private func finish(_ name: String, list: WKContentRuleList?) {
+        DispatchQueue.main.async {
+            if let list { self.memoryCache[name] = list }
+            else { NSLog("MiniCC AdBlock could not load rule resource %@", name) }
+            let completions = self.pending.removeValue(forKey: name) ?? []
+            for completion in completions { completion(list) }
         }
     }
 }

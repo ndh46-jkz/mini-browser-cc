@@ -94,8 +94,15 @@ jobs:
 
       - name: Test browser state
         run: |
-          swiftc -O MiniBrowserCC/Models.swift Tests/StateRegression.swift -o "$RUNNER_TEMP/state-tests"
+          swiftc -O MiniBrowserCC/Diagnostics.swift MiniBrowserCC/Models.swift Tests/StateRegression.swift -o "$RUNNER_TEMP/state-tests"
           "$RUNNER_TEMP/state-tests" "$RUNNER_TEMP/state.json"
+
+      - name: Test diagnostics bounds and WebView scripts
+        run: |
+          swiftc -O MiniBrowserCC/Diagnostics.swift Tests/DiagnosticsRegression.swift -o "$RUNNER_TEMP/diagnostics-tests"
+          "$RUNNER_TEMP/diagnostics-tests"
+          node Tests/MediaScriptRegression.js
+          node Tests/ImageGestureRegression.js
 
       - name: Check out v0.3.5 for rollback test
         uses: actions/checkout@v5

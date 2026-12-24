@@ -4,10 +4,11 @@ import WebKit
 
 final class PiPMessageHandler: NSObject, WKScriptMessageHandler {
     static let handlerName = "miniccPiP"
+    static let world = WKContentWorld.world(name: "MiniCC.Media")
     let tabID: UUID
     weak var pool: WebViewPool?
     weak var store: BrowserStore?
-    weak var webView: WKWebView?
+    private var pendingOwners: [PiPSource: UInt64] = [:]
 
     private static let diagMessages: [String: String] = [
         "no_video": "Không tìm thấy video trong khung này",
@@ -23,16 +24,18 @@ final class PiPMessageHandler: NSObject, WKScriptMessageHandler {
         self.store = store
     }
 
+    static func preferences(_ store: BrowserStore) -> String {
+        "window.__miniccAutoPiP = \(store.autoPiPOnFullscreen); window.__miniccPiPSpeed2x = \(store.pipSpeed2x);"
+    }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let view = message.webView, let pool, pool.mountedWebView(for: tabID) === view,
               let body = message.body as? [String: Any],
               let type = body["type"] as? String else { return }
         switch type {
         case "queryState":
-            let enabled = store?.autoPiPOnFullscreen ?? false
-            let speed2x = store?.pipSpeed2x ?? false
-            let js = "window.__miniccAutoPiP = \(enabled ? "true" : "false"); window.__miniccPiPSpeed2x = \(speed2x ? "true" : "false");"
-            message.webView?.evaluateJavaScript(js, in: message.frameInfo, in: .page, completionHandler: nil)
+            guard let store else { return }
+            view.evaluateJavaScript(Self.preferences(store), in: message.frameInfo, in: Self.world, completionHandler: nil)
         case "frameReady":
             if let hasVideo = body["hasVideo"] as? Bool, hasVideo {
                 let reason = (body["reason"] as? String) ?? "scan"
@@ -40,10 +43,28 @@ final class PiPMessageHandler: NSObject, WKScriptMessageHandler {
                 pool.recordVideoFrame(message.frameInfo, for: tabID, reason: safeReason)
             }
         case "pipState":
-            let active = (body["active"] as? Bool) ?? false
-            pool.setPiPActive(active, for: tabID)
-        case "log":
-            break
+            guard let active = body["active"] as? Bool,
+                  let document = body["documentToken"] as? String, !document.isEmpty,
+                  let video = body["videoToken"] as? Int, video > 0 else { return }
+            let source = PiPSource(tabID: tabID, document: document, video: video)
+            if active {
+                let request = pool.beginPiPVerification()
+                let epoch = pool.navigationEpoch(for: tabID)
+                pendingOwners[source] = request
+                let timing = Diagnostics.shared.begin()
+                view.evaluateJavaScript("window.__miniccPiPOwner?.() || ''", in: message.frameInfo, in: Self.world) { [weak self, weak view, weak pool] result in
+                    defer { Diagnostics.shared.end(.pipVerification, timing) }
+                    guard let self, self.pendingOwners[source] == request else { return }
+                    self.pendingOwners.removeValue(forKey: source)
+                    guard let view, let pool, pool.mountedWebView(for: source.tabID) === view,
+                          pool.navigationEpoch(for: source.tabID) == epoch,
+                          case .success(let value) = result, (value as? String) == "\(source.document):\(source.video)" else { return }
+                    pool.acceptPiPOwner(source, request: request)
+                }
+            } else {
+                pendingOwners.removeValue(forKey: source)
+                pool.leavePiP(source)
+            }
         case "videoNet":
             let playing = (body["playing"] as? Bool) ?? false
             let waiting = (body["waiting"] as? Bool) ?? false
