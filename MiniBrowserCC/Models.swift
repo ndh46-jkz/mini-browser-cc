@@ -21,6 +21,7 @@
 // - v0.2.16 (Local Blacklist & Block-Domain Toggle): Add optional `showBlockDomainMenu: Bool?`, `blockedAdDomains: [String]?`, and `blockedMediaPatterns: [String]?` (strictly local, default OFF / empty).
 
 import Foundation
+import CoreFoundation
 import SwiftUI
 import CryptoKit
 
@@ -109,15 +110,84 @@ enum ImageSearchEngine: String, CaseIterable, Identifiable {
     }
 }
 
+struct BookmarkFolder: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var name: String
+    var parentID: UUID? = nil
+    var sortOrder: Int? = nil
+
+    var shortLabel: String {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !clean.isEmpty { return String(clean.prefix(2)).uppercased() }
+        return "TM"
+    }
+}
+
 struct BookmarkItem: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
     var title: String
     var urlString: String
+    var folderID: UUID? = nil
+    var sortOrder: Int? = nil
 
     var shortLabel: String {
         let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if !clean.isEmpty { return String(clean.prefix(2)).uppercased() }
         return "•"
+    }
+}
+
+private struct BookmarkTreeIndex {
+    let foldersByID: [UUID: BookmarkFolder]
+    let childFoldersByParent: [UUID?: [BookmarkFolder]]
+    let bookmarksByParent: [UUID?: [BookmarkItem]]
+
+    static func build(folders: [BookmarkFolder], bookmarks: [BookmarkItem]) -> BookmarkTreeIndex {
+        var byID: [UUID: BookmarkFolder] = [:]
+        byID.reserveCapacity(folders.count)
+        var uniqueFolders: [BookmarkFolder] = []
+        uniqueFolders.reserveCapacity(folders.count)
+        for folder in folders where byID[folder.id] == nil {
+            byID[folder.id] = folder
+            uniqueFolders.append(folder)
+        }
+        // Use per-sibling local offsets (0, 1, 2, ...) so physical deletions or edits
+        // in unrelated folders can never alter tie-breaking or nil fallbacks here.
+        var foldersByParent: [UUID?: [(localOffset: Int, value: BookmarkFolder)]] = [:]
+        for folder in uniqueFolders {
+            let parent = folder.parentID.flatMap { byID[$0] != nil ? $0 : nil }
+            let localOffset = foldersByParent[parent]?.count ?? 0
+            foldersByParent[parent, default: []].append((localOffset, folder))
+        }
+        let sortedFoldersByParent = foldersByParent.mapValues { entries in
+            entries.sorted { a, b in
+                let oa = a.value.sortOrder ?? a.localOffset
+                let ob = b.value.sortOrder ?? b.localOffset
+                if oa != ob { return oa < ob }
+                return a.localOffset < b.localOffset
+            }.map(\.value)
+        }
+
+        var bookmarksByParent: [UUID?: [(localOffset: Int, value: BookmarkItem)]] = [:]
+        for item in bookmarks {
+            let parent = item.folderID.flatMap { byID[$0] != nil ? $0 : nil }
+            let localOffset = bookmarksByParent[parent]?.count ?? 0
+            bookmarksByParent[parent, default: []].append((localOffset, item))
+        }
+        let sortedBookmarksByParent = bookmarksByParent.mapValues { entries in
+            entries.sorted { a, b in
+                let oa = a.value.sortOrder ?? a.localOffset
+                let ob = b.value.sortOrder ?? b.localOffset
+                if oa != ob { return oa < ob }
+                return a.localOffset < b.localOffset
+            }.map(\.value)
+        }
+
+        return BookmarkTreeIndex(
+            foldersByID: byID,
+            childFoldersByParent: sortedFoldersByParent,
+            bookmarksByParent: sortedBookmarksByParent
+        )
     }
 }
 
@@ -991,7 +1061,31 @@ final class BrowserStore: ObservableObject {
     }
 
     @Published var checkedEntries: [CheckedEntry] = [] { didSet { if oldValue != checkedEntries { markStateDirty() } } }
-    @Published var bookmarks: [BookmarkItem] = [] { didSet { if oldValue != bookmarks { markStateDirty() } } }
+    private var cachedBookmarkIndex: BookmarkTreeIndex?
+    private func invalidateBookmarkIndex() { cachedBookmarkIndex = nil }
+    private func bookmarkIndex() -> BookmarkTreeIndex {
+        if let cached = cachedBookmarkIndex { return cached }
+        let built = BookmarkTreeIndex.build(folders: bookmarkFolders, bookmarks: bookmarks)
+        cachedBookmarkIndex = built
+        return built
+    }
+
+    @Published var bookmarkFolders: [BookmarkFolder] = [] {
+        didSet {
+            if oldValue != bookmarkFolders {
+                invalidateBookmarkIndex()
+                markStateDirty()
+            }
+        }
+    }
+    @Published var bookmarks: [BookmarkItem] = [] {
+        didSet {
+            if oldValue != bookmarks {
+                invalidateBookmarkIndex()
+                markStateDirty()
+            }
+        }
+    }
     @Published private(set) var tagCatalog: [TabTag] = []
     @Published var showTabMetadataIndicators = true {
         didSet {
@@ -2203,28 +2297,337 @@ final class BrowserStore: ObservableObject {
         activeSeenToast = nil
     }
 
+    /// Deduplicates folder IDs, breaks self/cycle parent references, and lifts orphaned
+    /// bookmarks to root so corrupted folder metadata can never drop or nil user bookmarks.
+    static func sanitizeBookmarkTree(folders: [BookmarkFolder], bookmarks: [BookmarkItem]) -> ([BookmarkFolder], [BookmarkItem]) {
+        var uniqueFolders: [BookmarkFolder] = []
+        var seen = Set<UUID>()
+        for folder in folders where seen.insert(folder.id).inserted {
+            uniqueFolders.append(folder)
+        }
+        var validIDs = Set(uniqueFolders.map(\.id))
+        var parentByID: [UUID: UUID?] = [:]
+        for idx in uniqueFolders.indices {
+            let id = uniqueFolders[idx].id
+            let rawParent = uniqueFolders[idx].parentID
+            let cleanParent = (rawParent != nil && rawParent != id && validIDs.contains(rawParent!)) ? rawParent : nil
+            uniqueFolders[idx].parentID = cleanParent
+            parentByID[id] = cleanParent
+        }
+        for idx in uniqueFolders.indices {
+            var visited = Set<UUID>([uniqueFolders[idx].id])
+            var cursor = parentByID[uniqueFolders[idx].id] ?? nil
+            while let current = cursor {
+                if !visited.insert(current).inserted {
+                    uniqueFolders[idx].parentID = nil
+                    parentByID[uniqueFolders[idx].id] = nil
+                    break
+                }
+                cursor = parentByID[current] ?? nil
+            }
+        }
+        var cleanBookmarks = bookmarks
+        for idx in cleanBookmarks.indices {
+            if let fid = cleanBookmarks[idx].folderID, !validIDs.contains(fid) {
+                cleanBookmarks[idx].folderID = nil
+            }
+        }
+        return (uniqueFolders, cleanBookmarks)
+    }
+
+    /// Assigns bounded sequential ranks (0, 1, 2, ...) to only the specified sibling IDs.
+    private static func assignSequentialRanks(_ orderedIDs: [UUID], into items: inout [BookmarkItem]) {
+        var rankByID: [UUID: Int] = [:]
+        rankByID.reserveCapacity(orderedIDs.count)
+        for (rank, id) in orderedIDs.enumerated() {
+            rankByID[id] = rank
+        }
+        for idx in items.indices {
+            if let rank = rankByID[items[idx].id] {
+                items[idx].sortOrder = rank
+            }
+        }
+    }
+
+    private static func assignSequentialRanks(_ orderedIDs: [UUID], into folders: inout [BookmarkFolder]) {
+        var rankByID: [UUID: Int] = [:]
+        rankByID.reserveCapacity(orderedIDs.count)
+        for (rank, id) in orderedIDs.enumerated() {
+            rankByID[id] = rank
+        }
+        for idx in folders.indices {
+            if let rank = rankByID[folders[idx].id] {
+                folders[idx].sortOrder = rank
+            }
+        }
+    }
+
+    func bookmarkFolder(withID id: UUID) -> BookmarkFolder? {
+        bookmarkIndex().foldersByID[id]
+    }
+
+    func bookmarkFolders(in parentID: UUID?) -> [BookmarkFolder] {
+        bookmarkIndex().childFoldersByParent[parentID] ?? []
+    }
+
+    func bookmarks(in folderID: UUID?) -> [BookmarkItem] {
+        bookmarkIndex().bookmarksByParent[folderID] ?? []
+    }
+
+    func isBookmarkFolderEmpty(_ folderID: UUID) -> Bool {
+        let idx = bookmarkIndex()
+        return (idx.childFoldersByParent[folderID]?.isEmpty ?? true)
+            && (idx.bookmarksByParent[folderID]?.isEmpty ?? true)
+    }
+
+    func bookmarkFolderChildCount(_ folderID: UUID) -> Int {
+        let idx = bookmarkIndex()
+        return (idx.childFoldersByParent[folderID]?.count ?? 0)
+            + (idx.bookmarksByParent[folderID]?.count ?? 0)
+    }
+
+    func bookmarkFolderPath(to id: UUID?) -> [BookmarkFolder] {
+        guard let startID = id else { return [] }
+        let idx = bookmarkIndex()
+        var path: [BookmarkFolder] = []
+        var visited = Set<UUID>()
+        var cursor: UUID? = startID
+        while let currentID = cursor, visited.insert(currentID).inserted,
+              let folder = idx.foldersByID[currentID] {
+            path.append(folder)
+            cursor = folder.parentID
+        }
+        return path.reversed()
+    }
+
+    func bookmarkFolderPathLabel(for id: UUID) -> String {
+        bookmarkFolderPath(to: id).map(\.name).joined(separator: " / ")
+    }
+
+    func isBookmarkFolder(_ candidateID: UUID, descendantOf ancestorID: UUID) -> Bool {
+        let idx = bookmarkIndex()
+        var visited = Set<UUID>()
+        var cursor = idx.foldersByID[candidateID]?.parentID
+        while let current = cursor, visited.insert(current).inserted {
+            if current == ancestorID { return true }
+            cursor = idx.foldersByID[current]?.parentID
+        }
+        return false
+    }
+
+    func movableBookmarkFolderTargets(excluding excludedFolderID: UUID?) -> [BookmarkFolder] {
+        bookmarkFolders.filter { folder in
+            guard let excludedFolderID else { return true }
+            return folder.id != excludedFolderID && !isBookmarkFolder(folder.id, descendantOf: excludedFolderID)
+        }
+    }
+
+    func searchBookmarks(query: String) -> (folders: [BookmarkFolder], bookmarks: [BookmarkItem]) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return ([], []) }
+        let matchedFolders = bookmarkFolders.filter { $0.name.lowercased().contains(trimmed) }
+        let matchedBookmarks = bookmarks.filter {
+            $0.title.lowercased().contains(trimmed) || $0.urlString.lowercased().contains(trimmed)
+        }
+        return (matchedFolders, matchedBookmarks)
+    }
+
     func containsBookmark(urlString: String) -> Bool {
         let key = URLNormalizer.normalize(urlString)
         return bookmarks.contains { URLNormalizer.normalize($0.urlString) == key }
     }
 
-    func addBookmark(title: String, urlString: String) {
+    @discardableResult
+    func addBookmark(title: String, urlString: String, folderID: UUID? = nil) -> Bool {
         let coerced = URLNormalizer.coerceInputToURL(urlString, engine: searchEngine)
-        guard coerced != URLNormalizer.homeURL else { return }
+        guard coerced != URLNormalizer.homeURL else { return false }
+        if let folderID, bookmarkFolder(withID: folderID) == nil { return false }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        bookmarks.append(BookmarkItem(title: cleanTitle.isEmpty ? coerced : cleanTitle, urlString: coerced))
+        let currentSiblings = bookmarkIndex().bookmarksByParent[folderID] ?? []
+        let newItem = BookmarkItem(
+            title: cleanTitle.isEmpty ? coerced : cleanTitle,
+            urlString: coerced,
+            folderID: folderID,
+            sortOrder: nil
+        )
+        var updated = bookmarks
+        updated.append(newItem)
+        // Preserve pure-legacy nil root orders until an explicit rank exists in this sibling group.
+        if folderID != nil || currentSiblings.contains(where: { $0.sortOrder != nil }) {
+            let orderedIDs = currentSiblings.map(\.id) + [newItem.id]
+            Self.assignSequentialRanks(orderedIDs, into: &updated)
+        }
+        bookmarks = updated
+        return true
     }
 
-    func updateBookmark(_ item: BookmarkItem, title: String, urlString: String) {
-        guard let idx = bookmarks.firstIndex(where: { $0.id == item.id }) else { return }
+    @discardableResult
+    func updateBookmark(_ item: BookmarkItem, title: String, urlString: String) -> Bool {
+        guard let idx = bookmarks.firstIndex(where: { $0.id == item.id }) else { return false }
         let coerced = URLNormalizer.coerceInputToURL(urlString, engine: searchEngine)
-        guard coerced.lowercased() != URLNormalizer.homeURL else { return }
-        bookmarks[idx].title = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        bookmarks[idx].urlString = coerced
+        guard coerced.lowercased() != URLNormalizer.homeURL else { return false }
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if bookmarks[idx].title == cleanTitle && bookmarks[idx].urlString == coerced { return true }
+        var updated = bookmarks
+        updated[idx].title = cleanTitle
+        updated[idx].urlString = coerced
+        bookmarks = updated
+        return true
     }
 
     func removeBookmark(_ id: UUID) {
-        bookmarks.removeAll { $0.id == id }
+        guard let target = bookmarks.first(where: { $0.id == id }) else { return }
+        let tree = bookmarkIndex()
+        let parentID = target.folderID.flatMap { tree.foldersByID[$0] != nil ? $0 : nil }
+        let currentSiblings = tree.bookmarksByParent[parentID] ?? []
+        let remaining = currentSiblings.filter { $0.id != id }
+        let hasMixedOrder = remaining.contains(where: { $0.sortOrder != nil })
+            && remaining.contains(where: { $0.sortOrder == nil })
+        var updated = bookmarks
+        updated.removeAll { $0.id == id }
+        if hasMixedOrder {
+            Self.assignSequentialRanks(remaining.map(\.id), into: &updated)
+        }
+        bookmarks = updated
+    }
+
+    @discardableResult
+    func moveBookmark(_ bookmarkID: UUID, to folderID: UUID?) -> Bool {
+        let tree = bookmarkIndex()
+        guard let idx = bookmarks.firstIndex(where: { $0.id == bookmarkID }) else { return false }
+        if let folderID, tree.foldersByID[folderID] == nil { return false }
+        let oldFolderID = bookmarks[idx].folderID
+        if oldFolderID == folderID { return true } // No-op: zero write
+        // Compute destination visible order BEFORE mutating folderID, then assign bounded sequential ranks.
+        let destIDs = (tree.bookmarksByParent[folderID] ?? []).map(\.id).filter { $0 != bookmarkID } + [bookmarkID]
+        let sourceIDs = (tree.bookmarksByParent[oldFolderID] ?? []).map(\.id).filter { $0 != bookmarkID }
+        var updated = bookmarks
+        updated[idx].folderID = folderID
+        Self.assignSequentialRanks(destIDs, into: &updated)
+        Self.assignSequentialRanks(sourceIDs, into: &updated)
+        bookmarks = updated
+        return true
+    }
+
+    @discardableResult
+    func reorderBookmark(_ bookmarkID: UUID, by offset: Int) -> Bool {
+        guard offset != 0, let current = bookmarks.first(where: { $0.id == bookmarkID }) else { return false }
+        var siblingIDs = (bookmarkIndex().bookmarksByParent[current.folderID] ?? []).map(\.id)
+        guard let fromIdx = siblingIDs.firstIndex(of: bookmarkID) else { return false }
+        let (toIdx, overflow) = fromIdx.addingReportingOverflow(offset)
+        guard !overflow, toIdx >= 0, toIdx < siblingIDs.count else { return false }
+        siblingIDs.swapAt(fromIdx, toIdx)
+        var updated = bookmarks
+        Self.assignSequentialRanks(siblingIDs, into: &updated)
+        if updated != bookmarks { bookmarks = updated }
+        return true
+    }
+
+    @discardableResult
+    func addBookmarkFolder(name: String, parentID: UUID? = nil) -> BookmarkFolder? {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else { return nil }
+        let tree = bookmarkIndex()
+        if let parentID, tree.foldersByID[parentID] == nil { return nil }
+        let currentSiblingIDs = (tree.childFoldersByParent[parentID] ?? []).map(\.id)
+        let folder = BookmarkFolder(name: cleanName, parentID: parentID, sortOrder: nil)
+        var updated = bookmarkFolders
+        updated.append(folder)
+        Self.assignSequentialRanks(currentSiblingIDs + [folder.id], into: &updated)
+        bookmarkFolders = updated
+        return updated.last
+    }
+
+    @discardableResult
+    func renameBookmarkFolder(_ folderID: UUID, to name: String) -> Bool {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty, let idx = bookmarkFolders.firstIndex(where: { $0.id == folderID }) else { return false }
+        if bookmarkFolders[idx].name == cleanName { return true } // No-op: zero write
+        var updated = bookmarkFolders
+        updated[idx].name = cleanName
+        bookmarkFolders = updated
+        return true
+    }
+
+    @discardableResult
+    func moveBookmarkFolder(_ folderID: UUID, to newParentID: UUID?) -> Bool {
+        let tree = bookmarkIndex()
+        guard let idx = bookmarkFolders.firstIndex(where: { $0.id == folderID }) else { return false }
+        if let newParentID {
+            guard newParentID != folderID,
+                  tree.foldersByID[newParentID] != nil,
+                  !isBookmarkFolder(newParentID, descendantOf: folderID) else { return false }
+        }
+        let oldParentID = bookmarkFolders[idx].parentID
+        if oldParentID == newParentID { return true } // No-op: zero write
+        let destIDs = (tree.childFoldersByParent[newParentID] ?? []).map(\.id).filter { $0 != folderID } + [folderID]
+        let sourceIDs = (tree.childFoldersByParent[oldParentID] ?? []).map(\.id).filter { $0 != folderID }
+        var updated = bookmarkFolders
+        updated[idx].parentID = newParentID
+        Self.assignSequentialRanks(destIDs, into: &updated)
+        Self.assignSequentialRanks(sourceIDs, into: &updated)
+        bookmarkFolders = updated
+        return true
+    }
+
+    @discardableResult
+    func reorderBookmarkFolder(_ folderID: UUID, by offset: Int) -> Bool {
+        guard offset != 0, let current = bookmarkFolder(withID: folderID) else { return false }
+        var siblingIDs = (bookmarkIndex().childFoldersByParent[current.parentID] ?? []).map(\.id)
+        guard let fromIdx = siblingIDs.firstIndex(of: folderID) else { return false }
+        let (toIdx, overflow) = fromIdx.addingReportingOverflow(offset)
+        guard !overflow, toIdx >= 0, toIdx < siblingIDs.count else { return false }
+        siblingIDs.swapAt(fromIdx, toIdx)
+        var updated = bookmarkFolders
+        Self.assignSequentialRanks(siblingIDs, into: &updated)
+        if updated != bookmarkFolders { bookmarkFolders = updated }
+        return true
+    }
+
+    /// Safe non-cascading delete: empty folders delete immediately; non-empty folders MUST
+    /// reparent direct child folders & bookmarks in their ACTUAL VISIBLE ORDER to root (nil)
+    /// or a valid non-descendant folder with bounded sequential ranks.
+    @discardableResult
+    func deleteBookmarkFolder(_ folderID: UUID, moveContentsTo destinationID: UUID?) -> Bool {
+        let tree = bookmarkIndex()
+        guard tree.foldersByID[folderID] != nil else { return false }
+        let movingFolderIDs = (tree.childFoldersByParent[folderID] ?? []).map(\.id)
+        let movingBookmarkIDs = (tree.bookmarksByParent[folderID] ?? []).map(\.id)
+        let isEmpty = movingFolderIDs.isEmpty && movingBookmarkIDs.isEmpty
+        if !isEmpty, let destinationID {
+            guard destinationID != folderID,
+                  tree.foldersByID[destinationID] != nil,
+                  !isBookmarkFolder(destinationID, descendantOf: folderID) else { return false }
+        }
+        var updatedFolders = bookmarkFolders
+        var updatedBookmarks = bookmarks
+        if !isEmpty {
+            let destFolderIDs = (tree.childFoldersByParent[destinationID] ?? []).map(\.id).filter { $0 != folderID }
+                + movingFolderIDs
+            let destBookmarkIDs = (tree.bookmarksByParent[destinationID] ?? []).map(\.id)
+                + movingBookmarkIDs
+            let movingFolderSet = Set(movingFolderIDs)
+            for idx in updatedFolders.indices where movingFolderSet.contains(updatedFolders[idx].id) {
+                updatedFolders[idx].parentID = destinationID
+            }
+            Self.assignSequentialRanks(destFolderIDs, into: &updatedFolders)
+            let movingBookmarkSet = Set(movingBookmarkIDs)
+            for idx in updatedBookmarks.indices where movingBookmarkSet.contains(updatedBookmarks[idx].id) {
+                updatedBookmarks[idx].folderID = destinationID
+            }
+            Self.assignSequentialRanks(destBookmarkIDs, into: &updatedBookmarks)
+        }
+        let oldParentID = tree.foldersByID[folderID]?.parentID
+        let remainingSourceFolders = (tree.childFoldersByParent[oldParentID] ?? []).filter { $0.id != folderID }
+        let sourceHasMixedOrder = remainingSourceFolders.contains(where: { $0.sortOrder != nil })
+            && remainingSourceFolders.contains(where: { $0.sortOrder == nil })
+        updatedFolders.removeAll { $0.id == folderID }
+        if sourceHasMixedOrder && (isEmpty || destinationID != oldParentID) {
+            Self.assignSequentialRanks(remainingSourceFolders.map(\.id), into: &updatedFolders)
+        }
+        bookmarkFolders = updatedFolders
+        bookmarks = updatedBookmarks
+        return true
     }
 
     @discardableResult
@@ -2432,6 +2835,7 @@ final class BrowserStore: ObservableObject {
         var adBlockMode: AdBlockMode
         var searchEngine: SearchEngine?
         var bookmarks: [BookmarkItem]?
+        var bookmarkFolders: [BookmarkFolder]?
         var showMediaFloatingButton: Bool?
         var customGroups: [String]?
         var tagCatalog: [TabTag]?
@@ -2458,6 +2862,7 @@ final class BrowserStore: ObservableObject {
             adBlockMode: adBlockMode,
             searchEngine: searchEngine,
             bookmarks: bookmarks,
+            bookmarkFolders: bookmarkFolders.isEmpty ? nil : bookmarkFolders,
             showMediaFloatingButton: showMediaFloatingButton,
             customGroups: nil,
             tagCatalog: tagCatalog,
@@ -2522,10 +2927,109 @@ final class BrowserStore: ObservableObject {
         }
     }
 
+    private static func isValidJSONInt(_ value: Any) -> Bool {
+        guard let num = value as? NSNumber,
+              CFGetTypeID(num) != CFBooleanGetTypeID() else { return false }
+        let objCType = String(cString: num.objCType)
+        switch objCType {
+        case "c", "i", "s", "l", "q":
+            return true
+        case "C", "I", "S", "L", "Q":
+            return num.uint64Value <= UInt64(Int.max)
+        case "f", "d":
+            let d = num.doubleValue
+            return d.isFinite && d.rounded() == d && d >= Double(Int.min) && d < 9223372036854775808.0
+        default:
+            return false
+        }
+    }
+
     private static func decode(_ data: Data) throws -> Snapshot {
-        let snap = try JSONDecoder().decode(Snapshot.self, from: data)
+        try decodeWithBookmarkRepair(data).snapshot
+    }
+
+    private static func decodeWithBookmarkRepair(_ data: Data) throws -> (snapshot: Snapshot, repairedBookmarkMetadata: Bool) {
+        // First try strict decoding of the entire snapshot so clean files pay zero overhead.
+        if let strict = try? JSONDecoder().decode(Snapshot.self, from: data) {
+            try validate(strict)
+            return (strict, false)
+        }
+        // Only when strict decode fails, attempt scoped salvage of NEW optional bookmark folder metadata
+        // while keeping ALL existing fields, tabs, URLs, IDs, and graph validation strictly enforced.
+        guard let rootObj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw StateError.invalid
+        }
+        var sanitized = rootObj
+        var touchedNewMetadata = false
+        if let rawValue = sanitized["bookmarkFolders"], !(rawValue is NSNull) {
+            if let rawFolders = rawValue as? [Any] {
+                var salvaged: [[String: Any]] = []
+                salvaged.reserveCapacity(rawFolders.count)
+                for entry in rawFolders {
+                    guard var dict = entry as? [String: Any],
+                          let idStr = dict["id"] as? String, UUID(uuidString: idStr) != nil,
+                          let name = dict["name"] as? String,
+                          !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        touchedNewMetadata = true
+                        continue
+                    }
+                    if let rawPID = dict["parentID"], !(rawPID is NSNull) {
+                        if let pidStr = rawPID as? String, UUID(uuidString: pidStr) != nil {
+                            // valid UUID
+                        } else {
+                            dict.removeValue(forKey: "parentID")
+                            touchedNewMetadata = true
+                        }
+                    }
+                    if let rawOrd = dict["sortOrder"], !(rawOrd is NSNull) {
+                        if !isValidJSONInt(rawOrd) {
+                            dict.removeValue(forKey: "sortOrder")
+                            touchedNewMetadata = true
+                        }
+                    }
+                    if let json = try? JSONSerialization.data(withJSONObject: dict),
+                       (try? JSONDecoder().decode(BookmarkFolder.self, from: json)) != nil {
+                        salvaged.append(dict)
+                    } else {
+                        touchedNewMetadata = true
+                    }
+                }
+                sanitized["bookmarkFolders"] = salvaged
+            } else {
+                sanitized.removeValue(forKey: "bookmarkFolders")
+                touchedNewMetadata = true
+            }
+        }
+        if var rawBookmarks = sanitized["bookmarks"] as? [[String: Any]] {
+            var changed = false
+            for idx in rawBookmarks.indices {
+                if let rawFID = rawBookmarks[idx]["folderID"], !(rawFID is NSNull) {
+                    if let str = rawFID as? String, UUID(uuidString: str) != nil {
+                        // valid UUID string
+                    } else {
+                        rawBookmarks[idx].removeValue(forKey: "folderID")
+                        changed = true
+                    }
+                }
+                if let rawOrd = rawBookmarks[idx]["sortOrder"], !(rawOrd is NSNull) {
+                    if !isValidJSONInt(rawOrd) {
+                        rawBookmarks[idx].removeValue(forKey: "sortOrder")
+                        changed = true
+                    }
+                }
+            }
+            if changed {
+                sanitized["bookmarks"] = rawBookmarks
+                touchedNewMetadata = true
+            }
+        }
+        guard touchedNewMetadata else {
+            throw StateError.invalid
+        }
+        let repairedData = try JSONSerialization.data(withJSONObject: sanitized)
+        let snap = try JSONDecoder().decode(Snapshot.self, from: repairedData)
         try validate(snap)
-        return snap
+        return (snap, true)
     }
 
     private func migrateTabMetadata(_ snapshot: inout Snapshot, original: Data) throws {
@@ -2594,6 +3098,21 @@ final class BrowserStore: ObservableObject {
             if let data { try data.write(to: staging.appendingPathComponent(url.lastPathComponent), options: .atomic) }
         }
         guard try matches(staging), try readIfPresent(stateURL) == original else { throw StateError.changed }
+        try fm.moveItem(at: staging, to: destination)
+    }
+
+    private func archiveBeforeBookmarkRepair(_ original: Data) throws {
+        let fm = FileManager.default
+        let archive = documents.appendingPathComponent("MiniCC-before-bookmark-repair", isDirectory: true)
+        let destination = fm.fileExists(atPath: archive.path)
+            ? archive.appendingPathExtension(UUID().uuidString) : archive
+        let staging = documents.appendingPathComponent(".bookmark-repair-backup-" + UUID().uuidString)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: staging) }
+        let stagedFile = staging.appendingPathComponent(stateURL.lastPathComponent)
+        try original.write(to: stagedFile, options: .atomic)
+        guard try readIfPresent(stagedFile) == original,
+              try readIfPresent(stateURL) == original else { throw StateError.changed }
         try fm.moveItem(at: staging, to: destination)
     }
 
@@ -2802,8 +3321,34 @@ final class BrowserStore: ObservableObject {
         do {
             var legacySource: Data?
             if let data = try readIfPresent(stateURL) {
-                var loaded = try Self.decode(data)
-                lastValidData = data
+                var (loaded, decodedWithRepair) = try Self.decodeWithBookmarkRepair(data)
+                let rawFoldersCount = loaded.bookmarkFolders?.count ?? 0
+                let (cleanFolders, cleanBookmarks) = Self.sanitizeBookmarkTree(
+                    folders: loaded.bookmarkFolders ?? [],
+                    bookmarks: loaded.bookmarks ?? Self.defaultBookmarks
+                )
+                let bookmarkRepaired = decodedWithRepair
+                    || cleanFolders.count != rawFoldersCount
+                    || (loaded.bookmarkFolders != nil && cleanFolders != loaded.bookmarkFolders!)
+                    || (loaded.bookmarks != nil && cleanBookmarks != loaded.bookmarks!)
+                if bookmarkRepaired {
+                    try archiveBeforeBookmarkRepair(data)
+                    lastValidData = data
+                    loaded.bookmarkFolders = cleanFolders.isEmpty ? nil : cleanFolders
+                    loaded.bookmarks = cleanBookmarks
+                    if loaded.tabMetadataVersion != nil {
+                        let revision = dirtyRevision + 1
+                        let saved = saveQueue.sync {
+                            write(loaded, revision: revision, operation: timing, rotateBackup: false)
+                        }
+                        guard saved else { throw StateError.changed }
+                        dirtyRevision = revision
+                        submittedRevision = revision
+                        acknowledgedRevision = revision
+                    }
+                } else {
+                    lastValidData = data
+                }
                 if loaded.tabMetadataVersion == nil {
                     legacySource = data
                     try migrateTabMetadata(&loaded, original: data)
@@ -2887,7 +3432,12 @@ final class BrowserStore: ObservableObject {
         blockCheckedContent = snap.blockCheckedContent ?? false
         adBlockMode = snap.adBlockMode
         searchEngine = snap.searchEngine ?? .google
-        bookmarks = snap.bookmarks ?? Self.defaultBookmarks
+        let (cleanFolders, cleanBookmarks) = Self.sanitizeBookmarkTree(
+            folders: snap.bookmarkFolders ?? [],
+            bookmarks: snap.bookmarks ?? Self.defaultBookmarks
+        )
+        bookmarkFolders = cleanFolders
+        bookmarks = cleanBookmarks
         showMediaFloatingButton = snap.showMediaFloatingButton ?? false
         showTabMetadataIndicators = snap.showTabMetadataIndicators ?? true
         trackClosedHistory = snap.trackClosedHistory ?? false

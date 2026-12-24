@@ -1591,6 +1591,273 @@ extension StateRegression {
             isPresented: true, isLoading: false, isBlank: false, rulesReady: true, hasRestoredPage: false
         ) == .skip)
 
+        // EA-BM v2 (1.4.4.5 / 1040407): Home bookmark folder tree — exact state filename, visible-order reparent,
+        // bounded ranks (nil/explicit/Int.max/Int.min), scoped tolerant decode with verified backup-before-repair,
+        // path disambiguation, cycle/self/stale rejection, flush/reopen, and 1500-tab scale sanity.
+        let bmLegacyDir = try organizerDirectory(base, "ea-bm-legacy")
+        let bmID1 = UUID()
+        let bmID2 = UUID()
+        let bmLegacyTab = BrowserTab(urlString: "https://example.test/home", title: "Home")
+        let bmLegacyJSON = try JSONSerialization.data(withJSONObject: [
+            "tabMetadataVersion": 1,
+            "tagCatalog": [],
+            "tabs": [["id": bmLegacyTab.id.uuidString, "urlString": bmLegacyTab.urlString, "title": bmLegacyTab.title, "createdAt": 0]],
+            "activeTabID": bmLegacyTab.id.uuidString,
+            "checkedEntries": [],
+            "adBlockMode": AdBlockMode.light.rawValue,
+            "bookmarks": [
+                ["id": bmID1.uuidString, "title": "First", "urlString": "https://example.test/1"],
+                ["id": bmID2.uuidString, "title": "Second", "urlString": "https://example.test/2"]
+            ]
+        ])
+        try bmLegacyJSON.write(to: bmLegacyDir.appendingPathComponent("minibrowser_state.json"))
+        let bmLegacyStore = BrowserStore(documents: bmLegacyDir)
+        precondition(!bmLegacyStore.recoveryRequired)
+        precondition(bmLegacyStore.bookmarkFolders.isEmpty)
+        precondition(bmLegacyStore.bookmarks(in: nil).map(\.id) == [bmID1, bmID2])
+        precondition(bmLegacyStore.bookmarks(in: nil).map(\.urlString) == ["https://example.test/1", "https://example.test/2"])
+        // Adding a root bookmark to a pure-legacy nil-sortOrder root keeps existing nil orders untouched.
+        precondition(bmLegacyStore.addBookmark(title: "Third", urlString: "https://example.test/3", folderID: nil))
+        precondition(bmLegacyStore.bookmarks(in: nil).map(\.title) == ["First", "Second", "Third"])
+        precondition(bmLegacyStore.bookmarks(in: nil).allSatisfy { $0.sortOrder == nil })
+
+        // Scoped tolerant decode on actual persisted minibrowser_state.json: malformed NEW bookmark metadata
+        // salvages valid folder & keeps ALL bookmarks with verified backup archive before committing repair.
+        let bmRepairDir = try organizerDirectory(base, "ea-bm-repair")
+        let bmGoodFolderID = UUID()
+        let bmKeepID = UUID()
+        let bmBadFID = UUID()
+        let bmExtremeID = UUID()
+        let bmRepairTab = BrowserTab(urlString: "https://example.test/repair", title: "Repair")
+        let bmRepairRaw = try JSONSerialization.data(withJSONObject: [
+            "tabMetadataVersion": 1,
+            "tagCatalog": [],
+            "tabs": [["id": bmRepairTab.id.uuidString, "urlString": bmRepairTab.urlString, "title": bmRepairTab.title, "createdAt": 0]],
+            "activeTabID": bmRepairTab.id.uuidString,
+            "checkedEntries": [],
+            "adBlockMode": AdBlockMode.light.rawValue,
+            "bookmarkFolders": [
+                ["id": bmGoodFolderID.uuidString, "name": "Valid", "parentID": "not-a-uuid", "sortOrder": "bad"],
+                ["id": "not-a-uuid", "name": "BrokenID"],
+                ["id": UUID().uuidString, "name": "   "]
+            ],
+            "bookmarks": [
+                ["id": bmKeepID.uuidString, "title": "KeepInValid", "urlString": "https://example.test/keep", "folderID": bmGoodFolderID.uuidString, "sortOrder": true],
+                ["id": bmBadFID.uuidString, "title": "BadFID", "urlString": "https://example.test/badfid", "folderID": "not-a-uuid", "sortOrder": "oops"],
+                ["id": bmExtremeID.uuidString, "title": "ExtremeOrder", "urlString": "https://example.test/extreme", "sortOrder": Int.max]
+            ]
+        ])
+        let bmRepairStateURL = bmRepairDir.appendingPathComponent("minibrowser_state.json")
+        try bmRepairRaw.write(to: bmRepairStateURL)
+        let bmRepairStore = BrowserStore(documents: bmRepairDir)
+        precondition(!bmRepairStore.recoveryRequired)
+        precondition(bmRepairStore.bookmarkFolders.count == 1)
+        precondition(bmRepairStore.bookmarkFolders[0].id == bmGoodFolderID)
+        precondition(bmRepairStore.bookmarkFolders[0].parentID == nil)
+        precondition(bmRepairStore.bookmarkFolders[0].sortOrder == nil)
+        precondition(bmRepairStore.bookmarks.count == 3)
+        precondition(bmRepairStore.bookmarks.first(where: { $0.id == bmKeepID })?.folderID == bmGoodFolderID)
+        precondition(bmRepairStore.bookmarks.first(where: { $0.id == bmBadFID })?.folderID == nil)
+        precondition(bmRepairStore.bookmarks.first(where: { $0.id == bmExtremeID })?.sortOrder == Int.max)
+        let bmRepairBackup = bmRepairDir.appendingPathComponent("MiniCC-before-bookmark-repair/minibrowser_state.json")
+        precondition((try? Data(contentsOf: bmRepairBackup)) == bmRepairRaw)
+        // Moving/appending alongside Int.max must assign bounded sequential ranks without overflow.
+        precondition(bmRepairStore.addBookmark(title: "AfterExtreme", urlString: "https://example.test/after", folderID: nil))
+        let rootAfterExtreme = bmRepairStore.bookmarks(in: nil)
+        precondition(rootAfterExtreme.last?.title == "AfterExtreme")
+        precondition(rootAfterExtreme.compactMap(\.sortOrder) == Array(0..<rootAfterExtreme.count))
+
+        // Non-array bookmarkFolders container on disk recovers cleanly and archives original raw bytes.
+        let bmBadContainerDir = try organizerDirectory(base, "ea-bm-bad-container")
+        let bmBadContainerTab = BrowserTab(urlString: "https://example.test/bc", title: "BC")
+        let bmBadContainerRaw = try JSONSerialization.data(withJSONObject: [
+            "tabMetadataVersion": 1,
+            "tagCatalog": [],
+            "tabs": [["id": bmBadContainerTab.id.uuidString, "urlString": bmBadContainerTab.urlString, "title": bmBadContainerTab.title, "createdAt": 0]],
+            "activeTabID": bmBadContainerTab.id.uuidString,
+            "checkedEntries": [],
+            "adBlockMode": AdBlockMode.light.rawValue,
+            "bookmarkFolders": "not-an-array",
+            "bookmarks": [
+                ["id": bmID1.uuidString, "title": "Safe", "urlString": "https://example.test/safe"]
+            ]
+        ])
+        try bmBadContainerRaw.write(to: bmBadContainerDir.appendingPathComponent("minibrowser_state.json"))
+        let bmBadContainerStore = BrowserStore(documents: bmBadContainerDir)
+        precondition(!bmBadContainerStore.recoveryRequired)
+        precondition(bmBadContainerStore.bookmarkFolders.isEmpty)
+
+        // Raw JSON UInt64 > Int.max (9223372036854775808), Int.max, Int.min, and Bool sortOrder handling
+        let bmUIntDir = try organizerDirectory(base, "ea-bm-uint-overflow")
+        let bmUIntTab = BrowserTab(urlString: "https://example.test/uint", title: "UInt")
+        let bmOverID = UUID()
+        let bmMaxID = UUID()
+        let bmMinID = UUID()
+        let bmBoolID = UUID()
+        let bmUIntJSONString = """
+        {
+          "tabMetadataVersion": 1,
+          "tagCatalog": [],
+          "tabs": [{"id": "\(bmUIntTab.id.uuidString)", "urlString": "\(bmUIntTab.urlString)", "title": "\(bmUIntTab.title)", "createdAt": 0}],
+          "activeTabID": "\(bmUIntTab.id.uuidString)",
+          "checkedEntries": [],
+          "adBlockMode": "\(AdBlockMode.light.rawValue)",
+          "bookmarks": [
+            {"id": "\(bmOverID.uuidString)", "title": "OverIntMax", "urlString": "https://example.test/over", "sortOrder": 9223372036854775808},
+            {"id": "\(bmMaxID.uuidString)", "title": "ExactIntMax", "urlString": "https://example.test/max", "sortOrder": 9223372036854775807},
+            {"id": "\(bmMinID.uuidString)", "title": "ExactIntMin", "urlString": "https://example.test/min", "sortOrder": -9223372036854775808},
+            {"id": "\(bmBoolID.uuidString)", "title": "BoolRank", "urlString": "https://example.test/bool", "sortOrder": true}
+          ]
+        }
+        """
+        let bmUIntRaw = Data(bmUIntJSONString.utf8)
+        try bmUIntRaw.write(to: bmUIntDir.appendingPathComponent("minibrowser_state.json"))
+        let bmUIntStore = BrowserStore(documents: bmUIntDir)
+        precondition(!bmUIntStore.recoveryRequired)
+        precondition(bmUIntStore.bookmarks.count == 4)
+        precondition(bmUIntStore.bookmarks.first(where: { $0.id == bmOverID })?.sortOrder == nil)
+        precondition(bmUIntStore.bookmarks.first(where: { $0.id == bmMaxID })?.sortOrder == Int.max)
+        precondition(bmUIntStore.bookmarks.first(where: { $0.id == bmMinID })?.sortOrder == Int.min)
+        precondition(bmUIntStore.bookmarks.first(where: { $0.id == bmBoolID })?.sortOrder == nil)
+        let bmUIntBackup = bmUIntDir.appendingPathComponent("MiniCC-before-bookmark-repair/minibrowser_state.json")
+        precondition((try? Data(contentsOf: bmUIntBackup)) == bmUIntRaw)
+
+        // Corrupt legacy metadata (version 1 missing tagCatalog) MUST still fail closed even when new metadata is malformed.
+        let bmFailClosedDir = try organizerDirectory(base, "ea-bm-fail-closed")
+        let bmFailTab = BrowserTab(urlString: "https://example.test/fc", title: "FC")
+        let bmFailRaw = try JSONSerialization.data(withJSONObject: [
+            "tabMetadataVersion": 1,
+            "tabs": [["id": bmFailTab.id.uuidString, "urlString": bmFailTab.urlString, "title": bmFailTab.title, "createdAt": 0]],
+            "activeTabID": bmFailTab.id.uuidString,
+            "checkedEntries": [],
+            "adBlockMode": AdBlockMode.light.rawValue,
+            "bookmarkFolders": "not-an-array",
+            "bookmarks": [["id": bmID1.uuidString, "title": "Keep", "urlString": "https://example.test/keep"]]
+        ])
+        let bmFailURL = bmFailClosedDir.appendingPathComponent("minibrowser_state.json")
+        try bmFailRaw.write(to: bmFailURL)
+        let bmFailStore = BrowserStore(documents: bmFailClosedDir)
+        precondition(bmFailStore.recoveryRequired)
+        precondition((try? Data(contentsOf: bmFailURL)) == bmFailRaw)
+
+        // Mixed nil/explicit sibling stability: removing X in another folder must NOT change root order [B(nil,1), A(2)] -> or [A(0), B(1)]
+        let bmMixDir = try organizerDirectory(base, "ea-bm-mixed-order")
+        let bmMixStore = BrowserStore(documents: bmMixDir)
+        let bmMixFolder = bmMixStore.addBookmarkFolder(name: "Other")!
+        let bmX = BookmarkItem(title: "X", urlString: "https://example.test/x", folderID: bmMixFolder.id, sortOrder: 0)
+        let bmA = BookmarkItem(title: "A", urlString: "https://example.test/a", folderID: nil, sortOrder: 2)
+        let bmB = BookmarkItem(title: "B", urlString: "https://example.test/b", folderID: nil, sortOrder: nil)
+        bmMixStore.bookmarks = [bmX, bmA, bmB]
+        let rootBeforeDeleteX = bmMixStore.bookmarks(in: nil).map(\.title)
+        bmMixStore.removeBookmark(bmX.id)
+        precondition(bmMixStore.bookmarks(in: nil).map(\.title) == rootBeforeDeleteX)
+        // Overflow-safe reorder offset returns false cleanly without trapping
+        precondition(!bmMixStore.reorderBookmark(bmA.id, by: Int.max))
+        precondition(!bmMixStore.reorderBookmarkFolder(bmMixFolder.id, by: Int.max))
+        precondition(bmBadContainerStore.bookmarks.map(\.title) == ["Safe"])
+        let bmBadContainerBackup = bmBadContainerDir.appendingPathComponent("MiniCC-before-bookmark-repair/minibrowser_state.json")
+        precondition((try? Data(contentsOf: bmBadContainerBackup)) == bmBadContainerRaw)
+
+        // Corrupted folder metadata (duplicate ID, self-parent, 2-node cycle, dangling parent & bookmark folder) sanitizes safely
+        let dupID = UUID()
+        let cycA = UUID()
+        let cycB = UUID()
+        let lostBm = BookmarkItem(title: "Orphan", urlString: "https://example.test/orphan", folderID: UUID())
+        let rawCorruptFolders = [
+            BookmarkFolder(id: dupID, name: "Dup1", parentID: nil),
+            BookmarkFolder(id: dupID, name: "Dup2", parentID: nil),
+            BookmarkFolder(id: cycA, name: "A", parentID: cycB),
+            BookmarkFolder(id: cycB, name: "B", parentID: cycA)
+        ]
+        let (sanitizedFolders, sanitizedBookmarks) = BrowserStore.sanitizeBookmarkTree(
+            folders: rawCorruptFolders,
+            bookmarks: [BookmarkItem(id: bmID1, title: "Keep", urlString: "https://example.test/keep", folderID: dupID), lostBm]
+        )
+        precondition(sanitizedFolders.count == 3)
+        precondition(sanitizedFolders.first(where: { $0.id == dupID })?.name == "Dup1")
+        precondition(sanitizedBookmarks.count == 2)
+        precondition(sanitizedBookmarks.first(where: { $0.id == lostBm.id })?.folderID == nil)
+
+        // Nested CRUD, cycle/self/stale rejection, reorder, no-op, path disambiguation, visible-order safe delete, flush/reopen
+        let bmDir = try organizerDirectory(base, "ea-bm-tree")
+        let bmStore = BrowserStore(documents: bmDir)
+        let fRootA = bmStore.addBookmarkFolder(name: "Root A")!
+        let fRootB = bmStore.addBookmarkFolder(name: "Root B")!
+        let fChild = bmStore.addBookmarkFolder(name: "Shared", parentID: fRootA.id)!
+        let fSharedB = bmStore.addBookmarkFolder(name: "Shared", parentID: fRootB.id)!
+        let fGrand = bmStore.addBookmarkFolder(name: "Grand", parentID: fChild.id)!
+        precondition(bmStore.bookmarkFolderPathLabel(for: fChild.id) == "Root A / Shared")
+        precondition(bmStore.bookmarkFolderPathLabel(for: fSharedB.id) == "Root B / Shared")
+        precondition(bmStore.addBookmarkFolder(name: "   ") == nil)
+        precondition(bmStore.addBookmarkFolder(name: "Bad", parentID: UUID()) == nil)
+        precondition(!bmStore.moveBookmarkFolder(fRootA.id, to: fRootA.id)) // self-parent rejected
+        precondition(!bmStore.moveBookmarkFolder(fRootA.id, to: fGrand.id)) // cycle rejected
+        precondition(!bmStore.moveBookmarkFolder(fRootA.id, to: UUID()))      // stale destination rejected
+        precondition(bmStore.moveBookmarkFolder(fRootA.id, to: nil))          // no-op succeeds
+        precondition(bmStore.renameBookmarkFolder(fRootA.id, to: "Root A"))   // no-op succeeds
+        precondition(!bmStore.renameBookmarkFolder(fRootA.id, to: "  "))
+        precondition(bmStore.addBookmark(title: "Alpha", urlString: "https://example.test/a", folderID: fChild.id))
+        precondition(bmStore.addBookmark(title: "Beta", urlString: "https://example.test/b", folderID: fChild.id))
+        precondition(!bmStore.addBookmark(title: "BadBM", urlString: "https://example.test/bad", folderID: UUID()))
+        let childBms = bmStore.bookmarks(in: fChild.id)
+        precondition(childBms.count == 2)
+        precondition(bmStore.reorderBookmark(childBms[1].id, by: -1))
+        precondition(bmStore.bookmarks(in: fChild.id).map(\.title) == ["Beta", "Alpha"])
+        precondition(!bmStore.reorderBookmark(childBms[1].id, by: -1)) // already first
+        precondition(bmStore.reorderBookmarkFolder(fRootB.id, by: -1))
+        precondition(bmStore.bookmarkFolders(in: nil).map(\.id) == [fRootB.id, fRootA.id])
+        // Safe delete: visible order ["Beta", "Alpha"] (storage order ["Alpha", "Beta"]) stays ["Beta", "Alpha"] in Root B!
+        precondition(!bmStore.deleteBookmarkFolder(fChild.id, moveContentsTo: fChild.id))
+        precondition(!bmStore.deleteBookmarkFolder(fChild.id, moveContentsTo: fGrand.id))
+        precondition(!bmStore.deleteBookmarkFolder(fChild.id, moveContentsTo: UUID()))
+        precondition(bmStore.deleteBookmarkFolder(fChild.id, moveContentsTo: fRootB.id))
+        precondition(bmStore.bookmarkFolder(withID: fChild.id) == nil)
+        precondition(bmStore.bookmarkFolder(withID: fGrand.id)?.parentID == fRootB.id)
+        precondition(bmStore.bookmarks(in: fRootB.id).map(\.title) == ["Beta", "Alpha"])
+        precondition(bmStore.bookmarkFolders(in: fRootB.id).map(\.id) == [fSharedB.id, fGrand.id])
+        // Move bookmark with Int.min existing rank into mixed destination preserves sequential ranks.
+        var seededExtreme = bmStore.bookmarks
+        seededExtreme.append(BookmarkItem(title: "MinItem", urlString: "https://example.test/min", folderID: fRootA.id, sortOrder: Int.min))
+        bmStore.bookmarks = seededExtreme
+        let minID = seededExtreme.last!.id
+        precondition(bmStore.moveBookmark(minID, to: fRootB.id))
+        precondition(bmStore.bookmarks(in: fRootB.id).map(\.title) == ["Beta", "Alpha", "MinItem"])
+        precondition(bmStore.bookmarks(in: fRootB.id).compactMap(\.sortOrder) == [0, 1, 2])
+        // Empty folder deletes cleanly
+        let fEmpty = bmStore.addBookmarkFolder(name: "Empty")!
+        precondition(bmStore.isBookmarkFolderEmpty(fEmpty.id))
+        precondition(bmStore.deleteBookmarkFolder(fEmpty.id, moveContentsTo: nil))
+        precondition(bmStore.bookmarkFolder(withID: fEmpty.id) == nil)
+        bmStore.flushSaveState()
+        let bmReopened = BrowserStore(documents: bmDir)
+        precondition(bmReopened.bookmarkFolder(withID: fGrand.id)?.parentID == fRootB.id)
+        precondition(bmReopened.bookmarks(in: fRootB.id).map(\.title) == ["Beta", "Alpha", "MinItem"])
+        precondition(bmReopened.searchBookmarks(query: "alpha").bookmarks.count == 1)
+
+        // Scale sanity: 1500 tabs + 500 bookmarks across 40 folders
+        let bmScaleDir = try organizerDirectory(base, "ea-bm-scale")
+        let bmScaleStore = BrowserStore(documents: bmScaleDir)
+        let scaleTabs = (0..<1500).map { BrowserTab(urlString: "https://example.test/t/\($0)", title: "T\($0)") }
+        bmScaleStore.replaceTabs(scaleTabs)
+        var scaleFolders: [BookmarkFolder] = []
+        for idx in 0..<40 {
+            let parent = idx >= 4 ? scaleFolders[idx % 4].id : nil
+            scaleFolders.append(BookmarkFolder(name: "F\(idx)", parentID: parent, sortOrder: idx))
+        }
+        var scaleBms: [BookmarkItem] = []
+        for idx in 0..<500 {
+            scaleBms.append(BookmarkItem(title: "BM\(idx)", urlString: "https://example.test/bm/\(idx)", folderID: scaleFolders[idx % 40].id, sortOrder: idx))
+        }
+        bmScaleStore.bookmarkFolders = scaleFolders
+        bmScaleStore.bookmarks = scaleBms
+        precondition(bmScaleStore.bookmarkFolders(in: nil).count == 4)
+        precondition(bmScaleStore.bookmarks(in: scaleFolders[0].id).count == 13)
+        bmScaleStore.flushSaveState()
+        let bmScaleReopened = BrowserStore(documents: bmScaleDir)
+        precondition(bmScaleReopened.tabs.count == 1500)
+        precondition(bmScaleReopened.bookmarkFolders.count == 40)
+        precondition(bmScaleReopened.bookmarks.count == 500)
+
         // EA-P2 v2 (1.4.4.4 / 1040406): BackNavigationPlanner + pending journal safety + goBack() == nil fallback
         let eaP2Parent = UUID()
         let eaP2Prev = UUID()
