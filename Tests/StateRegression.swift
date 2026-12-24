@@ -169,6 +169,9 @@ struct StateRegression {
         let contentDirectory = dir.appendingPathComponent("content-status")
         try files.createDirectory(at: contentDirectory, withIntermediateDirectories: false)
         try verifyContentAndTransient(in: contentDirectory)
+        let feedbackDirectory = dir.appendingPathComponent("feedback-lifecycle")
+        try files.createDirectory(at: feedbackDirectory, withIntermediateDirectories: false)
+        try verifyFeedbackLifecycle(in: feedbackDirectory)
         print("State regression passed")
     }
 
@@ -204,24 +207,22 @@ struct StateRegression {
         precondition(store.tabs.map(\.id) == [normal.id, other.id] && store.activeTabID == other.id)
         precondition(!store.trackClosedHistory && !store.blockCheckedContent)
         precondition(store.checkedEntries.only?.checkedAt == nil)
-        precondition(store.visitedEntries == [VisitedEntry(id: oldHash, date: legacyDate)])
+        precondition(store.recordedVisitedCount == 1 && store.closedDate(for: old.urlString) == nil)
         store.flushSaveState()
         let backup = try Data(contentsOf: state.appendingPathExtension("before-content-status"))
         let sidecarReadback = try Data(contentsOf: sidecar)
         precondition(backup == oldSnapshot && sidecarReadback == legacy)
         let reopened = BrowserStore(documents: dir, diagnostics: diagnostics)
-        precondition(reopened.visitedEntries == store.visitedEntries)
+        precondition(reopened.recordedVisitedCount == store.recordedVisitedCount)
         precondition(reopened.checkedEntries == store.checkedEntries)
 
         let list = store.tabListSnapshot()
         let revision = store.tabListChanges.revision
         let legacyChecked = store.checkedEntries[0]
         store.deleteCheckedEntry(legacyChecked.id)
-        store.deleteVisitedEntry(VisitedEntry(id: oldHash, date: legacyDate))
         store.showOpenedToast(tabID: other.id, label: "Informational")
-        precondition(store.contentFeedback.undoDepth == 2)
+        precondition(store.contentFeedback.undoDepth == 1)
         precondition(store.tabListChanges.revision == revision && store.tabListSnapshot() === list)
-        precondition(store.undoLastAction() && store.checkedEntries.isEmpty)
         precondition(store.undoLastAction() && store.checkedEntries == [legacyChecked])
         precondition(store.closedDate(for: primary.urlString) == nil)
 
@@ -230,11 +231,11 @@ struct StateRegression {
         let savedSelection = store.activeTabID
         precondition(store.requestTabClose(old.id, checkedURL: old.urlString, undoable: true) == nil)
         precondition(store.tab(withID: old.id) == nil)
-        precondition(store.checkedEntry(for: old.urlString) != nil && store.visitedEntries.isEmpty)
+        precondition(store.checkedEntry(for: old.urlString) != nil && store.recordedVisitedCount == 0)
         store.flushSaveState()
         let committed = BrowserStore(documents: dir, diagnostics: diagnostics)
         precondition(committed.tab(withID: old.id) == nil && committed.checkedEntry(for: old.urlString) != nil)
-        precondition(committed.visitedEntries.isEmpty && committed.contentFeedback.undoDepth == 0)
+        precondition(committed.recordedVisitedCount == 0 && committed.contentFeedback.undoDepth == 0)
         precondition(store.undoLastAction())
         precondition(store.tabs.map(\.id) == [normal.id, old.id, other.id])
         precondition(store.closedDate(for: old.urlString) == legacyDate && store.checkedEntry(for: old.urlString) == nil)
@@ -329,12 +330,12 @@ struct StateRegression {
         })
         try JSONEncoder().encode(hashed).write(to: manyVisited.appendingPathComponent(sidecar.lastPathComponent))
         let historyStore = BrowserStore(documents: manyVisited, diagnostics: diagnostics)
-        let historyRows = historyStore.visitedEntries
-        precondition(historyRows.count == 2_000 && historyRows.first?.date == legacyDate)
+        precondition(historyStore.recordedVisitedCount == 2_000)
         let historySnapshot = historyStore.tabListSnapshot()
-        historyStore.deleteVisitedEntry(historyRows[1_400])
-        precondition(historyStore.visitedEntries.count == 1_999)
-        precondition(historyStore.undoLastAction() && historyStore.visitedEntries == historyRows)
+        historyStore.clearClosedHistory()
+        precondition(historyStore.recordedVisitedCount == 0)
+        historyStore.flushSaveState()
+        precondition(BrowserStore(documents: manyVisited, diagnostics: diagnostics).recordedVisitedCount == 0)
         precondition(historyStore.tabListSnapshot() === historySnapshot)
 
         let corrupt = dir.appendingPathComponent("corrupt")
@@ -347,6 +348,119 @@ struct StateRegression {
         safe.flushSaveState()
         let retained = try Data(contentsOf: corruptSidecar)
         precondition(retained == bad)
+    }
+
+    private static func verifyFeedbackLifecycle(in dir: URL) throws {
+        let store = BrowserStore(documents: dir, diagnostics: Diagnostics(directory: nil))
+        let a = BrowserTab(urlString: "https://example.test/a", title: "A")
+        let b = BrowserTab(urlString: "https://example.test/b", title: "B")
+        let child = BrowserTab(urlString: "https://example.test/child", title: "Child", groupRootID: b.id)
+        store.replaceTabs([a, b, child])
+        store.selectTab(a.id)
+        var released: [UUID] = []
+        store.onTabClosed = { released.append($0) }
+        let now = ProcessInfo.processInfo.systemUptime
+
+        _ = store.requestTabClose(a.id, undoable: true)
+        let first = store.contentFeedback.actionID!
+        store.presentUndoFeedback(first, on: .browser, at: now)
+        precondition(store.undoLastAction(id: first, on: .browser, at: now + 2.99))
+        precondition(store.activeTabID == a.id && released == [a.id])
+        precondition(store.takeRestoredPage(for: child.id, url: child.urlString) == nil)
+        precondition(store.takeRestoredPage(for: a.id, url: a.urlString)?.matches(tabID: a.id, url: a.urlString) == true)
+        precondition(store.takeRestoredPage(for: a.id, url: a.urlString) == nil)
+
+        _ = store.requestTabClose(a.id, undoable: true)
+        let expired = store.contentFeedback.actionID!
+        store.presentUndoFeedback(expired, on: .browser, at: now)
+        _ = store.selectTab(b.id)
+        let branch = store.requestTabClose(b.id, undoable: true)!
+        precondition(store.confirmTabClose(branch, choice: .branch))
+        let recent = store.contentFeedback.actionID!
+        store.presentUndoFeedback(recent, on: .browser, at: now + 2)
+        store.expireUndoFeedback(expired, at: now + 3)
+        precondition(store.contentFeedback.undoDepth == 1 && store.contentFeedback.actionID == recent)
+        precondition(!store.undoLastAction(id: expired, on: .browser, at: now + 3))
+        store.dismissUndoFeedback(expired, on: .browser)
+        precondition(store.undoLastAction(id: recent, on: .browser, at: now + 4))
+        precondition(Set(store.tabs.map(\.id)) == [b.id, child.id] && store.childTabs(of: b.id).count == 1)
+        precondition(store.takeRestoredPage(for: child.id, url: child.urlString) == nil)
+        precondition(store.takeRestoredPage(for: b.id, url: "https://example.test/other") == nil)
+        precondition(store.takeRestoredPage(for: b.id, url: b.urlString) == nil)
+
+        _ = store.requestTabClose(child.id, undoable: true)
+        let dismissed = store.contentFeedback.actionID!
+        store.presentUndoFeedback(dismissed, on: .browser, at: now)
+        store.dismissUndoFeedback(dismissed, on: .browser)
+        precondition(store.contentFeedback.actionID == nil && !store.undoLastAction(id: dismissed, on: .browser, at: now))
+        precondition(store.tab(withID: child.id) == nil)
+        _ = store.requestTabClose(b.id, undoable: true)
+        let timeout = store.contentFeedback.actionID!
+        store.presentUndoFeedback(timeout, on: .browser, at: now)
+        precondition(!store.undoLastAction(id: timeout, on: .browser, at: now + 3))
+        precondition(store.contentFeedback.actionID == nil && store.tab(withID: b.id) == nil)
+
+        for exit in ["Xong", "Selection", "Interactive dismissal"] {
+            let sheet = FeedbackSurfaceID.tabs(UUID())
+            store.setFeedbackSurface(sheet)
+            store.replaceTabs([a, b, child])
+            store.selectTab(a.id)
+            _ = store.requestTabClose(a.id, undoable: true)
+            let older = store.contentFeedback.actionID!
+            let request = store.requestTabClose(b.id, undoable: true)!
+            precondition(store.confirmTabClose(request, choice: .branch))
+            let latest = store.contentFeedback.actionID!
+            store.presentUndoFeedback(latest, on: sheet, at: now)
+            precondition(store.undoLastAction(id: latest, on: sheet, at: now + 300), exit)
+            precondition(store.contentFeedback.actionID == older && store.contentFeedback.undoDepth == 1)
+            if exit == "Selection" { _ = store.selectTab(b.id) }
+            store.endFeedbackSurface(sheet)
+            precondition(!store.undoLastAction(id: older, on: sheet, at: now + 301))
+            precondition(store.contentFeedback.surface == .browser && store.contentFeedback.actionID == nil)
+            let reopened = FeedbackSurfaceID.tabs(UUID())
+            store.setFeedbackSurface(reopened)
+            store.endFeedbackSurface(sheet)
+            precondition(store.contentFeedback.surface == reopened && store.contentFeedback.actionID == nil)
+            store.endFeedbackSurface(reopened)
+        }
+
+        let sheet = FeedbackSurfaceID.tabs(UUID())
+        store.setFeedbackSurface(sheet)
+        store.replaceTabs([a, b])
+        _ = store.requestTabClose(a.id, undoable: true)
+        let older = store.contentFeedback.actionID!
+        _ = store.requestTabClose(b.id, checkedURL: b.urlString, undoable: true)
+        let stale = store.contentFeedback.actionID!
+        store.updateCheckedNote(entryID: store.checkedEntry(for: b.urlString)!.id, note: "changed")
+        precondition(!store.canOfferUndo(stale, on: sheet))
+        store.presentUndoFeedback(stale, on: sheet, at: now)
+        precondition(store.contentFeedback.actionID == older)
+        precondition(store.undoLastAction(id: older, on: sheet, at: now + 9))
+        precondition(store.tab(withID: b.id) == nil)
+        store.endFeedbackSurface(sheet)
+
+        store.checkedEntries = []
+        store.trackClosedHistory = true
+        store.recordClosedTabs([a])
+        let equivalent = "http://www.example.test/a"
+        precondition(store.closedDate(for: equivalent) != nil)
+        precondition(store.closedDate(for: equivalent, now: Date().addingTimeInterval(91 * 24 * 3600)) == nil)
+        store.showDuplicateToast(for: a)
+        precondition(store.showSeenToastIfNeeded(for: equivalent) && store.activeDuplicateToast == nil)
+        precondition(store.activeSeenToast?.title == "Đã mở")
+        _ = store.openNewTab(urlString: equivalent)
+        precondition(store.activeSeenToast?.title == "Đã mở" && store.activeDuplicateToast == nil)
+        store.trackClosedHistory = false
+        precondition(!store.showSeenToastIfNeeded(for: equivalent) && store.activeSeenToast == nil)
+        precondition(store.recordedVisitedCount > 0)
+        store.trackClosedHistory = true
+        _ = store.requestTabClose(a.id, checkedURL: a.urlString, undoable: true)
+        precondition(store.showSeenToastIfNeeded(for: equivalent) && store.activeSeenToast?.isChecked == true)
+        precondition(store.undoLastAction() && store.checkedEntry(for: a.urlString) == nil)
+        precondition(store.closedDate(for: equivalent) != nil)
+        store.flushSaveState()
+        let reopened = BrowserStore(documents: dir, diagnostics: Diagnostics(directory: nil))
+        precondition(reopened.contentFeedback.actionID == nil && reopened.closedDate(for: equivalent) != nil)
     }
 
     private static func verifyTabPresentation(in directory: URL, size: Int) throws {

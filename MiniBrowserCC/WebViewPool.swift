@@ -168,6 +168,7 @@ final class WebViewPool: ObservableObject {
             if newTab {
                 store.openChildTab(urlString: url.absoluteString, from: source, activate: true)
             } else {
+                store.showSeenToastIfNeeded(for: url.absoluteString)
                 sourceWebView.load(URLRequest(url: url))
             }
         }
@@ -229,10 +230,17 @@ final class WebViewPool: ObservableObject {
         initialLoads[tabID] = { [weak self, weak wv, weak coord, weak store] in
             guard let self, let wv, self.entries[tab.id] === wv, let store,
                   let current = store.tabForRendering(tab.id), !current.isHome,
-                  wv.url == nil, !wv.isLoading else { return }
+                  !wv.isLoading,
+                  wv.url == nil || wv.url?.absoluteString == "about:blank" else { return }
             let resolved = URLNormalizer.coerceInputToURL(current.urlString, engine: searchEngine)
             if let url = URL(string: resolved) {
-                let navigation = wv.load(URLRequest(url: url))
+                let request = URLRequest(url: url)
+                let navigation: WKNavigation?
+                if let coord, store.takeRestoredPage(for: current.id, url: current.urlString) != nil {
+                    navigation = coord.load(request, in: wv, restoring: true)
+                } else {
+                    navigation = wv.load(request)
+                }
                 if newChild && current.urlString == tab.urlString { coord?.initialChildNavigation = navigation }
             }
         }

@@ -146,11 +146,21 @@ struct TabsSheet: View {
     @State private var closeConfirmation: TabCloseConfirmation?
     @State private var dismissAfterClose = false
 
-    init(store: BrowserStore, webPool: WebViewPool) {
+    let feedbackID: UUID
+    var onSelect: (BrowserTab) -> Void
+
+    init(store: BrowserStore, webPool: WebViewPool, feedbackID: UUID, onSelect: @escaping (BrowserTab) -> Void) {
         self.store = store
         self.webPool = webPool
+        self.feedbackID = feedbackID
+        self.onSelect = onSelect
         _listChanges = ObservedObject(wrappedValue: store.tabListChanges)
         _expansion = StateObject(wrappedValue: TabSheetExpansion(store: store))
+    }
+
+    private func finishPresentation() {
+        store.endFeedbackSurface(.tabs(feedbackID))
+        dismiss()
     }
 
     private func requestClose(_ tab: BrowserTab, markChecked: Bool = false, dismissOnClose: Bool = false) {
@@ -161,7 +171,7 @@ struct TabsSheet: View {
                                                      undoable: true)
         }
         dismissAfterClose = dismissOnClose
-        if dismissOnClose && closeConfirmation == nil { dismiss() }
+        if dismissOnClose && closeConfirmation == nil { finishPresentation() }
     }
 
     private func chipOptions(for section: TabFilterSection, in snapshot: TabListSnapshot) -> [String] {
@@ -187,7 +197,7 @@ struct TabsSheet: View {
             List {
                 if let session = store.transientSession, !session.isPresented {
                     Button("Quay lại tab đang xem tạm") {
-                        if store.resumeTransient(session.id) { dismiss() }
+                        if store.resumeTransient(session.id) { finishPresentation() }
                     }
                 }
                 if dupCount > 0 {
@@ -234,11 +244,11 @@ struct TabsSheet: View {
                 Diagnostics.shared.count(.tabsSearchAction)
                 Diagnostics.shared.configure([.searchActive: input.isEmpty ? 0 : 1])
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                UndoFeedback(store: store, state: store.contentFeedback)
+            .overlay(alignment: .bottom) {
+                UndoFeedback(store: store, state: store.contentFeedback, surface: .tabs(feedbackID))
             }
             .tabCloseDialog($closeConfirmation, store: store) { choice in
-                if dismissAfterClose && choice != .promote { dismiss() }
+                if dismissAfterClose && choice != .promote { finishPresentation() }
             }
             .navigationTitle("Tab (\(snapshot.count))")
             .toolbar {
@@ -246,13 +256,13 @@ struct TabsSheet: View {
                     Button("Tab mới") {
                         store.commitPendingTabCloses()
                         store.openNewTab(urlString: URLNormalizer.homeURL, title: "Trang chủ", activate: true, groupRootID: nil)
-                        dismiss()
+                        finishPresentation()
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Xong") {
                         store.commitPendingTabCloses()
-                        dismiss()
+                        finishPresentation()
                     }
                 }
             }
@@ -319,8 +329,8 @@ struct TabsSheet: View {
             isChild: isChild, childCount: childCount, isExpanded: isExpanded, canExpand: canExpand,
             select: {
                 store.commitPendingTabCloses()
-                if store.tab(withID: tab.id) != nil { store.selectTab(tab.id) }
-                dismiss()
+                if let live = store.tab(withID: tab.id), store.selectTab(tab.id) { onSelect(live) }
+                finishPresentation()
             },
             toggle: { expansion.toggle(tab.id) },
             close: { checked, dismissOnClose in
@@ -337,7 +347,7 @@ struct TabsSheet: View {
                 store.commitPendingTabCloses()
                 if let live = store.tab(withID: tab.id) {
                     store.openChildTab(urlString: URLNormalizer.homeURL, from: live)
-                    dismiss()
+                    finishPresentation()
                 }
             },
             copyBranch: {
@@ -529,7 +539,7 @@ extension View {
                 if store.confirmTabClose(confirmation, choice: choice) { onClosed(choice) }
             }
             Button("Cả nhánh (\(confirmation.childIDs.count + 1))", role: .destructive) { complete(.branch) }
-            Button("Chuyển thành tab chính") { complete(.promote) }
+            Button("Đôn tab con") { complete(.promote) }
             Button("Tách nhóm") { complete(.dissolve) }
             Button("Hủy", role: .cancel) {}
         } message: { confirmation in

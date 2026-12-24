@@ -78,15 +78,19 @@ final class AdBlockManager {
             let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             let identifier = "cc_adblock_v1_\(name)_\(digest)"
             DispatchQueue.main.async {
-                let store: WKContentRuleListStore? = WKContentRuleListStore.default()
+                let defaultStore: WKContentRuleListStore? = WKContentRuleListStore.default()
+                guard let store = defaultStore else {
+                    self.finish(name, list: nil)
+                    return
+                }
                 let lookup = Diagnostics.shared.begin(in: metric)
-                store?.lookUpContentRuleList(forIdentifier: identifier) { list, _ in
+                store.lookUpContentRuleList(forIdentifier: identifier) { list, _ in
                     Diagnostics.shared.end(.adBlockLookup, lookup)
                     if let list {
                         self.finish(name, list: list)
                     } else {
                         let compile = Diagnostics.shared.begin(in: metric)
-                        store?.compileContentRuleList(forIdentifier: identifier, encodedContentRuleList: json) { list, _ in
+                        store.compileContentRuleList(forIdentifier: identifier, encodedContentRuleList: json) { list, _ in
                             Diagnostics.shared.end(.adBlockCompile, compile)
                             self.finish(name, list: list)
                         }

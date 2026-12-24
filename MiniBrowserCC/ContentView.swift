@@ -52,6 +52,9 @@ struct ContentView: View {
     @State private var focusHomeSearch = false
     @State private var focusBottomURL = false
     @State private var showTabs = false
+    @State private var tabsFeedbackID: UUID?
+    @State private var settingsFeedbackID: UUID?
+    @State private var tabsSelection: BrowserTab?
     @State private var tabsSheetTiming = SheetTiming()
 
     private final class SheetTiming {
@@ -348,24 +351,28 @@ struct ContentView: View {
 
             FeedbackSurface(store: store, state: store.contentFeedback,
                             importantMessage: statusToast?.isSevere == true ? statusToast?.message : nil,
-                            dismissImportant: { statusToast = nil }) {
+                            dismissImportant: { statusToast = nil },
+                            contextMessage: store.activeSeenToast?.title) {
                 if let st = statusToast, st.isSevere {
                     FeedbackBanner(message: st.message) { statusToast = nil }
+                } else if let seen = store.activeSeenToast {
+                    FeedbackBanner(message: seen.title, detail: seen.subtitle,
+                                   icon: seen.isChecked ? "checkmark.circle" : "clock.arrow.circlepath") {
+                        store.dismissSeenToast(id: seen.id)
+                    }
                 } else if let dup = store.activeDuplicateToast {
-                    FeedbackBanner(message: dup.message, detail: dup.title) {
-                        store.dismissDuplicateToast()
+                    FeedbackBanner(message: dup.message, detail: dup.title, icon: "arrow.turn.up.right") {
+                        store.dismissDuplicateToast(id: dup.id)
                     }
                 } else if let toast = store.activeCheckedToast {
                     FeedbackBanner(message: "Đã kiểm tra", actionTitle: "Ghi chú", action: {
                         draftNote = store.checkedEntries.first(where: { $0.id == toast.entryID })?.note ?? ""
                         editingCheckedEntryID = toast.entryID
-                        store.dismissCheckedToast()
-                    }) { store.dismissCheckedToast() }
+                        store.dismissCheckedToast(id: toast.id)
+                    }) { store.dismissCheckedToast(id: toast.id) }
                 } else if let opened = store.activeOpenedToast {
                     FeedbackBanner(message: opened.label, actionTitle: "Chuyển tới",
-                                   action: { store.selectOpenedToast(opened) }) { store.dismissOpenedToast() }
-                } else if let seen = store.activeSeenToast {
-                    FeedbackBanner(message: seen.title, detail: seen.subtitle) { store.dismissSeenToast() }
+                                   action: { store.selectOpenedToast(opened) }) { store.dismissOpenedToast(id: opened.id) }
                 } else if let st = statusToast {
                     FeedbackBanner(message: st.message) { statusToast = nil }
                 } else if let notice = quickNotice {
@@ -428,14 +435,12 @@ struct ContentView: View {
             Button("Hủy", role: .cancel) { store.dismissCheckedOpenPrompt(prompt.id) }
         }
         .onChange(of: activeTabIsHome) { home in
-            if home {
-                if let id = store.presentedTabID { webPool.remove(tabID: id) }
+            if home, let tab = store.presentedTab, tab.isHome {
+                webPool.remove(tabID: tab.id)
                 webController.detach()
             }
         }
-        .tabCloseDialog($closeConfirmation, store: store) { choice in
-            if choice == .promote { openTabsSheet() }
-        }
+        .tabCloseDialog($closeConfirmation, store: store)
         .onChange(of: store.autoPiPOnFullscreen) { _ in
             webPool.syncMediaPreferences(for: store)
         }
@@ -467,20 +472,34 @@ struct ContentView: View {
         .sheet(isPresented: $showTabs, onDismiss: {
             Diagnostics.shared.count(.tabsSheetClose)
             Diagnostics.shared.configure([.tabSheet: 0, .searchActive: 0])
+            if let id = tabsFeedbackID { store.endFeedbackSurface(.tabs(id)) }
             store.finishTabClosesAndSave()
+            if let tab = tabsSelection, store.presentedTabID == tab.id {
+                store.showSeenToastIfNeeded(for: tab.urlString)
+            }
+            tabsSelection = nil
+            tabsFeedbackID = nil
         }) {
-            TabsSheet(store: store, webPool: webPool)
-                .onAppear {
-                    Diagnostics.shared.end(.tabsSheet, tabsSheetTiming.start)
-                    tabsSheetTiming.start = nil
-                }
+            if let id = tabsFeedbackID {
+                TabsSheet(store: store, webPool: webPool, feedbackID: id,
+                          onSelect: { tabsSelection = $0 })
+                    .onAppear {
+                        Diagnostics.shared.end(.tabsSheet, tabsSheetTiming.start)
+                        tabsSheetTiming.start = nil
+                    }
+            }
         }
-        .sheet(isPresented: $showSettings) {
-            SettingsSheet(store: store, onTriggerPiP: {
-                if let activeID = store.presentedTabID {
-                    webPool.triggerPiP(for: activeID)
-                }
-            })
+        .sheet(isPresented: $showSettings, onDismiss: {
+            if let id = settingsFeedbackID { store.endFeedbackSurface(.settings(id)) }
+            settingsFeedbackID = nil
+        }) {
+            if let id = settingsFeedbackID {
+                SettingsSheet(store: store, feedbackID: id, onTriggerPiP: {
+                    if let activeID = store.presentedTabID {
+                        webPool.triggerPiP(for: activeID)
+                    }
+                })
+            }
         }
         .sheet(isPresented: $showBasecore) {
             BasecoreView(store: store)
@@ -604,12 +623,14 @@ struct ContentView: View {
                 if let adopted = store.adoptStandaloneTab(existing, into: parentRootID) {
                     store.selectTab(adopted.id)
                     store.closeTransientTab(blankID)
-                    store.showDuplicateToast(for: adopted, customMessage: "Đã thêm vào nhóm")
+                    if !store.showSeenToastIfNeeded(for: target) {
+                        store.showDuplicateToast(for: adopted, customMessage: "Đã thêm vào nhóm")
+                    }
                     return
                 }
                 store.selectTab(existing.id)
                 store.closeTransientTab(blankID)
-                store.showDuplicateToast(for: existing)
+                if !store.showSeenToastIfNeeded(for: target) { store.showDuplicateToast(for: existing) }
                 return
             }
             if tab.isHomeFromHold == true && !currentHasChildren && !currentHasGroup {
@@ -619,7 +640,7 @@ struct ContentView: View {
             } else {
                 store.selectTab(existing.id)
             }
-            store.showDuplicateToast(for: existing)
+            if !store.showSeenToastIfNeeded(for: target) { store.showDuplicateToast(for: existing) }
             return
         }
         tab.urlString = target
@@ -636,7 +657,7 @@ struct ContentView: View {
             if webPool.hasLiveWebView(for: tab.id) {
                 webPool.loadIfExists(tabID: tab.id, urlString: target)
             }
-            if store.checkedEntry(for: target) == nil { store.showSeenToastIfNeeded(for: target) }
+            store.showSeenToastIfNeeded(for: target)
         }
     }
 
@@ -656,10 +677,15 @@ struct ContentView: View {
     }
 
     private func openTabsSheet() {
+        guard tabsFeedbackID == nil, settingsFeedbackID == nil else { return }
         let operation = Diagnostics.shared.begin(operation: true)
         tabsSheetTiming.start = operation
         Diagnostics.shared.point(.tabsToolbar, in: operation)
         Diagnostics.shared.configure([.tabSheet: 1])
+        let id = UUID()
+        tabsFeedbackID = id
+        tabsSelection = nil
+        store.setFeedbackSurface(.tabs(id))
         showTabs = true
     }
 
@@ -880,6 +906,10 @@ struct ContentView: View {
             .frame(width: 44, height: 44)
 
             Button {
+                guard settingsFeedbackID == nil, tabsFeedbackID == nil else { return }
+                let id = UUID()
+                settingsFeedbackID = id
+                store.setFeedbackSurface(.settings(id))
                 showSettings = true
             } label: {
                 Image(systemName: "ellipsis.circle")

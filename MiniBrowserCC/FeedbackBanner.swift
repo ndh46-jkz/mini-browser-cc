@@ -4,79 +4,89 @@ import UIKit
 struct FeedbackBanner: View {
     let message: String
     var detail: String? = nil
+    var icon: String = "info.circle"
     var actionTitle: String? = nil
     var action: (() -> Void)? = nil
     var close: () -> Void
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             if let actionTitle, let action {
-                Button(actionTitle, action: action)
-                    .font(.subheadline.bold())
+                Button(action: action) {
+                    Text(actionTitle).font(.footnote.weight(.medium))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.accentColor)
             }
+            Image(systemName: icon)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(message).font(.subheadline.weight(.semibold)).lineLimit(2)
+                Text(message).font(.footnote).lineLimit(2)
                 if let detail {
-                    Text(detail).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                    Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
-            Spacer(minLength: 4)
+            Spacer(minLength: 0)
             Button(action: close) {
                 Image(systemName: "xmark")
-                    .font(.caption.bold())
-                    .frame(width: 32, height: 32)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .accessibilityLabel("Đóng thông báo")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .padding(.leading, 12)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
         .padding(.horizontal, 14)
-        .padding(.vertical, 6)
-        .transition(.opacity.combined(with: .move(edge: .top)))
+        .padding(.vertical, 4)
+        .transition(.opacity)
     }
 }
 
 struct UndoFeedback: View {
     let store: BrowserStore
     @ObservedObject var state: ContentFeedback
+    let surface: FeedbackSurfaceID
     var importantMessage: String? = nil
     var dismissImportant: (() -> Void)? = nil
-    @State private var collapsed = false
+    var contextMessage: String? = nil
 
     var body: some View {
-        if state.undoDepth > 0 {
-            if collapsed && !state.undoWasStale && importantMessage == nil {
-                Button("Hoàn tác", action: undo)
-                    .buttonStyle(.borderedProminent)
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                FeedbackBanner(message: importantMessage ?? (state.undoWasStale
-                    ? "Dữ liệu đã thay đổi. Thao tác cũ không còn hoàn tác được."
-                    : state.lastAction),
-                               detail: state.undoDepth > 1 ? "\(state.undoDepth) thao tác" : nil,
-                               actionTitle: "Hoàn tác", action: undo) {
+        if state.surface == surface {
+            if let id = state.actionID {
+                let valid = store.canOfferUndo(id, on: surface)
+                let action: (() -> Void)? = valid ? { undo(id) } : nil
+                FeedbackBanner(
+                    message: importantMessage ?? (valid ? state.lastAction : "Thao tác đã thay đổi"),
+                    detail: contextMessage ?? (state.undoDepth > 1 ? "\(state.undoDepth) thao tác" : nil),
+                    icon: valid ? "arrow.uturn.backward" : "exclamationmark.circle",
+                    actionTitle: valid ? "Hoàn tác" : nil, action: action
+                ) {
                     if importantMessage != nil {
                         dismissImportant?()
                     } else {
-                        store.dismissStaleUndo()
-                        collapsed = true
+                        store.dismissUndoFeedback(id, on: surface)
                     }
                 }
-            }
-        } else if state.undoWasStale {
-            FeedbackBanner(message: "Dữ liệu đã thay đổi. Thao tác này không còn hoàn tác được.") {
-                store.dismissStaleUndo()
+                .id(id)
+                .onAppear { store.presentUndoFeedback(id, on: surface) }
+            } else if state.undoWasStale {
+                FeedbackBanner(message: "Thao tác đã thay đổi", icon: "exclamationmark.circle") {
+                    store.dismissUndoFeedback(nil, on: surface)
+                }
             }
         }
     }
 
-    private func undo() {
+    private func undo(_ id: UUID) {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-            store.undoLastAction()
+            _ = store.undoLastAction(id: id, on: surface)
         }
     }
 }
@@ -86,13 +96,15 @@ struct FeedbackSurface<Notice: View>: View {
     @ObservedObject var state: ContentFeedback
     var importantMessage: String? = nil
     var dismissImportant: (() -> Void)? = nil
+    var contextMessage: String? = nil
     @ViewBuilder var notice: () -> Notice
 
     var body: some View {
-        ZStack {
-            UndoFeedback(store: store, state: state, importantMessage: importantMessage,
-                         dismissImportant: dismissImportant)
-            if state.undoDepth == 0 && !state.undoWasStale {
+        if state.surface == .browser {
+            if state.actionID != nil || state.undoWasStale {
+                UndoFeedback(store: store, state: state, surface: .browser, importantMessage: importantMessage,
+                             dismissImportant: dismissImportant, contextMessage: contextMessage)
+            } else {
                 notice()
             }
         }

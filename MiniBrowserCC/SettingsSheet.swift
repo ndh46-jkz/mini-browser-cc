@@ -6,12 +6,14 @@ import WebKit
 
 struct SettingsSheet: View {
     @ObservedObject var store: BrowserStore
+    let feedbackID: UUID
+    @State private var confirmClearVisited = false
     var onTriggerPiP: (() -> Void)? = nil
     @Environment(\.dismiss) var dismiss
     @State private var importText = ""
     @State private var importPreview: ImportPreview?
     @State private var statusMsg = ""
-    @State private var expandedContentStatus: ContentStatusList?
+    @State private var showChecked = false
     @State private var editingChecked: CheckedEntry?
     @State private var checkedNote = ""
     @State private var openRouterKey = ""
@@ -287,8 +289,12 @@ struct SettingsSheet: View {
                 }
                 Button("Giữ lại", role: .cancel) {}
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                UndoFeedback(store: store, state: store.contentFeedback)
+            .overlay(alignment: .bottom) {
+                UndoFeedback(store: store, state: store.contentFeedback, surface: .settings(feedbackID))
+            }
+            .confirmationDialog("Xóa toàn bộ Đã mở?", isPresented: $confirmClearVisited, titleVisibility: .visible) {
+                Button("Xóa toàn bộ", role: .destructive) { store.clearClosedHistory() }
+                Button("Hủy", role: .cancel) {}
             }
             .alert("Ghi chú Đã kiểm tra", isPresented: Binding(
                 get: { editingChecked != nil },
@@ -355,8 +361,8 @@ struct SettingsSheet: View {
                 Text("Không đọc được dữ liệu Đã mở. Tệp gốc vẫn còn.")
                     .foregroundColor(.red)
             }
-            contentStatusHeader(.checked, count: store.checkedEntries.count)
-            if expandedContentStatus == .checked {
+            contentStatusHeader
+            if showChecked {
                 if store.checkedEntries.isEmpty { Text("Chưa có mục đã kiểm tra.").foregroundColor(.secondary) }
                 ForEach(sortedChecked) { entry in
                     VStack(alignment: .leading, spacing: 3) {
@@ -374,29 +380,11 @@ struct SettingsSheet: View {
                     }
                 }
             }
-            contentStatusHeader(.visited, count: store.closedHistoryCount)
-            if expandedContentStatus == .visited {
-                let visited = store.visitedEntries
-                if visited.isEmpty { Text("Chưa có mục Đã mở.").foregroundColor(.secondary) }
-                ForEach(visited) { entry in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Mục ẩn danh")
-                        Text(entry.date, style: .date).font(.caption).foregroundColor(.secondary)
-                    }
-                    .swipeActions {
-                        Button("Xóa", role: .destructive) {
-                            withAnimation(.easeOut(duration: 0.16)) { store.deleteVisitedEntry(entry) }
-                        }
-                    }
-                }
+            LabeledContent("Đã mở", value: "\(store.recordedVisitedCount)")
+            if store.closedHistoryCount > 0 {
+                Button("Xóa toàn bộ Đã mở", role: .destructive) { confirmClearVisited = true }
             }
         }
-    }
-
-    private enum ContentStatusList {
-        case checked, visited
-
-        var title: String { self == .checked ? "Đã kiểm tra" : "Đã mở" }
     }
 
     private var sortedChecked: [CheckedEntry] {
@@ -405,17 +393,17 @@ struct SettingsSheet: View {
         }
     }
 
-    private func contentStatusHeader(_ list: ContentStatusList, count: Int) -> some View {
+    private var contentStatusHeader: some View {
         Button {
             withAnimation(.easeInOut(duration: 0.18)) {
-                expandedContentStatus = expandedContentStatus == list ? nil : list
+                showChecked.toggle()
             }
         } label: {
             HStack {
-                Text(list.title)
+                Text("Đã kiểm tra")
                 Spacer()
-                Text("\(count)").foregroundColor(.secondary)
-                Image(systemName: expandedContentStatus == list ? "chevron.down" : "chevron.right")
+                Text("\(store.checkedEntries.count)").foregroundColor(.secondary)
+                Image(systemName: showChecked ? "chevron.down" : "chevron.right")
             }
         }
     }

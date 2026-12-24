@@ -213,12 +213,22 @@ struct CheckedOpenPrompt: Identifiable, Equatable {
     let origin: UUID?
 }
 
-struct VisitedEntry: Identifiable, Equatable {
-    let id: String
-    let date: Date
+enum FeedbackSurfaceID: Equatable {
+    case browser
+    case tabs(UUID)
+    case settings(UUID)
+}
+
+struct RestoredPageIntent: Equatable {
+    let tabID: UUID
+    let url: String
+
+    func matches(tabID: UUID, url: String) -> Bool { self.tabID == tabID && self.url == url }
 }
 
 final class ContentFeedback: ObservableObject {
+    @Published fileprivate(set) var surface: FeedbackSurfaceID = .browser
+    @Published fileprivate(set) var actionID: UUID?
     @Published fileprivate(set) var undoDepth = 0
     @Published fileprivate(set) var undoWasStale = false
     fileprivate(set) var lastAction = ""
@@ -705,6 +715,7 @@ final class BrowserStore: ObservableObject {
     private func replaceTab(_ tab: BrowserTab, at index: Int) {
         let previous = tabs[index]
         guard previous != tab else { return }
+        if restoredPage?.tabID == tab.id, previous.urlString != tab.urlString { restoredPage = nil }
         if previous.groupRootID != tab.groupRootID {
             var updated = tabs
             updated[index] = tab
@@ -809,7 +820,10 @@ final class BrowserStore: ObservableObject {
     }
     /// v0.2.7: Mặc định TẮT khi còn đang xếp lại URL từ Cốc Cốc/Safari. Khi TẮT sẽ ngừng ghi luôn vào kho phụ `seen_closed_hashes.json`.
     @Published var trackClosedHistory: Bool = false {
-        didSet { if oldValue != trackClosedHistory { markStateDirty() } }
+        didSet {
+            if oldValue != trackClosedHistory { markStateDirty() }
+            if !trackClosedHistory, activeSeenToast?.isChecked == false { dismissSeenToast() }
+        }
     }
     /// v0.2.8: Công tắc 2 pha khi đóng tab đang mở (mặc định: tab vừa xem gần đây).
     @Published var closeTabJumpMode: CloseTabJumpMode = .recent {
@@ -840,7 +854,17 @@ final class BrowserStore: ObservableObject {
         didSet { if oldValue != blockedMediaPatterns { markStateDirty() } }
     }
     let contentFeedback = ContentFeedback()
-    private var undoActions: [(title: String, undo: (BrowserStore) -> Bool)] = []
+    private struct UndoAction {
+        let id = UUID()
+        let title: String
+        let isValid: (BrowserStore) -> Bool
+        let undo: (BrowserStore) -> Bool
+        var expiresAt: TimeInterval?
+    }
+    private var undoActions: [UndoAction] = []
+    private var undoExpiry: DispatchWorkItem?
+    private var undoExpiryID: UUID?
+    private var restoredPage: RestoredPageIntent?
     @Published private(set) var closedHistoryCount = 0
     @Published private(set) var closedHistoryReadFailed = false
     @Published var blockCheckedContent = false {
@@ -932,10 +956,7 @@ final class BrowserStore: ObservableObject {
     @discardableResult
     func interceptCheckedOpen(_ url: String) -> Bool {
         guard checkedEntry(for: url) != nil else { return false }
-        if !blockCheckedContent {
-            showSeenToastIfNeeded(for: url)
-            return false
-        }
+        guard blockCheckedContent else { return false }
         checkedOpenPrompt = CheckedOpenPrompt(url: url, origin: presentedTabID)
         return true
     }
@@ -1139,19 +1160,20 @@ final class BrowserStore: ObservableObject {
         }
     }
 
-    func showDuplicateToast(for tab: BrowserTab, customMessage: String? = nil) {
+    func showDuplicateToast(for tab: BrowserTab, customMessage: String? = nil, didNavigate: Bool = true) {
         let inSystem = tab.groupRootID != nil || childrenByRoot[tab.id] != nil
-        let msg = customMessage ?? (inSystem ? "Tab này đã mở sẵn ở nhóm khác — đã chuyển tới" : "Tab này đã mở sẵn — đã chuyển tới")
+        let wasSelected = didNavigate && presentedTabID == tab.id
+        let msg = customMessage ?? (wasSelected
+            ? (inSystem ? "Đã chuyển tới nhóm tab có sẵn" : "Đã chuyển tới tab có sẵn")
+            : "Tab đã có sẵn")
         let displayTitle = tab.title.isEmpty ? tab.domain : tab.title
         dupToastDismissWorkItem?.cancel()
+        let toast = DuplicateTabToast(tabID: tab.id, title: displayTitle, message: msg)
         withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-            activeDuplicateToast = DuplicateTabToast(
-                tabID: tab.id,
-                title: displayTitle,
-                message: msg
-            )
+            activeDuplicateToast = toast
         }
         let work = DispatchWorkItem { [weak self] in
+            guard self?.activeDuplicateToast?.id == toast.id else { return }
             withAnimation(.easeOut(duration: 0.2)) {
                 self?.activeDuplicateToast = nil
             }
@@ -1160,7 +1182,8 @@ final class BrowserStore: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
     }
 
-    func dismissDuplicateToast() {
+    func dismissDuplicateToast(id: UUID? = nil) {
+        guard id == nil || activeDuplicateToast?.id == id else { return }
         dupToastDismissWorkItem?.cancel()
         withAnimation(.easeOut(duration: 0.15)) {
             activeDuplicateToast = nil
@@ -1197,8 +1220,10 @@ final class BrowserStore: ObservableObject {
             if let adopted = adoptStandaloneTab(existing, into: targetRootID) {
                 if activate {
                     selectTab(adopted.id)
-                    showDuplicateToast(for: adopted, customMessage: "Đã thêm vào nhóm")
-                } else {
+                    if !showSeenToastIfNeeded(for: resolved) {
+                        showDuplicateToast(for: adopted, customMessage: "Đã thêm vào nhóm")
+                    }
+                } else if !showSeenToastIfNeeded(for: resolved) {
                     showOpenedToast(tabID: adopted.id, label: "Đã thêm vào nhóm (nền)")
                 }
                 return adopted
@@ -1206,7 +1231,7 @@ final class BrowserStore: ObservableObject {
             if activate {
                 selectTab(existing.id)
             }
-            showDuplicateToast(for: existing)
+            if !showSeenToastIfNeeded(for: resolved) { showDuplicateToast(for: existing, didNavigate: activate) }
             return existing
         }
         let tabTitle = resolved == URLNormalizer.homeURL ? "Trang chủ" : title
@@ -1219,7 +1244,8 @@ final class BrowserStore: ObservableObject {
         )
         if targetRootID != nil { newChildIDs.insert(tab.id) }
         replaceTabs([tab] + tabs, selecting: activate ? tab.id : activeTabID)
-        if !activate {
+        let hasStatus = showSeenToastIfNeeded(for: resolved)
+        if !activate && !hasStatus {
             showOpenedToast(tabID: tab.id, label: targetRootID == nil ? "Đã mở tab ngoài" : "Đã mở tab trong nhóm")
         }
         return tab
@@ -1241,14 +1267,14 @@ final class BrowserStore: ObservableObject {
         adopted.prevTabID = nil
         let before = tabs[index]
         replaceTab(adopted, at: index)
-        registerUndo("Đã thêm vào nhóm") { store in
-            guard let index = store.positions[adopted.id] else { return false }
-            var live = store.tabs[index]
-            let lastAccessed = live.lastAccessedAt
+        registerUndo("Đã thêm vào nhóm", valid: { store in
+            guard var live = store.tab(withID: adopted.id) else { return false }
             live.lastAccessedAt = adopted.lastAccessedAt
-            guard live == adopted else { return false }
+            return live == adopted
+        }) { store in
+            guard let index = store.positions[adopted.id] else { return false }
             var restored = before
-            restored.lastAccessedAt = lastAccessed
+            restored.lastAccessedAt = store.tabs[index].lastAccessedAt
             store.replaceTab(restored, at: index)
             store.dismissDuplicateToast()
             return true
@@ -1498,6 +1524,7 @@ final class BrowserStore: ObservableObject {
         }
         var survivors = tabs.compactMap(plan.project)
         var selection = activeTabID
+        if activeTabID.map(plan.closing.contains) == true || !entries.isEmpty { dismissSeenToast() }
         var placeholder: BrowserTab?
         if survivors.isEmpty {
             let fresh = BrowserTab(urlString: URLNormalizer.homeURL, title: "Trang chủ")
@@ -1508,6 +1535,7 @@ final class BrowserStore: ObservableObject {
             selection = nextActiveTabID(afterClosing: closing, among: survivors)
         }
         newChildIDs.subtract(plan.closing)
+        if let intent = restoredPage, plan.closing.contains(intent.tabID) { restoredPage = nil }
         replaceTabs(survivors, selecting: selection)
         recordClosedTabs(closing)
         for tab in closing { onTabClosed?(tab.id) }
@@ -1523,19 +1551,24 @@ final class BrowserStore: ObservableObject {
             let restoredKeys = Set(removed.lazy.map(\.tab).filter { !$0.isHome && !URLNormalizer.isDedupExempt($0.urlString) }
                 .map(\.normalizedKey))
             let expectedDuplicates = Dictionary(uniqueKeysWithValues: restoredKeys.map { ($0, urlIndex.byKey[$0] ?? []) })
-            registerUndo(addedChecked.isEmpty && entries.isEmpty ? "Đã đóng tab" : "Đã đóng & Đã kiểm tra") { store in
+            let valid: (BrowserStore) -> Bool = { store in
+                removed.allSatisfy({ store.tab(withID: $0.tab.id) == nil }) &&
+                expectedDuplicates.allSatisfy({ store.urlIndex.byKey[$0.key, default: []] == $0.value }) &&
+                moved.allSatisfy({ id, expected in
+                    guard let current = store.tab(withID: id) else { return false }
+                    if graph[id]?.groupRootID != nil, current.groupRootID == nil,
+                       store.childrenByRoot[id, default: []].contains(where: { graph[$0] == nil }) {
+                        return false
+                    }
+                    return current.groupRootID == expected.groupRootID &&
+                        current.wasAdopted == expected.wasAdopted && current.urlString == expected.urlString
+                }) &&
+                entries.allSatisfy({ store.checkedEntry(for: $0.displayURL) == $0 }) &&
+                changedKeys.allSatisfy({ store.closedHistory[$0] == expectedVisited[$0] })
+            }
+            registerUndo(entries.isEmpty ? "Đã đóng tab" : "Đã đóng & Đã kiểm tra", valid: valid) { store in
                 let metric = store.diagnostics.begin()
                 defer { store.diagnostics.end(.tabUndo, metric) }
-                guard removed.allSatisfy({ store.tab(withID: $0.tab.id) == nil }),
-                      expectedDuplicates.allSatisfy({ store.urlIndex.byKey[$0.key, default: []] == $0.value }),
-                      moved.allSatisfy({ id, expected in
-                          guard let current = store.tab(withID: id) else { return false }
-                          return current.groupRootID == expected.groupRootID &&
-                              current.wasAdopted == expected.wasAdopted && current.urlString == expected.urlString
-                      }),
-                      entries.allSatisfy({ store.checkedEntry(for: $0.displayURL) == $0 }),
-                      changedKeys.allSatisfy({ store.closedHistory[$0] == expectedVisited[$0] })
-                else { return false }
                 var restored = store.tabs.map { tab in
                     guard let before = graph[tab.id] else { return tab }
                     var restored = tab
@@ -1563,64 +1596,162 @@ final class BrowserStore: ObservableObject {
                 store.newChildIDs.formUnion(beforeNewChildren)
                 let previousSelection = store.activeTabID == selection ? beforeActive : store.activeTabID
                 let validSelection = previousSelection.flatMap { id in restored.contains { $0.id == id } ? id : nil }
-                store.replaceTabs(restored, selecting: validSelection ?? restored.first?.id, touchSelection: false)
+                let restoredSelection = validSelection ?? restored.first?.id
+                if store.transientSession?.isPresented != true,
+                   let restoredActive = removed.first(where: { $0.tab.id == restoredSelection })?.tab,
+                   !restoredActive.isHome {
+                    store.restoredPage = RestoredPageIntent(tabID: restoredActive.id, url: restoredActive.urlString)
+                }
+                store.replaceTabs(restored, selecting: restoredSelection, touchSelection: false)
                 return true
             }
         }
         if let entry = entries.last { showCheckedToast(for: entry) }
     }
 
-    private func registerUndo(_ title: String, _ action: @escaping (BrowserStore) -> Bool) {
-        undoActions.append((title, action))
-        contentFeedback.undoWasStale = false
-        contentFeedback.lastAction = title
+    func takeRestoredPage(for tabID: UUID, url: String) -> RestoredPageIntent? {
+        guard let intent = restoredPage, intent.tabID == tabID else { return nil }
+        restoredPage = nil
+        return intent.matches(tabID: tabID, url: url) && tab(withID: tabID)?.urlString == url ? intent : nil
+    }
+
+    func setFeedbackSurface(_ surface: FeedbackSurfaceID) {
+        guard contentFeedback.surface != surface else { return }
+        clearUndoFeedback()
+        dismissCheckedToast()
+        dismissOpenedToast()
+        dismissDuplicateToast()
+        dismissSeenToast()
+        contentFeedback.surface = surface
+    }
+
+    func endFeedbackSurface(_ surface: FeedbackSurfaceID) {
+        guard contentFeedback.surface == surface else { return }
+        setFeedbackSurface(.browser)
+    }
+
+    private func publishUndoFeedback() {
+        contentFeedback.lastAction = undoActions.last?.title ?? ""
         contentFeedback.undoDepth = undoActions.count
+        contentFeedback.actionID = undoActions.last?.id
+    }
+
+    private func clearUndoFeedback() {
+        undoExpiry?.cancel()
+        undoExpiry = nil
+        undoExpiryID = nil
+        undoActions.removeAll()
+        contentFeedback.undoWasStale = false
+        publishUndoFeedback()
+    }
+
+    func dismissUndoFeedback(_ id: UUID?, on surface: FeedbackSurfaceID) {
+        guard contentFeedback.surface == surface, contentFeedback.actionID == id,
+              id != nil || contentFeedback.undoWasStale else { return }
+        if let action = undoActions.last, !action.isValid(self) {
+            discardInvalidUndo()
+            contentFeedback.undoWasStale = false
+            return
+        }
+        clearUndoFeedback()
+        dismissCheckedToast()
+        dismissDuplicateToast()
+        dismissOpenedToast()
+        dismissSeenToast()
+    }
+
+    private func removeExpiredUndo(at now: TimeInterval) {
+        let oldCount = undoActions.count
+        undoActions.removeAll { $0.expiresAt.map { $0 <= now } ?? false }
+        if oldCount != undoActions.count { publishUndoFeedback() }
+    }
+
+    func expireUndoFeedback(_ id: UUID, at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard contentFeedback.surface == .browser,
+              let deadline = undoActions.first(where: { $0.id == id })?.expiresAt, deadline <= now else { return }
+        removeExpiredUndo(at: now)
+        scheduleUndoExpiry(at: now)
+    }
+
+    func presentUndoFeedback(_ id: UUID, on surface: FeedbackSurfaceID,
+                             at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard contentFeedback.surface == surface, undoActions.last?.id == id else { return }
+        removeExpiredUndo(at: now)
+        discardInvalidUndo()
+        guard surface == .browser, let index = undoActions.indices.last else { return }
+        guard undoActions[index].id == id else { return }
+        if undoActions[index].expiresAt == nil { undoActions[index].expiresAt = now + 3 }
+        scheduleUndoExpiry(at: now)
+    }
+
+    private func scheduleUndoExpiry(at now: TimeInterval) {
+        undoExpiry?.cancel()
+        undoExpiry = nil
+        undoExpiryID = nil
+        guard let first = undoActions.filter({ $0.expiresAt != nil })
+            .min(by: { ($0.expiresAt ?? .infinity) < ($1.expiresAt ?? .infinity) }),
+              let deadline = first.expiresAt else { return }
+        let scheduleID = UUID()
+        let actionID = first.id
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.undoExpiryID == scheduleID else { return }
+            self.expireUndoFeedback(actionID)
+        }
+        undoExpiryID = scheduleID
+        undoExpiry = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, deadline - now), execute: work)
+    }
+
+    private func registerUndo(_ title: String, valid: @escaping (BrowserStore) -> Bool = { _ in true },
+                              _ action: @escaping (BrowserStore) -> Bool) {
+        undoActions.append(UndoAction(title: title, isValid: valid, undo: action))
+        contentFeedback.undoWasStale = false
+        publishUndoFeedback()
+    }
+
+    func canOfferUndo(_ id: UUID, on surface: FeedbackSurfaceID) -> Bool {
+        guard contentFeedback.surface == surface, let action = undoActions.last, action.id == id else { return false }
+        return action.isValid(self)
+    }
+
+    private func discardInvalidUndo() {
+        var discarded = false
+        while let action = undoActions.last, !action.isValid(self) {
+            undoActions.removeLast()
+            discarded = true
+        }
+        if discarded {
+            contentFeedback.undoWasStale = undoActions.isEmpty
+            publishUndoFeedback()
+        }
     }
 
     @discardableResult
-    func undoLastAction() -> Bool {
-        guard let action = undoActions.popLast() else { return false }
-        defer {
-            contentFeedback.lastAction = undoActions.last?.title ?? ""
-            contentFeedback.undoDepth = undoActions.count
-        }
-        let restored = action.undo(self)
-        contentFeedback.undoWasStale = !restored
+    func undoLastAction(id: UUID? = nil, on surface: FeedbackSurfaceID? = nil,
+                        at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard surface == nil || surface == contentFeedback.surface,
+              id == nil || id == undoActions.last?.id else { return false }
+        removeExpiredUndo(at: now)
+        guard let action = undoActions.last, id == nil || action.id == id else { return false }
+        undoActions.removeLast()
+        let restored = action.isValid(self) && action.undo(self)
+        discardInvalidUndo()
+        contentFeedback.undoWasStale = !restored && undoActions.isEmpty
+        publishUndoFeedback()
+        scheduleUndoExpiry(at: now)
         return restored
-    }
-
-    func dismissStaleUndo() {
-        contentFeedback.undoWasStale = false
     }
 
     func deleteCheckedEntry(_ id: UUID) {
         guard let index = checkedEntries.firstIndex(where: { $0.id == id }) else { return }
         let entry = checkedEntries.remove(at: index)
-        registerUndo("Đã xóa mục Đã kiểm tra") { store in
-            guard !store.checkedEntries.contains(where: { $0.id == id || $0.normalizedURL == entry.normalizedURL }),
-                  store.closedHistory[store.contentHash(normalizedURL: entry.normalizedURL)] == nil else { return false }
+        registerUndo("Đã xóa mục Đã kiểm tra", valid: { store in
+            !store.checkedEntries.contains(where: { $0.id == id || $0.normalizedURL == entry.normalizedURL }) &&
+                store.closedHistory[store.contentHash(normalizedURL: entry.normalizedURL)] == nil
+        }) { store in
             store.checkedEntries.insert(entry, at: min(index, store.checkedEntries.count))
             return true
         }
-    }
-
-    func deleteVisitedEntry(_ entry: VisitedEntry) {
-        guard closedHistory[entry.id] == entry.date else { return }
-        closedHistory.removeValue(forKey: entry.id)
-        registerUndo("Đã xóa mục Đã mở") { store in
-            guard store.closedHistory[entry.id] == nil,
-                  !store.checkedEntries.contains(where: { store.contentHash(normalizedURL: $0.normalizedURL) == entry.id })
-            else { return false }
-            store.closedHistory[entry.id] = entry.date
-            return true
-        }
-    }
-
-    var visitedEntries: [VisitedEntry] {
-        let cutoff = Date().addingTimeInterval(-closedHistoryTTL)
-        return closedHistory.compactMap { key, date in
-            date >= cutoff ? VisitedEntry(id: key, date: date) : nil
-        }.sorted { $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date }
     }
 
     var tabListActiveRootID: UUID? { tabListActiveRootID(in: tabListSnapshot()) }
@@ -1720,10 +1851,12 @@ final class BrowserStore: ObservableObject {
 
     func showCheckedToast(for entry: CheckedEntry) {
         toastDismissWorkItem?.cancel()
+        let toast = CheckedToast(entryID: entry.id, displayURL: entry.displayURL)
         withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-            activeCheckedToast = CheckedToast(entryID: entry.id, displayURL: entry.displayURL)
+            activeCheckedToast = toast
         }
         let work = DispatchWorkItem { [weak self] in
+            guard self?.activeCheckedToast?.id == toast.id else { return }
             withAnimation(.easeOut(duration: 0.2)) {
                 self?.activeCheckedToast = nil
             }
@@ -1732,7 +1865,8 @@ final class BrowserStore: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
     }
 
-    func dismissCheckedToast() {
+    func dismissCheckedToast(id: UUID? = nil) {
+        guard id == nil || activeCheckedToast?.id == id else { return }
         toastDismissWorkItem?.cancel()
         withAnimation(.easeOut(duration: 0.15)) {
             activeCheckedToast = nil
@@ -1742,10 +1876,12 @@ final class BrowserStore: ObservableObject {
     func showOpenedToast(tabID: UUID, label: String) {
         guard positions[tabID] != nil, !pendingDeletedIDs.contains(tabID) else { return }
         openToastDismissWorkItem?.cancel()
+        let toast = OpenedTabToast(tabID: tabID, label: label)
         withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-            activeOpenedToast = OpenedTabToast(tabID: tabID, label: label)
+            activeOpenedToast = toast
         }
         let work = DispatchWorkItem { [weak self] in
+            guard self?.activeOpenedToast?.id == toast.id else { return }
             withAnimation(.easeOut(duration: 0.2)) {
                 self?.activeOpenedToast = nil
             }
@@ -1754,7 +1890,8 @@ final class BrowserStore: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.4, execute: work)
     }
 
-    func dismissOpenedToast() {
+    func dismissOpenedToast(id: UUID? = nil) {
+        guard id == nil || activeOpenedToast?.id == id else { return }
         openToastDismissWorkItem?.cancel()
         withAnimation(.easeOut(duration: 0.15)) {
             activeOpenedToast = nil
@@ -1839,10 +1976,10 @@ final class BrowserStore: ObservableObject {
         }
     }
 
-    func closedDate(for urlString: String) -> Date? {
+    func closedDate(for urlString: String, now: Date = Date()) -> Date? {
         guard trackClosedHistory, isEligibleForSeenHistory(urlString) else { return nil }
         guard let date = closedHistory[urlHash(urlString)],
-              date >= Date().addingTimeInterval(-closedHistoryTTL) else { return nil }
+              date >= now.addingTimeInterval(-closedHistoryTTL) else { return nil }
         return date
     }
 
@@ -1850,38 +1987,37 @@ final class BrowserStore: ObservableObject {
         closedHistory.removeAll()
     }
 
-    /// Thứ tự ưu tiên: Đang mở (tầng 1) > Đã check > Đã đóng (mỗi lần chỉ hiện 1 cảnh báo, không chồng toast).
-    func showSeenToastIfNeeded(for urlString: String) {
-        guard activeDuplicateToast == nil, activeCheckedToast == nil else { return }
+    var recordedVisitedCount: Int {
+        let cutoff = Date().addingTimeInterval(-closedHistoryTTL)
+        return closedHistory.values.reduce(0) { $0 + ($1 >= cutoff ? 1 : 0) }
+    }
 
-        let df = DateFormatter()
-        df.dateFormat = "dd/MM/yyyy"
-
+    @discardableResult
+    func showSeenToastIfNeeded(for urlString: String) -> Bool {
         if let entry = checkedEntry(for: urlString) {
-            let title = entry.checkedAt.map { "Đã kiểm tra (\(df.string(from: $0)))" } ?? "Đã kiểm tra"
-            let subtitle = entry.note.isEmpty ? entry.displayURL : entry.note
-            presentSeenToast(SeenLinkToast(
-                title: title,
-                subtitle: subtitle,
-                isChecked: true
-            ))
-        } else if let closedAt = closedDate(for: urlString) {
-            let dateText = df.string(from: closedAt)
+            presentSeenToast(SeenLinkToast(title: "Đã kiểm tra", subtitle: entry.note.isEmpty ? entry.displayURL : entry.note,
+                                          isChecked: true))
+        } else if let date = closedDate(for: urlString) {
             let host = URL(string: urlString)?.host ?? urlString
-            presentSeenToast(SeenLinkToast(
-                title: "Đã mở (\(dateText))",
-                subtitle: host,
-                isChecked: false
-            ))
+            presentSeenToast(SeenLinkToast(title: "Đã mở", subtitle: "\(host) · \(date.formatted(date: .numeric, time: .omitted))",
+                                          isChecked: false))
+        } else {
+            dismissSeenToast()
+            return false
         }
+        return true
     }
 
     private func presentSeenToast(_ toast: SeenLinkToast) {
+        if let active = activeSeenToast, active.title == toast.title, active.subtitle == toast.subtitle { return }
         seenToastDismissWorkItem?.cancel()
+        dismissDuplicateToast()
+        dismissOpenedToast()
         withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
             activeSeenToast = toast
         }
         let work = DispatchWorkItem { [weak self] in
+            guard self?.activeSeenToast?.id == toast.id else { return }
             withAnimation(.easeOut(duration: 0.2)) {
                 self?.activeSeenToast = nil
             }
@@ -1890,7 +2026,9 @@ final class BrowserStore: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.6, execute: work)
     }
 
-    func dismissSeenToast() {
+    func dismissSeenToast(id: UUID? = nil) {
+        guard id == nil || activeSeenToast?.id == id else { return }
+        guard activeSeenToast != nil else { return }
         seenToastDismissWorkItem?.cancel()
         withAnimation(.easeOut(duration: 0.15)) {
             activeSeenToast = nil
@@ -2070,9 +2208,8 @@ final class BrowserStore: ObservableObject {
         pendingTabCloses.removeAll()
         pendingDeletedIDs.removeAll()
         newChildIDs.removeAll()
-        undoActions.removeAll()
-        contentFeedback.undoDepth = 0
-        contentFeedback.undoWasStale = false
+        clearUndoFeedback()
+        restoredPage = nil
         checkedEntries.removeAll()
         clearClosedHistory()
         pendingMediaURLs.removeAll()

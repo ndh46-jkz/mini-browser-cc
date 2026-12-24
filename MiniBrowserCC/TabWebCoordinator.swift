@@ -42,6 +42,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
     private var proposedPromotion: TransientNavigationIntent?
     private var promotion: (intent: TransientNavigationIntent, navigation: WKNavigation, redirected: Bool)?
     private var explicitTarget: URL?
+    private var restoredTarget: URL?
 
     private func takeTrustedLink(to url: URL, in view: WKWebView) -> Bool {
         defer { linkGesture = nil }
@@ -126,8 +127,10 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
 
     func observes(_ view: WKWebView) -> Bool { observedView === view }
 
-    func load(_ request: URLRequest, in view: WKWebView, explicitTransientNavigation: Bool = false) {
-        guard observes(view) else { return }
+    @discardableResult
+    func load(_ request: URLRequest, in view: WKWebView, explicitTransientNavigation: Bool = false,
+              restoring: Bool = false) -> WKNavigation? {
+        guard observes(view) else { return nil }
         pageEpoch.invalidate()
         imageGesture = nil
         suppressMetadata = true
@@ -135,9 +138,14 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         promotion = nil
         proposedPromotion = nil
         explicitTarget = explicitTransientNavigation ? request.url : nil
+        restoredTarget = restoring ? request.url : nil
         requestedNavigation = view.load(request)
         currentNavigation = requestedNavigation
-        if requestedNavigation == nil { suppressMetadata = false }
+        if requestedNavigation == nil {
+            suppressMetadata = false
+            restoredTarget = nil
+        }
+        return requestedNavigation
     }
 
     func selectedController(for view: WKWebView) -> WebController? {
@@ -197,6 +205,12 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
             return
         }
         proposedPromotion = nil
+        let isRestore = restoredTarget == url && action.navigationType == .other
+        restoredTarget = nil
+        if isRestore {
+            decisionHandler(.allow)
+            return
+        }
         let fromAddressBar = explicitTarget == url
         explicitTarget = nil
         let link = action.navigationType == .linkActivated && action.sourceFrame.isMainFrame
@@ -240,6 +254,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         }
         proposedPromotion = nil
         explicitTarget = nil
+        restoredTarget = nil
         linkGesture = nil
         navigationTiming = Diagnostics.shared.begin(operation: true)
         Diagnostics.shared.point(.navigationStart, in: navigationTiming)
@@ -424,8 +439,11 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
            let ctrl = selectedController(for: webView),
            accepted.intent.accepts(finalURL: webView.url, httpStatus: ctrl.lastHTTPStatus, redirected: accepted.redirected) {
             let target = accepted.intent.destination.absoluteString
-            bridge?.store?.promoteTransient(accepted.intent.sessionID, tabID: tab.id,
-                                           url: target, title: webView.title ?? target)
+            if let store = bridge?.store,
+               store.promoteTransient(accepted.intent.sessionID, tabID: tab.id, url: target,
+                                      title: webView.title ?? target) {
+                store.showSeenToastIfNeeded(for: target)
+            }
         }
         Diagnostics.shared.end(.navigationFinish, commitTiming)
         if initialChildNavigation === navigation {
