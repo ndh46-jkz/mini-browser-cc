@@ -6,6 +6,8 @@ struct HomeView: View {
     var onNavigate: (String) -> Void
     var onOpenBasecore: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showPersonalTools = false
     @State private var queryText = ""
     @State private var showImagePicker = false
     @State private var showAddBookmark = false
@@ -96,7 +98,7 @@ struct HomeView: View {
                         .shadow(color: .black.opacity(0.05), radius: 8, y: 3)
 
                         Button {
-                            withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
                                 showImagePicker.toggle()
                             }
                         } label: {
@@ -233,6 +235,18 @@ struct HomeView: View {
                     }
                 }
 
+                Button {
+                    showPersonalTools = true
+                } label: {
+                    Label("Công cụ cá nhân", systemImage: "wrench.and.screwdriver")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .background(Color(.secondarySystemGroupedBackground),
+                                    in: RoundedRectangle(cornerRadius: 13))
+                }
+                .buttonStyle(.plain)
+
                 // Read-only Basecore Card (chỉ hiện khi đã liên kết thư mục hoặc có bản backup cục bộ)
                 if hasAvailableBasecore {
                 Button {
@@ -277,10 +291,15 @@ struct HomeView: View {
         .background(Color(.systemGroupedBackground))
         .onTapGesture {
             if showImagePicker {
-                withAnimation(.easeOut(duration: 0.15)) {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
                     showImagePicker = false
                 }
             }
+        }
+        .alert("Công cụ cá nhân", isPresented: $showPersonalTools) {
+            Button("Xong", role: .cancel) {}
+        } message: {
+            Text("Chưa có công cụ mới trong phiên bản này.")
         }
         .alert(editingBookmark == nil ? "Thêm dấu trang" : "Sửa dấu trang", isPresented: $showAddBookmark) {
             TextField("Tên hiển thị", text: $bmTitle)

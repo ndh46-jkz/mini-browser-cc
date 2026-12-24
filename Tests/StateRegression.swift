@@ -1,4 +1,8 @@
 import Foundation
+import CryptoKit
+#if canImport(Combine)
+import Combine
+#endif
 
 @main
 struct StateRegression {
@@ -7,6 +11,10 @@ struct StateRegression {
         let dir = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try files.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? files.removeItem(at: dir) }
+        if CommandLine.arguments.contains("--diagnostics-benchmark") {
+            try benchmarkDiagnostics(in: dir)
+            return
+        }
         let main = dir.appendingPathComponent("minibrowser_state.json")
         let backup = main.appendingPathExtension("bak")
         func read(_ url: URL) throws -> Data { try Data(contentsOf: url) }
@@ -19,7 +27,7 @@ struct StateRegression {
         let parent = BrowserTab(urlString: "https://example.org/a", title: "A", groupTag: "A")
         let child = BrowserTab(urlString: "https://example.org/b", title: "B", groupRootID: parent.id, groupTag: "B")
         store.replaceTabs([parent, child])
-        store.activeTabID = child.id
+        store.selectTab(child.id)
         store.bookmarks = []
         store.checkedEntries = [CheckedEntry(normalizedURL: "test", displayURL: "test", note: "note")]
         store.flushSaveState()
@@ -96,7 +104,7 @@ struct StateRegression {
             large.append(contentsOf: [root, leaf])
         }
         restored.replaceTabs(large)
-        restored.activeTabID = large.last?.id
+        restored.selectTab(large.last?.id)
         restored.bookmarks = [BookmarkItem(title: "Example", urlString: "https://example.org")]
         restored.autoPiPOnFullscreen = true
         restored.flushSaveState()
@@ -117,6 +125,17 @@ struct StateRegression {
         if CommandLine.arguments.count == 2 {
             try files.copyItem(at: main, to: URL(fileURLWithPath: CommandLine.arguments[1]))
         }
+        for count in [800, 2_000, 5_000] {
+            let persistence = dir.appendingPathComponent("persistence-\(count)")
+            try files.createDirectory(at: persistence, withIntermediateDirectories: false)
+            try verifyPersistence(in: persistence, tabCount: count)
+        }
+        for size in [800, 1_400, 2_000, 5_000] {
+            let directory = dir.appendingPathComponent("presentation-\(size)")
+            try files.createDirectory(at: directory, withIntermediateDirectories: false)
+            try verifyTabPresentation(in: directory, size: size)
+        }
+        try verifyNativeHome(in: dir.appendingPathComponent("native-home"))
         let dedupDirectory = dir.appendingPathComponent("dedup")
         try files.createDirectory(at: dedupDirectory, withIntermediateDirectories: false)
         try verifyDeduplication(in: dedupDirectory)
@@ -135,14 +154,728 @@ struct StateRegression {
         precondition(smartBack.smartBackParent(for: newChild) == mother.id)
         precondition(smartBack.consumeNewChild(newChild.id))
         precondition(!smartBack.consumeNewChild(newChild.id))
+        let standalone = smartBack.openNewTab(urlString: "https://example.org/adopted")
+        let adopted = smartBack.adoptStandaloneTab(standalone, into: mother.id)!
+        precondition(adopted.wasAdopted == true && !smartBack.isNewChild(adopted.id))
+        precondition(smartBack.smartBackParent(for: adopted) == mother.id)
         let backgroundChild = smartBack.openChildTab(urlString: "https://example.org/background", from: mother, activate: false)
         smartBack.flushSaveState()
         let restoredChildStore = BrowserStore(documents: smartBackDirectory)
         precondition(!restoredChildStore.isNewChild(backgroundChild.id))
         precondition(restoredChildStore.smartBackParent(for: backgroundChild) == mother.id)
+        precondition(restoredChildStore.tab(withID: adopted.id)?.wasAdopted == true)
+        precondition(!restoredChildStore.isNewChild(newChild.id))
         restoredChildStore.replaceTabs(restoredChildStore.tabs.filter { $0.id != mother.id })
         precondition(restoredChildStore.smartBackParent(for: backgroundChild) == nil)
+        let contentDirectory = dir.appendingPathComponent("content-status")
+        try files.createDirectory(at: contentDirectory, withIntermediateDirectories: false)
+        try verifyContentAndTransient(in: contentDirectory)
+        let feedbackDirectory = dir.appendingPathComponent("feedback-lifecycle")
+        try files.createDirectory(at: feedbackDirectory, withIntermediateDirectories: false)
+        try verifyFeedbackLifecycle(in: feedbackDirectory)
         print("State regression passed")
+    }
+
+    private static func verifyContentAndTransient(in dir: URL) throws {
+        let diagnostics = Diagnostics(directory: nil)
+        let files = FileManager.default
+        let state = dir.appendingPathComponent("minibrowser_state.json")
+        let sidecar = dir.appendingPathComponent("seen_closed_hashes.json")
+        let primary = BrowserTab(urlString: "https://example.test/checked", title: "Checked")
+        let old = BrowserTab(urlString: "https://example.test/old", title: "Old")
+        let normal = BrowserTab(urlString: primary.urlString, title: "Existing")
+        let other = BrowserTab(urlString: "https://example.test/other", title: "Other")
+        func hash(_ key: String) -> String {
+            SHA256.hash(data: Data(key.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+        }
+        let overlap = hash(primary.normalizedKey)
+        let oldHash = hash(old.normalizedKey)
+        let legacyDate = Date(timeIntervalSinceReferenceDate: floor(Date().timeIntervalSinceReferenceDate - 10))
+        let legacy = try JSONEncoder().encode([overlap: legacyDate, oldHash: legacyDate])
+        try legacy.write(to: sidecar)
+        let seed = BrowserStore(documents: dir, diagnostics: diagnostics)
+        seed.replaceTabs([normal, other])
+        seed.selectTab(other.id)
+        seed.checkedEntries = [CheckedEntry(normalizedURL: primary.normalizedKey,
+                                            displayURL: primary.urlString, note: "Legacy", checkedAt: nil)]
+        seed.flushSaveState()
+        var payload = try JSONSerialization.jsonObject(with: Data(contentsOf: state)) as! [String: Any]
+        payload["visitedHashes"] = nil
+        payload["blockCheckedContent"] = nil
+        let oldSnapshot = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        try oldSnapshot.write(to: state)
+        let store = BrowserStore(documents: dir, diagnostics: diagnostics)
+        precondition(store.tabs.map(\.id) == [normal.id, other.id] && store.activeTabID == other.id)
+        precondition(!store.trackClosedHistory && !store.blockCheckedContent)
+        precondition(store.checkedEntries.only?.checkedAt == nil)
+        precondition(store.recordedVisitedCount == 1 && store.closedDate(for: old.urlString) == nil)
+        store.flushSaveState()
+        let backup = try Data(contentsOf: state.appendingPathExtension("before-content-status"))
+        let sidecarReadback = try Data(contentsOf: sidecar)
+        precondition(backup == oldSnapshot && sidecarReadback == legacy)
+        let reopened = BrowserStore(documents: dir, diagnostics: diagnostics)
+        precondition(reopened.recordedVisitedCount == store.recordedVisitedCount)
+        precondition(reopened.checkedEntries == store.checkedEntries)
+
+        let list = store.tabListSnapshot()
+        let revision = store.tabListChanges.revision
+        let legacyChecked = store.checkedEntries[0]
+        store.deleteCheckedEntry(legacyChecked.id)
+        store.showOpenedToast(tabID: other.id, label: "Informational")
+        precondition(store.contentFeedback.undoDepth == 1)
+        precondition(store.tabListChanges.revision == revision && store.tabListSnapshot() === list)
+        precondition(store.undoLastAction() && store.checkedEntries == [legacyChecked])
+        precondition(store.closedDate(for: primary.urlString) == nil)
+
+        store.trackClosedHistory = true
+        store.replaceTabs([normal, old, other])
+        let savedSelection = store.activeTabID
+        precondition(store.requestTabClose(old.id, checkedURL: old.urlString, undoable: true) == nil)
+        precondition(store.tab(withID: old.id) == nil)
+        precondition(store.checkedEntry(for: old.urlString) != nil && store.recordedVisitedCount == 0)
+        store.flushSaveState()
+        let committed = BrowserStore(documents: dir, diagnostics: diagnostics)
+        precondition(committed.tab(withID: old.id) == nil && committed.checkedEntry(for: old.urlString) != nil)
+        precondition(committed.recordedVisitedCount == 0 && committed.contentFeedback.undoDepth == 0)
+        precondition(store.undoLastAction())
+        precondition(store.tabs.map(\.id) == [normal.id, old.id, other.id])
+        precondition(store.closedDate(for: old.urlString) == legacyDate && store.checkedEntry(for: old.urlString) == nil)
+        precondition(store.activeTabID == savedSelection)
+
+        _ = store.requestTabClose(normal.id, checkedURL: normal.urlString, undoable: true)
+        precondition(store.undoLastAction() && store.checkedEntries == [legacyChecked])
+        _ = store.requestTabClose(old.id, checkedURL: old.urlString, undoable: true)
+        let checkedID = store.checkedEntry(for: old.urlString)!.id
+        store.updateCheckedNote(entryID: checkedID, note: "New edit")
+        precondition(!store.undoLastAction() && store.contentFeedback.undoWasStale)
+        precondition(store.tab(withID: old.id) == nil && store.checkedEntry(for: old.urlString)?.note == "New edit")
+
+        let child1 = BrowserTab(urlString: "https://example.test/one", title: "One", groupRootID: other.id)
+        let child2 = BrowserTab(urlString: "https://example.test/two", title: "Two", groupRootID: other.id)
+        store.replaceTabs([normal, child1, other, child2])
+        store.selectTab(other.id)
+        let graph = store.tabs
+        let branch = store.requestTabClose(other.id, undoable: true)!
+        precondition(store.confirmTabClose(branch, choice: .branch))
+        precondition(store.tabs.map(\.id) == [normal.id] && store.contentFeedback.undoDepth == 1)
+        precondition(store.undoLastAction() && store.activeTabID == other.id)
+        precondition(store.tabs.map(\.id) == graph.map(\.id) && store.childTabs(of: other.id).count == 2)
+        let promotion = store.requestTabClose(other.id, undoable: true)!
+        precondition(store.confirmTabClose(promotion, choice: .promote))
+        precondition(store.undoLastAction())
+        precondition(store.childTabs(of: other.id).map(\.id) == [child1.id, child2.id])
+        store.flushSaveState()
+
+        store.blockCheckedContent = true
+        precondition(store.interceptCheckedOpen(primary.urlString))
+        let prompt = store.checkedOpenPrompt!
+        precondition(store.openTransient(prompt))
+        let session = store.transientSession!
+        precondition(session.tab.id != normal.id && store.presentedTabID == session.tab.id)
+        precondition(store.tab(withID: session.tab.id) == nil && store.tab(withID: normal.id)?.title == "Existing")
+        precondition(!store.openTransient(prompt))
+        store.flushSaveState()
+        let restored = BrowserStore(documents: dir, diagnostics: diagnostics)
+        precondition(restored.transientSession == nil && restored.activeTabID == other.id)
+        precondition(restored.blockCheckedContent && restored.checkedEntry(for: primary.urlString) == legacyChecked)
+        let destination = URL(string: "https://example.test/destination")!
+        precondition(TransientNavigationIntent(session: session, destination: destination, mainFrame: false,
+                                               differentDocument: true, explicit: true) == nil)
+        precondition(TransientNavigationIntent(session: session, destination: destination, mainFrame: true,
+                                               differentDocument: true, explicit: false) == nil)
+        precondition(TransientNavigationIntent(session: session, destination: URL(string: primary.urlString)!, mainFrame: true,
+                                               differentDocument: true, explicit: true) == nil)
+        precondition(TransientNavigationIntent(session: session, destination: destination, mainFrame: true,
+                                               differentDocument: false, explicit: true) == nil)
+        let intent = TransientNavigationIntent(session: session, destination: destination, mainFrame: true,
+                                               differentDocument: true, explicit: true)!
+        precondition(!intent.accepts(finalURL: destination, httpStatus: 200, redirected: true))
+        precondition(!intent.accepts(finalURL: destination, httpStatus: 404, redirected: false))
+        precondition(!intent.accepts(finalURL: nil, httpStatus: nil, redirected: false))
+        precondition(intent.accepts(finalURL: destination, httpStatus: 200, redirected: false))
+        precondition(!store.promoteTransient(session.id, tabID: session.tab.id, url: old.urlString, title: "Checked B"))
+        precondition(store.interceptCheckedOpen(old.urlString) && !store.openTransient(store.checkedOpenPrompt!))
+        store.dismissCheckedOpenPrompt(store.checkedOpenPrompt!.id)
+        precondition(store.selectTab(other.id))
+        precondition(!store.cleanTransient(session.id, pipTabID: session.tab.id, authTabID: nil))
+        precondition(!store.cleanTransient(session.id, pipTabID: nil, authTabID: session.tab.id))
+        precondition(!store.cleanTransient(UUID(), pipTabID: nil, authTabID: nil))
+        precondition(store.interceptCheckedOpen(primary.urlString) && store.openTransient(store.checkedOpenPrompt!))
+        precondition(!store.cleanTransient(session.id, pipTabID: nil, authTabID: nil))
+        precondition(store.promoteTransient(session.id, tabID: session.tab.id, url: destination.absoluteString, title: "Promoted"))
+        precondition(store.transientSession == nil && store.presentedTabID == session.tab.id)
+        precondition(store.tab(withID: session.tab.id)?.groupRootID == nil)
+        precondition(!store.cleanTransient(session.id, pipTabID: nil, authTabID: nil))
+        precondition(store.checkedEntry(for: primary.urlString) == legacyChecked)
+        precondition(store.interceptCheckedOpen(primary.urlString) && store.openTransient(store.checkedOpenPrompt!))
+        let secondSession = store.transientSession!
+        precondition(store.selectTab(other.id))
+        precondition(store.cleanTransient(secondSession.id, pipTabID: nil, authTabID: nil))
+        precondition(store.tab(withID: normal.id)?.urlString == primary.urlString)
+
+        var large = (0..<2_500).map { index in
+            CheckedEntry(normalizedURL: "https://example.test/item/\(index)",
+                         displayURL: "https://example.test/item/\(index)", note: "")
+        }
+        large.append(legacyChecked)
+        store.checkedEntries = large
+        let initial = store.tabListSnapshot()
+        store.deleteCheckedEntry(large[2_000].id)
+        precondition(store.undoLastAction() && store.checkedEntries == large)
+        precondition(store.tabListSnapshot() === initial)
+
+        let manyVisited = dir.appendingPathComponent("visited-stress")
+        try files.createDirectory(at: manyVisited, withIntermediateDirectories: false)
+        let hashed = Dictionary(uniqueKeysWithValues: (0..<2_000).map { index in
+            (String(format: "%016x", index), legacyDate.addingTimeInterval(Double(-index)))
+        })
+        try JSONEncoder().encode(hashed).write(to: manyVisited.appendingPathComponent(sidecar.lastPathComponent))
+        let historyStore = BrowserStore(documents: manyVisited, diagnostics: diagnostics)
+        precondition(historyStore.recordedVisitedCount == 2_000)
+        let historySnapshot = historyStore.tabListSnapshot()
+        historyStore.clearClosedHistory()
+        precondition(historyStore.recordedVisitedCount == 0)
+        historyStore.flushSaveState()
+        precondition(BrowserStore(documents: manyVisited, diagnostics: diagnostics).recordedVisitedCount == 0)
+        precondition(historyStore.tabListSnapshot() === historySnapshot)
+
+        let corrupt = dir.appendingPathComponent("corrupt")
+        try files.createDirectory(at: corrupt, withIntermediateDirectories: false)
+        let corruptSidecar = corrupt.appendingPathComponent(sidecar.lastPathComponent)
+        let bad = Data("invalid legacy JSON".utf8)
+        try bad.write(to: corruptSidecar)
+        let safe = BrowserStore(documents: corrupt, diagnostics: diagnostics)
+        precondition(safe.closedHistoryReadFailed && !safe.recoveryRequired && safe.tabs.count == 1)
+        safe.flushSaveState()
+        let retained = try Data(contentsOf: corruptSidecar)
+        precondition(retained == bad)
+    }
+
+    private static func verifyFeedbackLifecycle(in dir: URL) throws {
+        let store = BrowserStore(documents: dir, diagnostics: Diagnostics(directory: nil))
+        let a = BrowserTab(urlString: "https://example.test/a", title: "A")
+        let b = BrowserTab(urlString: "https://example.test/b", title: "B")
+        let child = BrowserTab(urlString: "https://example.test/child", title: "Child", groupRootID: b.id)
+        store.replaceTabs([a, b, child])
+        store.selectTab(a.id)
+        var released: [UUID] = []
+        store.onTabClosed = { released.append($0) }
+        let now = ProcessInfo.processInfo.systemUptime
+
+        _ = store.requestTabClose(a.id, undoable: true)
+        let first = store.contentFeedback.actionID!
+        store.presentUndoFeedback(first, on: .browser, at: now)
+        precondition(store.undoLastAction(id: first, on: .browser, at: now + 2.99))
+        precondition(store.activeTabID == a.id && released == [a.id])
+        precondition(store.takeRestoredPage(for: child.id, url: child.urlString) == nil)
+        precondition(store.takeRestoredPage(for: a.id, url: a.urlString)?.matches(tabID: a.id, url: a.urlString) == true)
+        precondition(store.takeRestoredPage(for: a.id, url: a.urlString) == nil)
+
+        _ = store.requestTabClose(a.id, undoable: true)
+        let expired = store.contentFeedback.actionID!
+        store.presentUndoFeedback(expired, on: .browser, at: now)
+        _ = store.selectTab(b.id)
+        let branch = store.requestTabClose(b.id, undoable: true)!
+        precondition(store.confirmTabClose(branch, choice: .branch))
+        let recent = store.contentFeedback.actionID!
+        store.presentUndoFeedback(recent, on: .browser, at: now + 2)
+        store.expireUndoFeedback(expired, at: now + 3)
+        precondition(store.contentFeedback.undoDepth == 1 && store.contentFeedback.actionID == recent)
+        precondition(!store.undoLastAction(id: expired, on: .browser, at: now + 3))
+        store.dismissUndoFeedback(expired, on: .browser)
+        precondition(store.undoLastAction(id: recent, on: .browser, at: now + 4))
+        precondition(Set(store.tabs.map(\.id)) == [b.id, child.id] && store.childTabs(of: b.id).count == 1)
+        precondition(store.takeRestoredPage(for: child.id, url: child.urlString) == nil)
+        precondition(store.takeRestoredPage(for: b.id, url: "https://example.test/other") == nil)
+        precondition(store.takeRestoredPage(for: b.id, url: b.urlString) == nil)
+
+        _ = store.requestTabClose(child.id, undoable: true)
+        let dismissed = store.contentFeedback.actionID!
+        store.presentUndoFeedback(dismissed, on: .browser, at: now)
+        store.dismissUndoFeedback(dismissed, on: .browser)
+        precondition(store.contentFeedback.actionID == nil && !store.undoLastAction(id: dismissed, on: .browser, at: now))
+        precondition(store.tab(withID: child.id) == nil)
+        _ = store.requestTabClose(b.id, undoable: true)
+        let timeout = store.contentFeedback.actionID!
+        store.presentUndoFeedback(timeout, on: .browser, at: now)
+        precondition(!store.undoLastAction(id: timeout, on: .browser, at: now + 3))
+        precondition(store.contentFeedback.actionID == nil && store.tab(withID: b.id) == nil)
+
+        for exit in ["Xong", "Selection", "Interactive dismissal"] {
+            let sheet = FeedbackSurfaceID.tabs(UUID())
+            store.setFeedbackSurface(sheet)
+            store.replaceTabs([a, b, child])
+            store.selectTab(a.id)
+            _ = store.requestTabClose(a.id, undoable: true)
+            let older = store.contentFeedback.actionID!
+            precondition(store.animatesUndoRowInsertion(older))
+            let request = store.requestTabClose(b.id, undoable: true)!
+            precondition(store.confirmTabClose(request, choice: .branch))
+            let latest = store.contentFeedback.actionID!
+            store.presentUndoFeedback(latest, on: sheet, at: now)
+            precondition(!store.animatesUndoRowInsertion(latest))
+            precondition(store.undoLastAction(id: latest, on: sheet, at: now + 300), exit)
+            precondition(store.contentFeedback.actionID == older && store.contentFeedback.undoDepth == 1)
+            if exit == "Selection" { _ = store.selectTab(b.id) }
+            store.endFeedbackSurface(sheet)
+            precondition(!store.undoLastAction(id: older, on: sheet, at: now + 301))
+            precondition(store.contentFeedback.surface == .browser && store.contentFeedback.actionID == nil)
+            let reopened = FeedbackSurfaceID.tabs(UUID())
+            store.setFeedbackSurface(reopened)
+            store.endFeedbackSurface(sheet)
+            precondition(store.contentFeedback.surface == reopened && store.contentFeedback.actionID == nil)
+            store.endFeedbackSurface(reopened)
+        }
+
+        let sheet = FeedbackSurfaceID.tabs(UUID())
+        store.setFeedbackSurface(sheet)
+        store.replaceTabs([a, b])
+        _ = store.requestTabClose(a.id, undoable: true)
+        let older = store.contentFeedback.actionID!
+        _ = store.requestTabClose(b.id, checkedURL: b.urlString, undoable: true)
+        let stale = store.contentFeedback.actionID!
+        store.updateCheckedNote(entryID: store.checkedEntry(for: b.urlString)!.id, note: "changed")
+        precondition(!store.canOfferUndo(stale, on: sheet))
+        store.presentUndoFeedback(stale, on: sheet, at: now)
+        precondition(store.contentFeedback.actionID == older)
+        precondition(store.undoLastAction(id: older, on: sheet, at: now + 9))
+        precondition(store.tab(withID: b.id) == nil)
+        store.endFeedbackSurface(sheet)
+
+        store.checkedEntries = []
+        store.trackClosedHistory = true
+        store.recordClosedTabs([a])
+        let equivalent = "http://www.example.test/a"
+        precondition(store.closedDate(for: equivalent) != nil)
+        precondition(store.closedDate(for: equivalent, now: Date().addingTimeInterval(91 * 24 * 3600)) == nil)
+        store.showDuplicateToast(for: a)
+        precondition(store.showSeenToastIfNeeded(for: equivalent) && store.activeDuplicateToast == nil)
+        precondition(store.activeSeenToast?.title == "Đã mở")
+        _ = store.openNewTab(urlString: equivalent)
+        precondition(store.activeSeenToast?.title == "Đã mở" && store.activeDuplicateToast == nil)
+        store.trackClosedHistory = false
+        precondition(!store.showSeenToastIfNeeded(for: equivalent) && store.activeSeenToast == nil)
+        precondition(store.recordedVisitedCount > 0)
+        store.trackClosedHistory = true
+        _ = store.requestTabClose(a.id, checkedURL: a.urlString, undoable: true)
+        precondition(store.showSeenToastIfNeeded(for: equivalent) && store.activeSeenToast?.isChecked == true)
+        precondition(store.undoLastAction() && store.checkedEntry(for: a.urlString) == nil)
+        precondition(store.closedDate(for: equivalent) != nil)
+        store.flushSaveState()
+        let reopened = BrowserStore(documents: dir, diagnostics: Diagnostics(directory: nil))
+        precondition(reopened.contentFeedback.actionID == nil && reopened.closedDate(for: equivalent) != nil)
+    }
+
+    private static func verifyNativeHome(in directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let store = BrowserStore(documents: directory, diagnostics: Diagnostics(directory: nil))
+        let parent = BrowserTab(urlString: "https://example.org/parent", title: "Mẹ")
+        let child = BrowserTab(urlString: "https://example.org/child", title: "Con", groupRootID: parent.id)
+        let standalone = BrowserTab(urlString: "https://example.org/standalone", title: "Tab lẻ")
+        store.replaceTabs([parent, child, standalone])
+        store.selectTab(child.id)
+        store.trackClosedHistory = true
+        store.flushSaveState()
+        let tabs = store.tabs
+        let revision = store.tabListChanges.revision
+        let file = directory.appendingPathComponent("minibrowser_state.json")
+        let before = try Data(contentsOf: file)
+        for _ in 0..<20 {
+            let home = NativeHomeIntent.newTab
+            precondition(!home.open("  Minicc://home ", in: store))
+            precondition(!NativeHomeIntent.child(UUID()).open("https://example.org/missing", in: store))
+            precondition(store.presentedTabID == child.id && store.tabs == tabs)
+            precondition(store.tabListChanges.revision == revision)
+            precondition(store.smartBackParent(for: child) == parent.id)
+        }
+        store.flushSaveState()
+        let after = try Data(contentsOf: file)
+        precondition(after == before)
+        precondition(store.closedHistoryCount == 0 && store.checkedEntries.isEmpty)
+        precondition(NativeHomeIntent.newTab.open(child.urlString, in: store))
+        precondition(store.tabs.count == tabs.count && store.presentedTabID == child.id)
+        precondition(NativeHomeIntent.child(parent.id).open(standalone.urlString, in: store))
+        precondition(store.tabs.count == tabs.count && store.presentedTabID == standalone.id)
+        precondition(store.tab(withID: standalone.id)?.groupRootID == parent.id)
+        let newURL = "https://example.org/new"
+        precondition(NativeHomeIntent.newTab.open(newURL, in: store))
+        precondition(store.presentedTab?.urlString == newURL && store.tabs.count == tabs.count + 1)
+        precondition(store.tabs.allSatisfy { !$0.isHome })
+    }
+
+    private static func verifyTabPresentation(in directory: URL, size: Int) throws {
+        var fixture: [BrowserTab] = []
+        for index in 0..<size {
+            let parent: UUID?
+            if index > 0 && index < 80 { parent = fixture[0].id }
+            else if index > 80 && index % 5 == 1 { parent = fixture[index - 1].id }
+            else { parent = nil }
+            fixture.append(BrowserTab(urlString: "https://site\(index % 19).example/test/\(index)",
+                                      title: "Test \(index)", createdAt: Date(timeIntervalSince1970: Double(index / 3)),
+                                      groupRootID: parent, groupTag: "Group \(index % 7)"))
+        }
+        let store = BrowserStore(documents: directory, diagnostics: Diagnostics(directory: nil))
+        let signal = store.tabListChanges
+        #if canImport(Combine)
+        let firstRevision = signal.revision
+        var notifications = 0
+        let observation = signal.objectWillChange.sink { _ in notifications += 1 }
+        defer { observation.cancel() }
+        #endif
+        store.replaceTabs(fixture)
+        store.selectTab(fixture[0].id)
+        var revision = signal.revision
+
+        let continuitySnapshot = store.tabListSnapshot()
+        let clusters = continuitySnapshot.clusters(filter: .all, chip: "", activeRootID: nil)
+        let anchorRoot = fixture[0].id
+        let anchorChild = fixture[1].id
+        let anchor = TabScrollAnchor(tabID: anchorChild, rootID: anchorRoot)
+        for loop in 0..<12 {
+            let collapsed: Set<UUID> = loop.isMultiple(of: 2) ? [anchorRoot] : []
+            let rows = TabListSnapshot.flatRows(in: clusters, collapsed: collapsed).map(\.id)
+            precondition(anchor.resolve(in: rows) == (collapsed.isEmpty ? anchorChild : anchorRoot))
+            _ = continuitySnapshot.search("Test")
+            let filter = loop.isMultiple(of: 2) ? TabFilterSection.group : .domain
+            _ = continuitySnapshot.clusters(filter: filter, chip: "missing", activeRootID: nil)
+            store.selectTab(loop.isMultiple(of: 2) ? anchorRoot : anchorChild)
+            precondition(store.tabListSnapshot().clusters(filter: .all, chip: "", activeRootID: nil).map(\.id) == clusters.map(\.id))
+        }
+        precondition(anchor.resolve(in: [fixture[200].id]) == fixture[200].id)
+        precondition(anchor.resolve(in: []) == nil)
+        store.selectTab(anchorRoot)
+        revision = signal.revision
+
+        func compare(_ to: [BrowserTab], file: StaticString = #file, line: UInt = #line) {
+            let snapshot = store.tabListSnapshot()
+            let recent = to.sorted { $0.createdAt > $1.createdAt }
+            let children = Dictionary(grouping: recent.filter { $0.groupRootID != nil }, by: { $0.groupRootID! })
+            let expectedRoots = to.filter { $0.groupRootID == nil }.sorted {
+                max($0.createdAt, children[$0.id]?.first?.createdAt ?? $0.createdAt) >
+                    max($1.createdAt, children[$1.id]?.first?.createdAt ?? $1.createdAt)
+            }
+            precondition(snapshot.clusters.map(\.root.id) == expectedRoots.map(\.id), "root order", file: file, line: line)
+            precondition(snapshot.search("example").map(\.id) == recent.map(\.id), "search order", file: file, line: line)
+            for branch in snapshot.clusters {
+                precondition(branch.children.map(\.id) == children[branch.id, default: []].map(\.id), "child order", file: file, line: line)
+            }
+            let expectedDomains = Set(to.map(\.domain)).sorted()
+            precondition(snapshot.domains == expectedDomains, "domains", file: file, line: line)
+            for chip in expectedDomains.prefix(2) {
+                let matches = expectedRoots.filter { root in
+                    root.domain == chip || children[root.id, default: []].contains { $0.domain == chip }
+                }
+                precondition(snapshot.clusters(filter: .domain, chip: chip, activeRootID: nil).map(\.id) == matches.map(\.id),
+                             "filtered roots", file: file, line: line)
+            }
+        }
+
+        compare(fixture)
+        let initial = store.tabListSnapshot()
+        func visibleRows(_ snapshot: TabListSnapshot, filter: TabFilterSection = .all,
+                         chip: String = "", collapsed: Set<UUID> = []) -> [TabListSnapshot.RowItem] {
+            let clusters = snapshot.clusters(filter: filter, chip: chip,
+                                             activeRootID: store.tabListActiveRootID(in: snapshot))
+            let rows = TabListSnapshot.flatRows(in: clusters, collapsed: collapsed)
+            // Candidate A's Section content, in List order.
+            let expected = clusters.flatMap { cluster in
+                [cluster.root] + (collapsed.contains(cluster.id) ? [] : cluster.children)
+            }
+            precondition(rows.map(\.tab) == expected)
+            precondition(rows.map(\.id) == expected.map(\.id))
+            precondition(Set(rows.map(\.id)).count == rows.count)
+            for row in rows {
+                let isChild = row.tab.groupRootID != nil
+                precondition(row.isChild == isChild)
+                precondition(row.childCount == (isChild ? 0 : snapshot.childCount(for: row.id)))
+                precondition(row.isExpanded == (!isChild && !collapsed.contains(row.id)))
+            }
+            return rows
+        }
+        let collapsed: Set<UUID> = [fixture[0].id]
+        precondition(visibleRows(initial).count == size)
+        precondition(visibleRows(initial, collapsed: collapsed).count == size - 79)
+        precondition(!visibleRows(initial, filter: .group, chip: "group 1").isEmpty)
+        precondition(!visibleRows(initial, filter: .domain, chip: "site1.example", collapsed: collapsed).isEmpty)
+        precondition(visibleRows(initial, filter: .group, chip: "missing").isEmpty)
+        let single = TabListSnapshot.flatRows(in: [initial.clusters.first { $0.children.isEmpty }!], collapsed: [])
+        precondition(single.only?.childCount == 0)
+
+        store.bookmarks = []
+        store.adBlockMode = .heavy
+        precondition(signal.revision == revision && store.tabListSnapshot() === initial)
+
+        let leaf = fixture[1]
+        store.selectTab(leaf.id)
+        precondition(signal.revision == revision + 1 && store.tabListSnapshot() === initial)
+        revision = signal.revision
+        store.selectTab(leaf.id)
+        precondition(signal.revision == revision)
+
+        // Multiple updates invalidate searchable/display data but keep the ordering topology.
+        for index in [1, 33, size - 1] {
+            let old = fixture[index]
+            let replacement = "https://fresh.example/test/\(index)"
+            precondition(store.updateMetadata(tabID: old.id, url: replacement, title: "Unique title \(index)"))
+            fixture[index].urlString = replacement
+            fixture[index].title = "Unique title \(index)"
+        }
+        precondition(signal.revision == revision + 3)
+        let changed = store.tabListSnapshot()
+        precondition(changed.layout === initial.layout)
+        precondition(changed.search("Unique title").count == 3 && initial.search("Unique title").isEmpty)
+        precondition(changed.domains.contains("fresh.example") && !initial.domains.contains("fresh.example"))
+        compare(fixture)
+        precondition(visibleRows(changed).first { $0.id == leaf.id }?.tab.title == fixture[1].title)
+
+        revision = signal.revision
+        _ = store.requestTabClose(leaf.id, staged: true)
+        precondition(signal.revision == revision + 1)
+        let staged = store.tabListSnapshot()
+        precondition(staged.layout !== changed.layout)
+        compare(fixture.filter { $0.id != leaf.id })
+        precondition(staged.search("Unique title").count == 2)
+        precondition(!visibleRows(staged, filter: .group, chip: "group 1").contains { $0.id == leaf.id })
+
+        revision = signal.revision
+        precondition(store.updateMetadata(tabID: leaf.id, url: fixture[1].urlString, title: "Hidden edit"))
+        fixture[1].title = "Hidden edit"
+        precondition(signal.revision == revision && store.tabListSnapshot() === staged)
+        store.undoPendingTabClose()
+        precondition(signal.revision == revision + 1 && store.tabListSnapshot().search("Hidden edit").only?.id == leaf.id)
+        let restored = store.tabListSnapshot()
+        precondition(visibleRows(restored, filter: .group, chip: "group 1")
+            .first { $0.id == leaf.id }?.tab.title == "Hidden edit")
+
+        let parent = fixture[0]
+        let beforePromotion = visibleRows(restored)
+        let confirmation = store.requestTabClose(parent.id, staged: true)!
+        revision = signal.revision
+        precondition(store.confirmTabClose(confirmation, choice: .promote))
+        precondition(signal.revision == revision + 1)
+        let promoted = store.tabListSnapshot()
+        let promotedRoot = promoted.rootID(for: leaf.id)!
+        precondition(promotedRoot != parent.id && promoted.childCount(for: promotedRoot) == 78)
+        precondition(store.tabListActiveRootID(in: promoted) == promotedRoot)
+        precondition(beforePromotion.first { $0.id == promotedRoot }?.isChild == true)
+        precondition(visibleRows(promoted).first?.id == promotedRoot)
+        precondition(visibleRows(promoted, collapsed: collapsed).first?.isExpanded == true)
+        precondition(!visibleRows(promoted).contains { $0.id == parent.id })
+        store.undoPendingTabClose()
+        precondition(visibleRows(store.tabListSnapshot()).map(\.id) == beforePromotion.map(\.id))
+        precondition(visibleRows(store.tabListSnapshot(), collapsed: collapsed).count == size - 79)
+        let repeated = store.requestTabClose(parent.id, staged: true)!
+        precondition(store.confirmTabClose(repeated, choice: .promote))
+        revision = signal.revision
+        store.commitPendingTabCloses()
+        precondition(signal.revision == revision + 1 && store.tabListSnapshot().childCount(for: promotedRoot) == 78)
+
+        revision = signal.revision
+        _ = store.requestTabClose(fixture[203].id, staged: true)
+        precondition(signal.revision == revision + 1)
+        store.finishTabClosesAndFlush()
+        let reopened = BrowserStore(documents: directory)
+        precondition(reopened.tabs == store.tabs && reopened.activeTabID == store.activeTabID)
+        precondition(reopened.tabListSnapshot().clusters.map(\.id) == store.tabListSnapshot().clusters.map(\.id))
+
+        if size == 1_400 {
+            let before = store.tabs
+            let imported = (0..<500).map { "https://imports.example/item/\($0)" }.joined(separator: "\n")
+            revision = signal.revision
+            precondition(store.importURLsFromText(imported) == 500)
+            precondition(signal.revision == revision + 1 && store.tabs.starts(with: before))
+            precondition(store.tabListSnapshot().search("imports.example").count == 500)
+            compare(store.tabs)
+            store.flushSaveState()
+            precondition(BrowserStore(documents: directory).tabs == store.tabs)
+        }
+        #if canImport(Combine)
+        precondition(UInt64(notifications) == signal.revision - firstRevision)
+        #endif
+    }
+
+    private static func benchmarkDiagnostics(in directory: URL) throws {
+        for size in [800, 2_000, 5_000] {
+            // Fixtures are identical across modes. Only the instrumented producer path
+            // is timed; disk writes and device samplers are outside this interval.
+            let fixture = (0..<size).map {
+                BrowserTab(urlString: "https://example.org/fixture/\($0)", title: "Fixture \($0 % 32)")
+            }
+            var results: [DiagnosticsMode: [Double]] = [:]
+            var cacheResults: [DiagnosticsMode: [Double]] = [:]
+            let modes = DiagnosticsMode.allCases
+            for run in 0..<8 {
+                for offset in modes.indices {
+                    let mode = modes[(run + offset) % modes.count]
+                    let work = directory.appendingPathComponent("\(size)-\(run)-\(mode.rawValue)")
+                    try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+                    let writer = DispatchQueue(label: "benchmark.diagnostics.slow")
+                    let diagnostics = Diagnostics(directory: work.appendingPathComponent("Diagnostics"),
+                                                  scheduleBatch: { _, _ in }, writerQueue: writer)
+                    let store = BrowserStore(documents: work, diagnostics: diagnostics)
+                    store.replaceTabs(fixture)
+                    diagnostics.setMode(mode, tabCount: size)
+                    writer.suspend()
+                    let cached = store.tabListSnapshot()
+                    _ = cached.search("Fixture 0")
+                    let cacheStart = DispatchTime.now().uptimeNanoseconds
+                    var cachedCount = 0
+                    for _ in 0..<20_000 {
+                        cachedCount += store.tabListSnapshot().count
+                        cachedCount += cached.search("Fixture 0").count
+                    }
+                    let cacheMs = Double(DispatchTime.now().uptimeNanoseconds - cacheStart) / 1_000_000
+                    precondition(cachedCount > 20_000 * size, "cache fixture exercised both lookups")
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    var checksum = 0
+                    for index in 0..<16 {
+                        let tab = fixture[index]
+                        _ = store.selectTab(tab.id)
+                        let snapshot = store.tabListSnapshot()
+                        let query = "Fixture \(index % 32)"
+                        checksum += snapshot.search(query).count
+                        checksum += snapshot.search(query).count
+                        checksum += store.tabListSnapshot().count
+                        _ = store.requestTabClose(tab.id, staged: true)
+                        store.undoPendingTabClose()
+                        _ = store.updateMetadata(tabID: tab.id, url: tab.urlString, title: tab.title)
+                        if (index + 1).isMultiple(of: 8) {
+                            store.flushSaveState()
+                            diagnostics.flush {}
+                        }
+                    }
+                    let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                    precondition(checksum > size * 16, "diagnostics fixture exercised list and search")
+                    diagnostics.setMode(.off)
+                    writer.resume()
+                    let done = DispatchSemaphore(value: 0)
+                    diagnostics.flush { done.signal() }
+                    precondition(done.wait(timeout: .now() + 10) == .success, "diagnostics fixture drained")
+                    if run > 0 {
+                        results[mode, default: []].append(ms)
+                        cacheResults[mode, default: []].append(cacheMs)
+                    }
+                }
+            }
+            let medians = modes.map { results[$0]!.sorted()[3] }
+            let cache = modes.map { cacheResults[$0]!.sorted()[3] }
+            print(String(format: "%d tabs · cache ms OFF/LIGHT/TRACE %.3f/%.3f/%.3f", size, cache[0], cache[1], cache[2]))
+            print(String(format: "%d tabs · mixed ms OFF %.3f ms · LIGHT %.3f ms (%+.2f%%) · TRACE %.3f ms (%+.2f%%)",
+                         size, medians[0], medians[1], 100 * (medians[1] / medians[0] - 1),
+                         medians[2], 100 * (medians[2] / medians[0] - 1)))
+        }
+    }
+
+    private static func verifyPersistence(in directory: URL, tabCount: Int) throws {
+        let writerEntered = DispatchSemaphore(value: 0)
+        let releaseWriter = DispatchSemaphore(value: 0)
+        // Access these counters only on the writer, or on the owner after a sync flush.
+        var encodes = 0
+        let store = BrowserStore(documents: directory, beforeSnapshotEncoding: {
+            encodes += 1
+            if encodes == 3 {
+                writerEntered.signal()
+                precondition(releaseWriter.wait(timeout: .now() + 5) == .success)
+            }
+        })
+        let tabs = (0..<tabCount).map { BrowserTab(urlString: "https://example.org/item/\($0)", title: "Fixture") }
+        store.replaceTabs(tabs)
+        store.selectTab(tabs[0].id)
+        store.flushSaveState()
+        let main = directory.appendingPathComponent("minibrowser_state.json")
+        let backup = main.appendingPathExtension("bak")
+        let first = try Data(contentsOf: main)
+
+        let start = ProcessInfo.processInfo.systemUptime
+        for index in 0..<100 {
+            store.updateMetadata(tabID: tabs[0].id, url: tabs[0].urlString, title: "Burst \(index)")
+        }
+        for _ in 0..<10 { store.flushSaveState() }
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        precondition(encodes == 2)
+        let savedBackup = try Data(contentsOf: backup)
+        precondition(savedBackup == first)
+        print("P06 \(tabCount) tabs: burst + 10 flushes, 1 new encode, 1 main write, \(Int(elapsed * 1000)) ms")
+
+        store.updateMetadata(tabID: tabs[0].id, url: tabs[0].urlString, title: "In flight")
+        var firstFinished = false
+        store.finishTabClosesAndSave { firstFinished = true }
+        precondition(writerEntered.wait(timeout: .now() + 5) == .success)
+        store.updateMetadata(tabID: tabs[0].id, url: tabs[0].urlString, title: "Newest")
+        releaseWriter.signal()
+        awaitCondition { firstFinished }
+        let afterFlight = BrowserStore(documents: directory)
+        precondition(afterFlight.tabs.first?.title == "Newest" && encodes == 4)
+        precondition(afterFlight.tabs.count == tabCount)
+        store.resumeSaving()
+
+        // A continuous stream faster than the quiet delay still reaches disk.
+        let deadline = Date().addingTimeInterval(2.7)
+        var index = 0
+        var wroteWhileBusy = false
+        while Date() < deadline && !wroteWhileBusy {
+            store.updateMetadata(tabID: tabs[0].id, url: tabs[0].urlString, title: "Continuous \(index)")
+            RunLoop.current.run(until: Date().addingTimeInterval(0.07))
+            wroteWhileBusy = BrowserStore(documents: directory).tabs.first?.title.hasPrefix("Continuous") == true
+            index += 1
+        }
+        precondition(wroteWhileBusy)
+        store.flushSaveState()
+        precondition(BrowserStore(documents: directory).tabs == store.tabs)
+
+        let list = store.tabListSnapshot()
+        let results = list.search("item/")
+        _ = list.search("item/1")
+        precondition(list.search("item/").map(\.id) == results.map(\.id))
+        _ = store.requestTabClose(tabs[1].id, staged: true)
+        precondition(store.tabListSnapshot().search("item/").count == tabCount - 1)
+        store.undoPendingTabClose()
+        precondition(store.tabListSnapshot().search("item/").map(\.id) == results.map(\.id))
+        store.flushSaveState()
+
+        // Block backup rotation through a real filesystem error, then let the
+        // single automatic retry reattempt the same still-dirty revision.
+        try FileManager.default.removeItem(at: backup)
+        try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: false)
+        let beforeError = try Data(contentsOf: main)
+        store.updateMetadata(tabID: tabs[0].id, url: tabs[0].urlString, title: "Retry")
+        let errorDeadline = Date().addingTimeInterval(3)
+        while !store.saveFailed && Date() < errorDeadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        let retained = try Data(contentsOf: main)
+        precondition(store.saveFailed && retained == beforeError)
+        try FileManager.default.removeItem(at: backup)
+        let retryDeadline = Date().addingTimeInterval(3)
+        while store.saveFailed && Date() < retryDeadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        let recoveredBackup = try Data(contentsOf: backup)
+        precondition(!store.saveFailed && recoveredBackup == beforeError)
+        precondition(BrowserStore(documents: directory).tabs.first?.title == "Retry")
+
+        // Background failure must remain dirty and recover on resume without mutation.
+        try FileManager.default.removeItem(at: backup)
+        try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: false)
+        store.updateMetadata(tabID: tabs[0].id, url: tabs[0].urlString, title: "Resume without mutation")
+        var backgroundFinished = 0
+        store.finishTabClosesAndSave { backgroundFinished += 1 }
+        store.finishTabClosesAndSave { backgroundFinished += 1 }
+        awaitCondition { backgroundFinished == 2 }
+        precondition(store.saveFailed)
+        precondition(BrowserStore(documents: directory).tabs.first?.title == "Retry")
+        try FileManager.default.removeItem(at: backup)
+        store.resumeSaving()
+        awaitCondition { !store.saveFailed }
+        precondition(BrowserStore(documents: directory).tabs.first?.title == "Resume without mutation")
+    }
+
+    private static func awaitCondition(_ condition: () -> Bool) {
+        let deadline = Date().addingTimeInterval(4)
+        while !condition(), Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        precondition(condition())
     }
 
     private static func verifyTabClose(in directory: URL) throws {
@@ -155,7 +888,7 @@ struct StateRegression {
                                 createdAt: Date(timeIntervalSince1970: 2), groupRootID: root.id, groupTag: "second")
         let extra = BrowserTab(urlString: "https://example.org/extra", title: "Extra", groupRootID: root.id)
         store.replaceTabs([root, second, first])
-        store.activeTabID = first.id
+        store.selectTab(first.id)
 
         store.closeTransientTab(root.id)
         precondition(store.tabs.count == 3)
@@ -180,6 +913,7 @@ struct StateRegression {
         let promote = store.requestTabClose(root.id, staged: true)!
         precondition(store.confirmTabClose(promote, choice: .promote))
         store.replaceTabs(store.tabs + [extra])
+        precondition(store.pendingDeletedIDs.isEmpty && store.tabListSnapshot().count == 4)
         store.finishTabClosesAndFlush()
         precondition(store.tabs.count == 4 && store.pendingDeletedIDs.isEmpty)
         store.replaceTabs(Array(store.tabs.dropLast()))
@@ -215,7 +949,7 @@ struct StateRegression {
         precondition(store.activeTabID == first.id)
 
         store.replaceTabs([root, first, second])
-        store.activeTabID = root.id
+        store.selectTab(root.id)
         store.checkedEntries = [CheckedEntry(normalizedURL: root.normalizedKey, displayURL: root.urlString, note: "keep")]
         precondition(store.confirmTabClose(store.requestTabClose(root.id, checkedURL: root.urlString)!, choice: .dissolve))
         precondition(store.tabs.map(\.id) == [first.id, second.id])
@@ -224,7 +958,7 @@ struct StateRegression {
 
         let leaves = (0..<20).map { BrowserTab(urlString: "https://example.org/\($0)", title: "Tab") }
         store.replaceTabs([root] + leaves)
-        store.activeTabID = leaves[0].id
+        store.selectTab(leaves[0].id)
         for tab in leaves { _ = store.requestTabClose(tab.id, staged: true) }
         store.undoPendingTabClose()
         precondition(store.pendingDeletedIDs.count == 19 && store.tabs.count == 21)
@@ -249,6 +983,32 @@ struct StateRegression {
         reopened.finishTabClosesAndFlush()
         precondition(reopened.tabs.count == 1 && reopened.tabs[0].isHome)
         precondition(BrowserStore(documents: directory).activeTab?.isHome == true)
+
+        reopened.replaceTabs([root, first, second])
+        precondition(reopened.selectTab(root.id))
+        reopened.showOpenedToast(tabID: root.id, label: "Background")
+        let stale = reopened.activeOpenedToast!
+        precondition(reopened.confirmTabClose(reopened.requestTabClose(root.id, staged: true)!, choice: .promote))
+        precondition(reopened.activeOpenedToast == nil)
+        precondition(!reopened.selectTab(root.id))
+        precondition(reopened.bestExistingTab(matching: root.urlString) == nil)
+        precondition(!reopened.tabListSnapshot().groups.contains("root"))
+        precondition(reopened.confirmTabClose(reopened.requestTabClose(first.id, staged: true)!, choice: .promote))
+        precondition(reopened.tabListSnapshot().clusters.only?.root.id == second.id)
+        reopened.undoPendingTabClose()
+        precondition(reopened.tabListSnapshot().clusters.only?.root.id == first.id)
+        // A late popup uses the promoted root and cannot be swept into an earlier approval.
+        let popup = reopened.openChildTab(urlString: extra.urlString, from: root, activate: false)
+        precondition(popup.groupRootID == first.id && reopened.pendingDeletedIDs.isEmpty)
+        let newToast = reopened.activeOpenedToast?.id
+        let selection = reopened.activeTabID
+        reopened.selectOpenedToast(stale)
+        precondition(reopened.activeOpenedToast?.id == newToast && reopened.activeTabID == selection)
+        reopened.selectOpenedToast(reopened.activeOpenedToast!)
+        precondition(reopened.activeTabID == popup.id)
+        reopened.flushSaveState()
+        let saved = BrowserStore(documents: directory)
+        precondition(saved.activeTabID == popup.id && saved.tab(withID: popup.id)?.groupRootID == first.id)
     }
 
     private static func verifyTabIndex(in directory: URL) {
@@ -274,7 +1034,7 @@ struct StateRegression {
 
         verifyAgainstScan()
         let snapshot = store.tabListSnapshot()
-        store.activeTabID = original.id
+        store.selectTab(original.id)
         precondition(store.tabListSnapshot() === snapshot)
         precondition(snapshot.clusters(filter: .all, chip: "", activeRootID: store.tabListActiveRootID).first?.id == original.id)
         store.updateMetadata(tabID: duplicate.id, url: duplicate.urlString, title: "Updated title")
@@ -315,7 +1075,7 @@ struct StateRegression {
         let secondChild = BrowserTab(urlString: first.urlString, title: "A child", groupRootID: second.id, groupTag: "right")
         let leaf = BrowserTab(urlString: "https://example.org/c", title: "C", groupRootID: second.id)
         store.replaceTabs([first, firstChild, second, secondChild, leaf])
-        store.activeTabID = first.id
+        store.selectTab(first.id)
         var closed: [UUID] = []
         store.onTabClosed = { [weak store] id in
             precondition(store?.tabs.contains { $0.id == id } == false)
@@ -335,7 +1095,7 @@ struct StateRegression {
         let duplicateOfParent = BrowserTab(urlString: first.urlString, title: "Duplicate",
                                            groupRootID: first.id, groupTag: "promoted", wasAdopted: true)
         store.replaceTabs([first, duplicateOfParent])
-        store.activeTabID = first.id
+        store.selectTab(first.id)
         precondition(store.removeDuplicateTabs() == 1)
         precondition(store.activeTabID == duplicateOfParent.id)
         precondition(store.tabs.first?.groupRootID == nil && store.tabs.first?.wasAdopted == nil)
@@ -357,7 +1117,7 @@ struct StateRegression {
             store.replaceTabs(roots + children)
             let before = store.tabs
             let pip = before[next(before.count)]
-            store.activeTabID = before[next(before.count)].id
+            store.selectTab(before[next(before.count)].id)
             let expected = Set(before.map(\.normalizedKey)).count
             precondition(store.removeDuplicateTabs(activePiPTabID: pip.id) == before.count - expected)
             precondition(store.tabs.count == expected && store.tabs.contains { $0.id == pip.id })

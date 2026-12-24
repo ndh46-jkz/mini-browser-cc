@@ -8,12 +8,22 @@ import Combine
 /// Chỉ cộng interface vật lý (`en0` Wi-Fi, `pdp_ip0` 4G/5G), bỏ qua `utun*`/`lo0`/`awdl*`/`llw*`/`ap*`
 /// để tránh cộng trùng khi bật 1.1.1.1 / WARP. Dùng phép trừ wrap-around `&-` trên `UInt32`.
 final class NetworkMonitor: ObservableObject {
-    @Published private(set) var downBytesPerSec: Double = 0
-    @Published private(set) var upBytesPerSec: Double = 0
-    @Published private(set) var lastEn0Delta: UInt32 = 0
-    @Published private(set) var lastPdpDelta: UInt32 = 0
-    @Published private(set) var en0HasData: Bool = false
-    @Published private(set) var pdpHasData: Bool = false
+    private struct Reading: Equatable {
+        var down = 0.0
+        var up = 0.0
+        var en0Delta: UInt32 = 0
+        var pdpDelta: UInt32 = 0
+        var en0HasData = false
+        var pdpHasData = false
+    }
+
+    @Published private var reading = Reading()
+    var downBytesPerSec: Double { reading.down }
+    var upBytesPerSec: Double { reading.up }
+    var lastEn0Delta: UInt32 { reading.en0Delta }
+    var lastPdpDelta: UInt32 { reading.pdpDelta }
+    var en0HasData: Bool { reading.en0HasData }
+    var pdpHasData: Bool { reading.pdpHasData }
     @Published private(set) var pathLabel: String = "Đang kiểm tra"
     @Published private(set) var isVisible: Bool = false
 
@@ -24,11 +34,19 @@ final class NetworkMonitor: ObservableObject {
     private var pathMonitor: NWPathMonitor?
     private let monitorQueue = DispatchQueue(label: "minicc.network.monitor", qos: .utility)
 
-    private var prevEn0In: UInt32?
-    private var prevEn0Out: UInt32?
-    private var prevPdpIn: UInt32?
-    private var prevPdpOut: UInt32?
-    private var lastSampleTime: TimeInterval?
+    struct Counters {
+        let time: TimeInterval
+        var en0In: UInt32 = 0
+        var en0Out: UInt32 = 0
+        var pdpIn: UInt32 = 0
+        var pdpOut: UInt32 = 0
+        var sawEn0 = false
+        var sawPdp = false
+    }
+
+    private var previous: Counters?
+    private var generation = UUID()
+    private var sampleInFlight = false
 
     deinit {
         stopEverything()
@@ -57,12 +75,15 @@ final class NetworkMonitor: ObservableObject {
                 stopWorkItem = nil
                 if !isVisible { isVisible = true }
                 startIfNeeded()
-            } else if modeChanged && !playing {
+            } else if modeChanged {
+                stopWorkItem?.cancel()
+                stopWorkItem = nil
                 stopEverything()
                 if isVisible { isVisible = false }
             } else if timer != nil && stopWorkItem == nil {
                 let work = DispatchWorkItem { [weak self] in
                     guard let self = self, self.mode == .video, !self.isVideoPlaying else { return }
+                    self.stopWorkItem = nil
                     self.stopEverything()
                     if self.isVisible { self.isVisible = false }
                 }
@@ -74,6 +95,7 @@ final class NetworkMonitor: ObservableObject {
 
     private func startIfNeeded() {
         if pathMonitor == nil {
+            let session = generation
             let pm = NWPathMonitor()
             pm.pathUpdateHandler = { [weak self] path in
                 let isWifi = path.usesInterfaceType(.wifi)
@@ -91,7 +113,8 @@ final class NetworkMonitor: ObservableObject {
                 }
                 let label = hasVPN ? "\(base) + VPN" : base
                 DispatchQueue.main.async {
-                    if self?.pathLabel != label { self?.pathLabel = label }
+                    guard let self, self.generation == session else { return }
+                    if self.pathLabel != label { self.pathLabel = label }
                 }
             }
             pm.start(queue: monitorQueue)
@@ -99,7 +122,6 @@ final class NetworkMonitor: ObservableObject {
         }
 
         guard timer == nil else { return }
-        resetBaseline()
         sample()
         let t = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             self?.sample()
@@ -113,31 +135,33 @@ final class NetworkMonitor: ObservableObject {
         timer = nil
         pathMonitor?.cancel()
         pathMonitor = nil
-        resetBaseline()
-        downBytesPerSec = 0
-        upBytesPerSec = 0
-    }
-
-    private func resetBaseline() {
-        prevEn0In = nil
-        prevEn0Out = nil
-        prevPdpIn = nil
-        prevPdpOut = nil
-        lastSampleTime = nil
+        generation = UUID()
+        previous = nil
+        sampleInFlight = false
+        if reading != Reading() { reading = Reading() }
     }
 
     private func sample() {
+        guard !sampleInFlight else { return }
+        sampleInFlight = true
+        let session = generation
+        monitorQueue.async { [weak self] in
+            let current = Self.readCounters()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == session else { return }
+                self.sampleInFlight = false
+                if let current { self.accept(current) }
+            }
+        }
+    }
+
+    static func readCounters() -> Counters? {
         let now = ProcessInfo.processInfo.systemUptime
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return }
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
         defer { freeifaddrs(ifaddr) }
 
-        var en0In: UInt32 = 0
-        var en0Out: UInt32 = 0
-        var pdpIn: UInt32 = 0
-        var pdpOut: UInt32 = 0
-        var sawEn0 = false
-        var sawPdp = false
+        var current = Counters(time: now)
 
         var ptr: UnsafeMutablePointer<ifaddrs>? = first
         while let curr = ptr {
@@ -149,43 +173,51 @@ final class NetworkMonitor: ObservableObject {
                 let addrFamily = curr.pointee.ifa_addr?.pointee.sa_family
                 if addrFamily == UInt8(AF_LINK) {
                     if name == "en0" {
-                        en0In = dataPtr.pointee.ifi_ibytes
-                        en0Out = dataPtr.pointee.ifi_obytes
-                        sawEn0 = true
+                        current.en0In = dataPtr.pointee.ifi_ibytes
+                        current.en0Out = dataPtr.pointee.ifi_obytes
+                        current.sawEn0 = true
                     } else if name == "pdp_ip0" {
-                        pdpIn = dataPtr.pointee.ifi_ibytes
-                        pdpOut = dataPtr.pointee.ifi_obytes
-                        sawPdp = true
+                        current.pdpIn = dataPtr.pointee.ifi_ibytes
+                        current.pdpOut = dataPtr.pointee.ifi_obytes
+                        current.sawPdp = true
                     }
                 }
             }
             ptr = curr.pointee.ifa_next
         }
 
-        if let lastTime = lastSampleTime,
-           let pEn0In = prevEn0In, let pEn0Out = prevEn0Out,
-           let pPdpIn = prevPdpIn, let pPdpOut = prevPdpOut {
-            let dt = max(0.25, now - lastTime)
-            let dEn0In = sawEn0 ? (en0In &- pEn0In) : 0
-            let dEn0Out = sawEn0 ? (en0Out &- pEn0Out) : 0
-            let dPdpIn = sawPdp ? (pdpIn &- pPdpIn) : 0
-            let dPdpOut = sawPdp ? (pdpOut &- pPdpOut) : 0
-            let totalIn = Double(dEn0In) + Double(dPdpIn)
-            let totalOut = Double(dEn0Out) + Double(dPdpOut)
+        return current
+    }
 
-            downBytesPerSec = totalIn / dt
-            upBytesPerSec = totalOut / dt
-            lastEn0Delta = dEn0In &+ dEn0Out
-            lastPdpDelta = dPdpIn &+ dPdpOut
-            en0HasData = sawEn0 && (en0In > 0 || en0Out > 0)
-            pdpHasData = sawPdp && (pdpIn > 0 || pdpOut > 0)
-        }
+    private static func deltas(from previous: Counters, to current: Counters)
+        -> (rx: Double, tx: Double, en0: UInt32, pdp: UInt32) {
+        let elapsed = max(0.25, current.time - previous.time)
+        let en0In = current.sawEn0 && previous.sawEn0 ? current.en0In &- previous.en0In : 0
+        let en0Out = current.sawEn0 && previous.sawEn0 ? current.en0Out &- previous.en0Out : 0
+        let pdpIn = current.sawPdp && previous.sawPdp ? current.pdpIn &- previous.pdpIn : 0
+        let pdpOut = current.sawPdp && previous.sawPdp ? current.pdpOut &- previous.pdpOut : 0
+        return ((Double(en0In) + Double(pdpIn)) / elapsed,
+                (Double(en0Out) + Double(pdpOut)) / elapsed, en0In &+ en0Out, pdpIn &+ pdpOut)
+    }
 
-        prevEn0In = en0In
-        prevEn0Out = en0Out
-        prevPdpIn = pdpIn
-        prevPdpOut = pdpOut
-        lastSampleTime = now
+    static func diagnosticsRates(from previous: Counters, to current: Counters) -> (rx: UInt64, tx: UInt64)? {
+        guard current.sawEn0 == previous.sawEn0, current.sawPdp == previous.sawPdp,
+              current.sawEn0 || current.sawPdp else { return nil }
+        let rates = deltas(from: previous, to: current)
+        return (UInt64(rates.rx), UInt64(rates.tx))
+    }
+
+    private func accept(_ current: Counters) {
+        defer { previous = current }
+        guard let previous else { return }
+        let change = Self.deltas(from: previous, to: current)
+        let next = Reading(
+            down: change.rx, up: change.tx,
+            en0Delta: change.en0, pdpDelta: change.pdp,
+            en0HasData: current.sawEn0 && (current.en0In > 0 || current.en0Out > 0),
+            pdpHasData: current.sawPdp && (current.pdpIn > 0 || current.pdpOut > 0)
+        )
+        if reading != next { reading = next }
     }
 
     static func formatSpeed(_ bytesPerSec: Double) -> String {
