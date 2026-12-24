@@ -120,9 +120,10 @@ extension TabWebCoordinator: WKUIDelegate {
             guard isCurrent(), let url = bing.url else { return }
             self?.onOpenInGroup(currentTab, url.absoluteString, true)
         }
-        let copyImg = UIAction(title: "Copy link ảnh", image: UIImage(systemName: "doc.on.doc")) { _ in
+        let copyImg = UIAction(title: "Copy link ảnh", image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in
             guard isCurrent() else { return }
             UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(imageURLString)
+            self?.controller?.poolRef?.onCopyLink?()
         }
         return UIMenu(
             title: "Tìm ảnh bằng…",
@@ -196,6 +197,7 @@ extension TabWebCoordinator: WKUIDelegate {
                     let copy = UIAction(title: "Copy link sạch", image: UIImage(systemName: "doc.on.doc")) { _ in
                         guard isCurrent() else { return }
                         UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(urlStr)
+                        self?.controller?.poolRef?.onCopyLink?()
                     }
                     return UIMenu(title: linkURL.host ?? urlStr, children: [open, copy])
                 }
@@ -224,6 +226,7 @@ extension TabWebCoordinator: WKUIDelegate {
                     UIAction(title: "Copy link sạch", image: UIImage(systemName: "doc.on.doc")) { _ in
                         guard isCurrent() else { return }
                         UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(urlStr)
+                        self?.controller?.poolRef?.onCopyLink?()
                     }
                 ]
                 if let imgStr = validImageURL, let self = self {

@@ -33,6 +33,7 @@ final class WebViewPool: ObservableObject {
         }
     }
 
+    var onCopyLink: (() -> Void)?
     var onPiPDiagnostic: ((String) -> Void)?
     var onBlockDomainNotice: ((String) -> Void)?
     var onVideoNetState: ((UUID, Bool, Bool, Double?, String) -> Void)?

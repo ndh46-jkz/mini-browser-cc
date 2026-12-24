@@ -49,6 +49,8 @@ struct ContentView: View {
     @State private var addressDraftTabID: UUID?
     @State private var addressText: String = ""
     @State private var isURLEditing = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var home: (intent: NativeHomeIntent, origin: UUID?)?
     @State private var focusHomeSearch = false
     @State private var focusBottomURL = false
     @State private var showTabs = false
@@ -56,6 +58,7 @@ struct ContentView: View {
     @State private var settingsFeedbackID: UUID?
     @State private var tabsSelection: BrowserTab?
     @State private var tabsSheetTiming = SheetTiming()
+    @State private var tabsContinuity = TabsSheetContinuity()
 
     private final class SheetTiming {
         var start: Diagnostics.Timing?
@@ -78,9 +81,11 @@ struct ContentView: View {
     @State private var blockedPopupURLs: [String] = []
     @State private var popupDismissWorkItem: DispatchWorkItem?
     @State private var groupPickerTabID: UUID?
-    @State private var quickNotice: String?
+    @State private var quickNotice: (id: UUID, message: String)?
     @State private var quickNoticeWorkItem: DispatchWorkItem?
-    @State private var statusToast: (message: String, isSevere: Bool)?
+    @State private var statusToast: (id: UUID, message: String, isSevere: Bool)?
+    @State private var copyNoticeID: UUID?
+    @State private var copyNoticeTask: Task<Void, Never>?
     @State private var statusToastWorkItem: DispatchWorkItem?
     @State private var showURLStatusSheet = false
     @State private var showNetworkPopover = false
@@ -91,7 +96,12 @@ struct ContentView: View {
     }
 
     private var activeTabIsHome: Bool {
-        store.presentedTab?.isHome ?? true
+        home != nil || store.presentedTab?.isHome != false
+    }
+
+    private var homeMotion: Animation? {
+        guard !reduceMotion, webPool.activePiPTabID == nil, !webController.video.snapshot.playing else { return nil }
+        return .easeOut(duration: 0.20)
     }
 
     private var isSmartHomeFromHold: Bool {
@@ -99,9 +109,9 @@ struct ContentView: View {
         return tab.isHomeFromHold == true && tab.prevTabID != nil
     }
 
-    /// True khi đang ở tab Trang chủ mở do nhấn giữ nút Tabs, hoặc ở trang đầu tiên của 1 Tab con.
+    /// Smart Back vẫn thuộc browser và các tab Trang chủ cũ.
     private var isSmartBackActive: Bool {
-        guard let tab = store.presentedTab else { return false }
+        guard home == nil, let tab = store.presentedTab else { return false }
         if isSmartHomeFromHold { return true }
         guard !tab.isHome else { return false }
         guard store.smartBackParent(for: tab) != nil else { return false }
@@ -118,32 +128,46 @@ struct ContentView: View {
 
     private func showQuickNotice(_ message: String) {
         quickNoticeWorkItem?.cancel()
-        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-            quickNotice = message
-        }
+        let id = UUID()
+        quickNotice = (id, message)
         let work = DispatchWorkItem {
-            withAnimation(.easeOut(duration: 0.2)) {
-                quickNotice = nil
-            }
+            if quickNotice?.id == id { quickNotice = nil }
         }
         quickNoticeWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: work)
     }
 
+    private func showCopyNotice() {
+        copyNoticeTask?.cancel()
+        let id = UUID()
+        copyNoticeID = id
+        copyNoticeTask = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+            if copyNoticeID == id { copyNoticeID = nil }
+        }
+    }
+
     private func showStatusToast(_ message: String, isSevere: Bool) {
         guard isSevere || statusToast?.isSevere != true else { return }
         statusToastWorkItem?.cancel()
-        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-            statusToast = (message, isSevere)
-        }
+        let id = UUID()
+        statusToast = (id, message, isSevere)
         guard !isSevere else { return }
         let work = DispatchWorkItem {
-            withAnimation(.easeOut(duration: 0.2)) {
-                statusToast = nil
-            }
+            if statusToast?.id == id { statusToast = nil }
         }
         statusToastWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.2, execute: work)
+    }
+
+    private var feedbackNoticeID: UUID? {
+        if let statusToast, statusToast.isSevere { return statusToast.id }
+        if let copyNoticeID { return copyNoticeID }
+        if let seen = store.activeSeenToast { return seen.id }
+        if let duplicate = store.activeDuplicateToast { return duplicate.id }
+        if let checked = store.activeCheckedToast { return checked.id }
+        if let opened = store.activeOpenedToast { return opened.id }
+        return statusToast?.id ?? quickNotice?.id
     }
 
     private var urlStatusDotColor: Color {
@@ -229,72 +253,78 @@ struct ContentView: View {
                     }
                     .font(.footnote)
                     .padding(.vertical, 6)
+                    .opacity(home == nil ? 1 : 0)
+                    .accessibilityHidden(home != nil)
+                    .allowsHitTesting(home == nil)
                 }
 
                 ZStack(alignment: .bottomTrailing) {
-                    if let tab = store.presentedTab {
-                        if tab.isHome {
+                    if let tab = store.presentedTab, !tab.isHome {
+                        WebViewHost(
+                            tab: tab,
+                            adBlockMode: store.adBlockMode,
+                            searchEngine: store.searchEngine,
+                            store: store,
+                            controller: webController,
+                            pool: webPool,
+                            onPageChange: { changedID, newURL, newTitle in
+                                guard store.updateMetadata(tabID: changedID, url: newURL, title: newTitle) else { return }
+                                if home == nil && store.presentedTabID == changedID && !isURLEditing && addressText != newURL {
+                                    addressText = newURL
+                                }
+                            },
+                            onOpenInGroup: { [weak store, weak pool = webPool] srcTab, urlStr, activate in
+                                guard let store, let pool else { return }
+                                if store.transientSession?.tab.id == srcTab.id {
+                                    if activate { Self.navigateTransient(store: store, pool: pool, url: urlStr) }
+                                    return
+                                }
+                                guard !store.interceptCheckedOpen(urlStr) else { return }
+                                store.openChildTab(urlString: urlStr, from: srcTab, activate: activate, liveTabIDs: pool.liveTabIDs, activePiPTabID: pool.activePiPTabID)
+                            },
+                            onOpenOutside: { [weak store, weak pool = webPool] urlStr, activate in
+                                guard let store, let pool else { return }
+                                if store.transientSession?.isPresented == true {
+                                    if activate { Self.navigateTransient(store: store, pool: pool, url: urlStr) }
+                                    return
+                                }
+                                guard !store.interceptCheckedOpen(urlStr) else { return }
+                                store.openNewTab(urlString: urlStr, title: "Đang tải…", activate: activate, groupRootID: nil, liveTabIDs: pool.liveTabIDs, activePiPTabID: pool.activePiPTabID)
+                            },
+                            onOpenDuplicate: { [weak store] srcTab, urlStr in
+                                guard let store, store.transientSession?.tab.id != srcTab.id,
+                                      !store.interceptCheckedOpen(urlStr) else { return }
+                                store.openChildTab(urlString: urlStr, from: srcTab, activate: true, bypassDedup: true)
+                            },
+                            onShareFile: { fileURL in
+                                shareFileURL = fileURL
+                            },
+                            onBlockPopup: { popupURL in
+                                if !blockedPopupURLs.contains(popupURL) {
+                                    blockedPopupURLs.append(popupURL)
+                                }
+                                schedulePopupToastDismiss()
+                            }
+                        )
+                        .id(tab.id)
+                        .accessibilityHidden(home != nil)
+                        .allowsHitTesting(home == nil)
+                    }
+
+                    ZStack {
+                        if activeTabIsHome {
                             HomeView(
                                 store: store,
                                 focusSearch: $focusHomeSearch,
-                                onNavigate: { target in
-                                    navigateActiveTab(to: target)
-                                },
-                                onOpenBasecore: {
-                                    showBasecore = true
-                                }
+                                onNavigate: navigateActiveTab,
+                                onOpenBasecore: { showBasecore = true }
                             )
-                            .id(tab.id)
-                        } else {
-                            WebViewHost(
-                                tab: tab,
-                                adBlockMode: store.adBlockMode,
-                                searchEngine: store.searchEngine,
-                                store: store,
-                                controller: webController,
-                                pool: webPool,
-                                onPageChange: { changedID, newURL, newTitle in
-                                    guard store.updateMetadata(tabID: changedID, url: newURL, title: newTitle) else { return }
-                                    if store.presentedTabID == changedID && !isURLEditing && addressText != newURL {
-                                        addressText = newURL
-                                    }
-                                },
-                                onOpenInGroup: { [weak store, weak pool = webPool] srcTab, urlStr, activate in
-                                    guard let store, let pool else { return }
-                                    if store.transientSession?.tab.id == srcTab.id {
-                                        if activate { Self.navigateTransient(store: store, pool: pool, url: urlStr) }
-                                        return
-                                    }
-                                    guard !store.interceptCheckedOpen(urlStr) else { return }
-                                    store.openChildTab(urlString: urlStr, from: srcTab, activate: activate, liveTabIDs: pool.liveTabIDs, activePiPTabID: pool.activePiPTabID)
-                                },
-                                onOpenOutside: { [weak store, weak pool = webPool] urlStr, activate in
-                                    guard let store, let pool else { return }
-                                    if store.transientSession?.isPresented == true {
-                                        if activate { Self.navigateTransient(store: store, pool: pool, url: urlStr) }
-                                        return
-                                    }
-                                    guard !store.interceptCheckedOpen(urlStr) else { return }
-                                    store.openNewTab(urlString: urlStr, title: "Đang tải…", activate: activate, groupRootID: nil, liveTabIDs: pool.liveTabIDs, activePiPTabID: pool.activePiPTabID)
-                                },
-                                onOpenDuplicate: { [weak store] srcTab, urlStr in
-                                    guard let store, store.transientSession?.tab.id != srcTab.id,
-                                          !store.interceptCheckedOpen(urlStr) else { return }
-                                    store.openChildTab(urlString: urlStr, from: srcTab, activate: true, bypassDedup: true)
-                                },
-                                onShareFile: { fileURL in
-                                    shareFileURL = fileURL
-                                },
-                                onBlockPopup: { popupURL in
-                                    if !blockedPopupURLs.contains(popupURL) {
-                                        blockedPopupURLs.append(popupURL)
-                                    }
-                                    schedulePopupToastDismiss()
-                                }
-                            )
-                            .id(tab.id)
+                            .transition(homeMotion == nil ? .identity : .move(edge: .bottom))
                         }
                     }
+                    .animation(homeMotion, value: home != nil)
+                    .allowsHitTesting(activeTabIsHome)
+                    .zIndex(1)
 
                     // Thanh thông báo chặn cửa sổ bật lên kiểu Cốc Cốc (Mở lại / Đóng)
                     if !activeTabIsHome && !blockedPopupURLs.isEmpty {
@@ -352,9 +382,12 @@ struct ContentView: View {
             FeedbackSurface(store: store, state: store.contentFeedback,
                             importantMessage: statusToast?.isSevere == true ? statusToast?.message : nil,
                             dismissImportant: { statusToast = nil },
-                            contextMessage: store.activeSeenToast?.title) {
+                            contextMessage: store.activeSeenToast?.title,
+                            noticeID: feedbackNoticeID) {
                 if let st = statusToast, st.isSevere {
-                    FeedbackBanner(message: st.message) { statusToast = nil }
+                    FeedbackBanner(message: st.message) { if statusToast?.id == st.id { statusToast = nil } }
+                } else if copyNoticeID != nil {
+                    CopyFeedback()
                 } else if let seen = store.activeSeenToast {
                     FeedbackBanner(message: seen.title, detail: seen.subtitle,
                                    icon: seen.isChecked ? "checkmark.circle" : "clock.arrow.circlepath") {
@@ -366,6 +399,7 @@ struct ContentView: View {
                     }
                 } else if let toast = store.activeCheckedToast {
                     FeedbackBanner(message: "Đã kiểm tra", actionTitle: "Ghi chú", action: {
+                        guard store.activeCheckedToast?.id == toast.id else { return }
                         draftNote = store.checkedEntries.first(where: { $0.id == toast.entryID })?.note ?? ""
                         editingCheckedEntryID = toast.entryID
                         store.dismissCheckedToast(id: toast.id)
@@ -374,9 +408,9 @@ struct ContentView: View {
                     FeedbackBanner(message: opened.label, actionTitle: "Chuyển tới",
                                    action: { store.selectOpenedToast(opened) }) { store.dismissOpenedToast(id: opened.id) }
                 } else if let st = statusToast {
-                    FeedbackBanner(message: st.message) { statusToast = nil }
+                    FeedbackBanner(message: st.message) { if statusToast?.id == st.id { statusToast = nil } }
                 } else if let notice = quickNotice {
-                    FeedbackBanner(message: notice) { quickNotice = nil }
+                    FeedbackBanner(message: notice.message) { if quickNotice?.id == notice.id { quickNotice = nil } }
                 }
             }
 
@@ -385,10 +419,11 @@ struct ContentView: View {
             webController.isSelected = { [weak store] id in
                 store?.presentedTabID == id && store?.presentedTab?.isHome == false
             }
-            addressText = store.presentedTab?.urlString ?? URLNormalizer.homeURL
+            addressText = activeTabIsHome ? "" : currentLiveURL()
             store.onTabClosed = { [weak pool = webPool] closedID in
                 pool?.remove(tabID: closedID)
             }
+            webPool.onCopyLink = showCopyNotice
             webPool.onPiPDiagnostic = { msg in
                 showQuickNotice(msg)
             }
@@ -409,12 +444,13 @@ struct ContentView: View {
             }
             networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: webController.video.snapshot.playing)
         }
-        .onChange(of: store.presentedTabID) { _ in
+        .onChange(of: store.presentedTabID) { id in
+            if let home, home.origin != id { self.home = nil }
             cleanTransientIfNeeded()
             addressDraftTabID = nil
             isURLEditing = false
-            addressText = currentLiveURL()
-            URLTextField.dismissKeyboard()
+            addressText = activeTabIsHome ? "" : currentLiveURL()
+            if home == nil { URLTextField.dismissKeyboard() }
             if store.presentedTab?.isHome != false { webController.detach() }
             Diagnostics.shared.configure([.video: 0])
             networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: false)
@@ -427,15 +463,17 @@ struct ContentView: View {
             set: { if !$0 { checkedPromptForDialog = nil } }
         ), titleVisibility: .visible, presenting: checkedPromptForDialog) { prompt in
             Button("Xem tạm") {
-                if !store.openTransient(prompt) {
+                if store.openTransient(prompt) {
+                    home = nil
+                } else {
                     showQuickNotice("Đang có phiên xem tạm hoặc yêu cầu đã thay đổi.")
                     store.dismissCheckedOpenPrompt(prompt.id)
                 }
             }
             Button("Hủy", role: .cancel) { store.dismissCheckedOpenPrompt(prompt.id) }
         }
-        .onChange(of: activeTabIsHome) { home in
-            if home, let tab = store.presentedTab, tab.isHome {
+        .onChange(of: store.presentedTab?.isHome) { legacyHome in
+            if legacyHome == true, let tab = store.presentedTab, tab.isHome {
                 webPool.remove(tabID: tab.id)
                 webController.detach()
             }
@@ -481,8 +519,14 @@ struct ContentView: View {
             tabsFeedbackID = nil
         }) {
             if let id = tabsFeedbackID {
-                TabsSheet(store: store, webPool: webPool, feedbackID: id,
-                          onSelect: { tabsSelection = $0 })
+                TabsSheet(store: store, webPool: webPool, feedbackID: id, continuity: tabsContinuity,
+                          onSelect: {
+                              home = nil
+                              addressText = $0.urlString
+                              tabsSelection = $0
+                          },
+                          onResumeTransient: { home = nil },
+                          onOpenHome: { presentHome($0, focusSearch: false) })
                     .onAppear {
                         Diagnostics.shared.end(.tabsSheet, tabsSheetTiming.start)
                         tabsSheetTiming.start = nil
@@ -604,9 +648,25 @@ struct ContentView: View {
 
     private func navigateActiveTab(to raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, var tab = store.presentedTab else { return }
+        guard !trimmed.isEmpty else { return }
         URLTextField.dismissKeyboard()
         let target = URLNormalizer.coerceInputToURL(trimmed, engine: store.searchEngine)
+        if target == URLNormalizer.homeURL {
+            if home == nil, store.presentedTab?.isHome != true { presentHome(.newTab, focusSearch: false) }
+            return
+        }
+        if let intent = home?.intent {
+            guard !store.interceptCheckedOpen(target) else { return }
+            guard intent.open(target, in: store, liveTabIDs: webPool.liveTabIDs,
+                              activePiPTabID: webPool.activePiPTabID) else {
+                showQuickNotice("Tab gốc đã đóng.")
+                return
+            }
+            home = nil
+            addressText = currentLiveURL()
+            return
+        }
+        guard var tab = store.presentedTab else { return }
         if store.transientSession?.tab.id == tab.id {
             Self.navigateTransient(store: store, pool: webPool, url: target)
             return
@@ -689,8 +749,22 @@ struct ContentView: View {
         showTabs = true
     }
 
+    private func presentHome(_ intent: NativeHomeIntent, focusSearch: Bool) {
+        URLTextField.dismissKeyboard()
+        addressDraftTabID = nil
+        isURLEditing = false
+        addressText = ""
+        home = (intent, store.presentedTabID)
+        focusHomeSearch = focusSearch
+    }
+
     private func handleBackTap() {
         URLTextField.dismissKeyboard()
+        if home != nil {
+            home = nil
+            addressText = store.presentedTab?.isHome == false ? currentLiveURL() : ""
+            return
+        }
         guard let tab = store.presentedTab else { return }
         if tab.isHome {
             if tab.isHomeFromHold == true, let prevID = tab.prevTabID {
@@ -726,12 +800,13 @@ struct ContentView: View {
     private var bottomBar: some View {
         let smartBack = isSmartBackActive
         let backIcon = smartBack ? (store.presentedTab?.wasAdopted == true ? "arrow.uturn.backward.circle" : "arrow.uturn.left") : "chevron.left"
+        let canReturnToBrowser = home != nil && store.presentedTab?.isHome == false
         let tabCount = store.tabs.count
         let hasDuplicates = store.duplicateTabCount > 0
         return HStack(alignment: .center, spacing: 6) {
             // Nút Quay lại dùng UIKit Tap+LongPress (tự đổi sang Smart Back ↩ xanh khi ở đầu Tab con)
             TapAndLongPressButton(
-                appearance: ToolbarAppearance.back(icon: backIcon, smart: smartBack, home: activeTabIsHome),
+                appearance: ToolbarAppearance.back(icon: backIcon, smart: smartBack, home: activeTabIsHome && !canReturnToBrowser),
                 label: "Quay lại",
                 onTap: handleBackTap,
                 onLongPress: {
@@ -746,7 +821,7 @@ struct ContentView: View {
             ) {
                 Image(systemName: backIcon)
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(smartBack ? .blue : (activeTabIsHome ? .secondary : .primary))
+                    .foregroundColor(smartBack ? .blue : (activeTabIsHome && !canReturnToBrowser ? .secondary : .primary))
                     .frame(width: 34, height: 34)
                     .background(smartBack ? Color.blue.opacity(0.14) : Color.clear)
                     .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -777,8 +852,8 @@ struct ContentView: View {
                         if editing { addressDraftTabID = store.presentedTabID }
                     }
                 ) {
-                    guard let draftID = addressDraftTabID, draftID == store.presentedTabID else {
-                        addressText = currentLiveURL()
+                    guard home != nil || (addressDraftTabID != nil && addressDraftTabID == store.presentedTabID) else {
+                        addressText = activeTabIsHome ? "" : currentLiveURL()
                         return
                     }
                     addressDraftTabID = nil
@@ -812,7 +887,7 @@ struct ContentView: View {
                     Button("Copy link sạch", systemImage: "link") {
                         let live = currentLiveURL()
                         UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(live)
-                        showQuickNotice("Đã copy link sạch")
+                        showCopyNotice()
                     }
                     if store.transientSession?.isPresented != true {
                         Button("Thêm vào nhóm", systemImage: "folder.badge.plus") {
@@ -870,19 +945,9 @@ struct ContentView: View {
                     openTabsSheet()
                 },
                 onLongPress: {
-                    guard !activeTabIsHome, let current = store.presentedTab else { return }
-                    URLTextField.dismissKeyboard()
+                    guard home == nil, !activeTabIsHome else { return }
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    store.openNewTab(
-                        urlString: URLNormalizer.homeURL,
-                        title: "Trang chủ",
-                        activate: true,
-                        isHomeFromHold: true,
-                        prevTabID: current.id
-                    )
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
-                        focusHomeSearch = true
-                    }
+                    presentHome(.newTab, focusSearch: true)
                 }
             ) {
                 ZStack(alignment: .topTrailing) {

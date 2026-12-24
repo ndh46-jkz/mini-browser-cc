@@ -1,6 +1,25 @@
 import SwiftUI
 import UIKit
 
+private let feedbackBackground = Color(red: 237 / 255, green: 237 / 255, blue: 239 / 255)
+private let feedbackText = Color(red: 32 / 255, green: 32 / 255, blue: 36 / 255)
+private let feedbackSecondary = Color(red: 87 / 255, green: 87 / 255, blue: 94 / 255)
+private let feedbackAction = Color(red: 0, green: 82 / 255, blue: 170 / 255)
+
+struct CopyFeedback: View {
+    var body: some View {
+        Label("Đã sao chép", systemImage: "checkmark")
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(feedbackText)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(feedbackBackground, in: RoundedRectangle(cornerRadius: 12))
+            .padding(.bottom, 4)
+            .allowsHitTesting(false)
+            .transition(.opacity)
+    }
+}
+
 struct FeedbackBanner: View {
     let message: String
     var detail: String? = nil
@@ -18,22 +37,22 @@ struct FeedbackBanner: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(feedbackAction)
             }
             Image(systemName: icon)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(feedbackSecondary)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(message).font(.footnote).lineLimit(2)
+                Text(message).font(.footnote.weight(.medium)).foregroundStyle(feedbackText).lineLimit(2)
                 if let detail {
-                    Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    Text(detail).font(.caption2).foregroundStyle(feedbackSecondary).lineLimit(1)
                 }
             }
             Spacer(minLength: 0)
             Button(action: close) {
                 Image(systemName: "xmark")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(feedbackSecondary)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
@@ -41,7 +60,7 @@ struct FeedbackBanner: View {
             .accessibilityLabel("Đóng thông báo")
         }
         .padding(.leading, 12)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+        .background(feedbackBackground, in: RoundedRectangle(cornerRadius: 13))
         .padding(.horizontal, 14)
         .padding(.vertical, 4)
         .transition(.opacity)
@@ -55,8 +74,17 @@ struct UndoFeedback: View {
     var importantMessage: String? = nil
     var dismissImportant: (() -> Void)? = nil
     var contextMessage: String? = nil
+    var showCopy = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        ZStack {
+            feedback
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: showCopy)
+    }
+
+    @ViewBuilder private var feedback: some View {
         if state.surface == surface {
             if let id = state.actionID {
                 let valid = store.canOfferUndo(id, on: surface)
@@ -79,13 +107,17 @@ struct UndoFeedback: View {
                 FeedbackBanner(message: "Thao tác đã thay đổi", icon: "exclamationmark.circle") {
                     store.dismissUndoFeedback(nil, on: surface)
                 }
+            } else if showCopy {
+                CopyFeedback()
             }
         }
     }
 
     private func undo(_ id: UUID) {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+        let animation: Animation? = !reduceMotion && store.animatesUndoRowInsertion(id)
+            ? .spring(response: 0.24, dampingFraction: 0.85) : nil
+        withAnimation(animation) {
             _ = store.undoLastAction(id: id, on: surface)
         }
     }
@@ -97,16 +129,21 @@ struct FeedbackSurface<Notice: View>: View {
     var importantMessage: String? = nil
     var dismissImportant: (() -> Void)? = nil
     var contextMessage: String? = nil
+    var noticeID: UUID?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ViewBuilder var notice: () -> Notice
 
     var body: some View {
-        if state.surface == .browser {
-            if state.actionID != nil || state.undoWasStale {
-                UndoFeedback(store: store, state: state, surface: .browser, importantMessage: importantMessage,
-                             dismissImportant: dismissImportant, contextMessage: contextMessage)
-            } else {
-                notice()
+        ZStack {
+            if state.surface == .browser {
+                if state.actionID != nil || state.undoWasStale {
+                    UndoFeedback(store: store, state: state, surface: .browser, importantMessage: importantMessage,
+                                 dismissImportant: dismissImportant, contextMessage: contextMessage)
+                } else {
+                    notice()
+                }
             }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: noticeID)
     }
 }

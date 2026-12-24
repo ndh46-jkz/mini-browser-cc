@@ -135,6 +135,7 @@ struct StateRegression {
             try files.createDirectory(at: directory, withIntermediateDirectories: false)
             try verifyTabPresentation(in: directory, size: size)
         }
+        try verifyNativeHome(in: dir.appendingPathComponent("native-home"))
         let dedupDirectory = dir.appendingPathComponent("dedup")
         try files.createDirectory(at: dedupDirectory, withIntermediateDirectories: false)
         try verifyDeduplication(in: dedupDirectory)
@@ -407,10 +408,12 @@ struct StateRegression {
             store.selectTab(a.id)
             _ = store.requestTabClose(a.id, undoable: true)
             let older = store.contentFeedback.actionID!
+            precondition(store.animatesUndoRowInsertion(older))
             let request = store.requestTabClose(b.id, undoable: true)!
             precondition(store.confirmTabClose(request, choice: .branch))
             let latest = store.contentFeedback.actionID!
             store.presentUndoFeedback(latest, on: sheet, at: now)
+            precondition(!store.animatesUndoRowInsertion(latest))
             precondition(store.undoLastAction(id: latest, on: sheet, at: now + 300), exit)
             precondition(store.contentFeedback.actionID == older && store.contentFeedback.undoDepth == 1)
             if exit == "Selection" { _ = store.selectTab(b.id) }
@@ -463,6 +466,43 @@ struct StateRegression {
         precondition(reopened.contentFeedback.actionID == nil && reopened.closedDate(for: equivalent) != nil)
     }
 
+    private static func verifyNativeHome(in directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let store = BrowserStore(documents: directory, diagnostics: Diagnostics(directory: nil))
+        let parent = BrowserTab(urlString: "https://example.org/parent", title: "Mẹ")
+        let child = BrowserTab(urlString: "https://example.org/child", title: "Con", groupRootID: parent.id)
+        let standalone = BrowserTab(urlString: "https://example.org/standalone", title: "Tab lẻ")
+        store.replaceTabs([parent, child, standalone])
+        store.selectTab(child.id)
+        store.trackClosedHistory = true
+        store.flushSaveState()
+        let tabs = store.tabs
+        let revision = store.tabListChanges.revision
+        let file = directory.appendingPathComponent("minibrowser_state.json")
+        let before = try Data(contentsOf: file)
+        for _ in 0..<20 {
+            let home = NativeHomeIntent.newTab
+            precondition(!home.open("  Minicc://home ", in: store))
+            precondition(!NativeHomeIntent.child(UUID()).open("https://example.org/missing", in: store))
+            precondition(store.presentedTabID == child.id && store.tabs == tabs)
+            precondition(store.tabListChanges.revision == revision)
+            precondition(store.smartBackParent(for: child) == parent.id)
+        }
+        store.flushSaveState()
+        let after = try Data(contentsOf: file)
+        precondition(after == before)
+        precondition(store.closedHistoryCount == 0 && store.checkedEntries.isEmpty)
+        precondition(NativeHomeIntent.newTab.open(child.urlString, in: store))
+        precondition(store.tabs.count == tabs.count && store.presentedTabID == child.id)
+        precondition(NativeHomeIntent.child(parent.id).open(standalone.urlString, in: store))
+        precondition(store.tabs.count == tabs.count && store.presentedTabID == standalone.id)
+        precondition(store.tab(withID: standalone.id)?.groupRootID == parent.id)
+        let newURL = "https://example.org/new"
+        precondition(NativeHomeIntent.newTab.open(newURL, in: store))
+        precondition(store.presentedTab?.urlString == newURL && store.tabs.count == tabs.count + 1)
+        precondition(store.tabs.allSatisfy { !$0.isHome })
+    }
+
     private static func verifyTabPresentation(in directory: URL, size: Int) throws {
         var fixture: [BrowserTab] = []
         for index in 0..<size {
@@ -485,6 +525,26 @@ struct StateRegression {
         store.replaceTabs(fixture)
         store.selectTab(fixture[0].id)
         var revision = signal.revision
+
+        let continuitySnapshot = store.tabListSnapshot()
+        let clusters = continuitySnapshot.clusters(filter: .all, chip: "", activeRootID: nil)
+        let anchorRoot = fixture[0].id
+        let anchorChild = fixture[1].id
+        let anchor = TabScrollAnchor(tabID: anchorChild, rootID: anchorRoot)
+        for loop in 0..<12 {
+            let collapsed: Set<UUID> = loop.isMultiple(of: 2) ? [anchorRoot] : []
+            let rows = TabListSnapshot.flatRows(in: clusters, collapsed: collapsed).map(\.id)
+            precondition(anchor.resolve(in: rows) == (collapsed.isEmpty ? anchorChild : anchorRoot))
+            _ = continuitySnapshot.search("Test")
+            let filter = loop.isMultiple(of: 2) ? TabFilterSection.group : .domain
+            _ = continuitySnapshot.clusters(filter: filter, chip: "missing", activeRootID: nil)
+            store.selectTab(loop.isMultiple(of: 2) ? anchorRoot : anchorChild)
+            precondition(store.tabListSnapshot().clusters(filter: .all, chip: "", activeRootID: nil).map(\.id) == clusters.map(\.id))
+        }
+        precondition(anchor.resolve(in: [fixture[200].id]) == fixture[200].id)
+        precondition(anchor.resolve(in: []) == nil)
+        store.selectTab(anchorRoot)
+        revision = signal.revision
 
         func compare(_ to: [BrowserTab], file: StaticString = #file, line: UInt = #line) {
             let snapshot = store.tabListSnapshot()

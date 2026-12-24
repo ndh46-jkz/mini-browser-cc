@@ -111,62 +111,142 @@ struct GroupPickerSheet: View {
     }
 }
 
-/// Trình quản lý Tab v0.2.4:
-/// - Giữ giao diện `.insetGrouped` gốc của iOS.
-/// - Mặc định sắp theo thời gian mới mở (`createdAt`) lên đầu; tab con luôn đi cùng tab mẹ.
-/// - Nhóm chứa tab đang mở tự bung ra, kéo lên đầu và đánh dấu bằng chấm xanh (không hiện chữ "Đang mở").
-/// - Thanh lọc gom 2 mục lớn: Nhóm thẻ | Domain (kèm Tất cả).
-/// - Không có `#id`, không có trái tim Yêu thích, không có nút `⋯` trên thẻ tab (chỉ nhấn giữ).
-/// - Tên nhóm nằm ở cuối bên phải (trước mũi tên gập / nút `×`); tiêu đề & URL dài tự cắt `…` cách một khoảng.
-private final class TabSheetExpansion: ObservableObject {
-    @Published private(set) var collapsed: Set<UUID>
+// One in-memory position per presentation context, independent of the feedback session.
+final class TabsSheetContinuity {
+    var search = ""
+    var filter: TabFilterSection = .all
+    var chip = ""
+    var collapsed: Set<UUID>?
+    var anchor: TabScrollAnchor?
+}
 
-    init(store: BrowserStore) {
-        let snapshot = store.tabListSnapshot()
-        let activeRoot = store.tabListActiveRootID(in: snapshot)
-        collapsed = Set(snapshot.clusters.lazy.filter { $0.id != activeRoot }.map(\.id))
+private final class TabSheetViewport {
+    private(set) var visible: Set<UUID> = []
+    private(set) var lastVisible: Set<UUID> = []
+    var filterHeaderVisible = false
+    var hasRestored = false
+    var finished = false
+
+    func appeared(_ id: UUID) {
+        visible.insert(id)
+        lastVisible = visible
     }
 
-    func toggle(_ id: UUID) {
-        if collapsed.contains(id) { collapsed.remove(id) }
-        else { collapsed.insert(id) }
+    func disappeared(_ id: UUID) {
+        visible.remove(id)
     }
 }
 
 struct TabsSheet: View {
     let store: BrowserStore
     @ObservedObject private var listChanges: TabListChanges
-    @StateObject private var expansion: TabSheetExpansion
+    @State private var collapsed: Set<UUID>
+    @State private var viewport = TabSheetViewport()
+    @State private var jumpTarget: UUID?
+    @State private var copyNotice = false
+    @State private var copyTask: Task<Void, Never>?
+    private let continuity: TabsSheetContinuity
     let webPool: WebViewPool
     @Environment(\.dismiss) var dismiss
-    @State private var searchText = ""
-    @State private var filterSection: TabFilterSection = .all
-    @State private var selectedChip: String = ""
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var searchText: String
+    @State private var filterSection: TabFilterSection
+    @State private var selectedChip: String
     @State private var groupTargetTab: BrowserTab?
     @State private var closeConfirmation: TabCloseConfirmation?
     @State private var dismissAfterClose = false
 
     let feedbackID: UUID
     var onSelect: (BrowserTab) -> Void
+    var onResumeTransient: () -> Void
+    var onOpenHome: (NativeHomeIntent) -> Void
 
-    init(store: BrowserStore, webPool: WebViewPool, feedbackID: UUID, onSelect: @escaping (BrowserTab) -> Void) {
+    init(store: BrowserStore, webPool: WebViewPool, feedbackID: UUID, continuity: TabsSheetContinuity,
+         onSelect: @escaping (BrowserTab) -> Void, onResumeTransient: @escaping () -> Void,
+         onOpenHome: @escaping (NativeHomeIntent) -> Void) {
         self.store = store
         self.webPool = webPool
         self.feedbackID = feedbackID
+        self.continuity = continuity
         self.onSelect = onSelect
+        self.onResumeTransient = onResumeTransient
+        self.onOpenHome = onOpenHome
         _listChanges = ObservedObject(wrappedValue: store.tabListChanges)
-        _expansion = StateObject(wrappedValue: TabSheetExpansion(store: store))
+        _searchText = State(initialValue: continuity.search)
+        _filterSection = State(initialValue: continuity.filter)
+        _selectedChip = State(initialValue: continuity.chip)
+        if let previous = continuity.collapsed {
+            _collapsed = State(initialValue: previous)
+        } else {
+            let snapshot = store.tabListSnapshot()
+            let activeRoot = store.tabListActiveRootID(in: snapshot)
+            _collapsed = State(initialValue: Set(snapshot.clusters.lazy.filter { $0.id != activeRoot }.map(\.id)))
+        }
     }
 
     private func finishPresentation() {
+        let snapshot = store.tabListSnapshot()
+        let options = chipOptions(for: filterSection, in: snapshot)
+        let chip = options.contains(selectedChip) ? selectedChip : options.first ?? ""
+        let ids = searchText.isEmpty
+            ? TabListSnapshot.flatRows(in: snapshot.clusters(filter: filterSection, chip: chip, activeRootID: nil),
+                                       collapsed: collapsed).map(\.id)
+            : snapshot.search(searchText).map(\.id)
+        savePosition(snapshot: snapshot, rows: ids, chip: chip)
         store.endFeedbackSurface(.tabs(feedbackID))
         dismiss()
+    }
+
+    private func savePosition(snapshot: TabListSnapshot, rows: [UUID], chip: String) {
+        guard !viewport.finished else { return }
+        viewport.finished = true
+        continuity.search = searchText
+        continuity.filter = filterSection
+        continuity.chip = chip
+        continuity.collapsed = collapsed
+        let visible = viewport.visible.isEmpty ? viewport.lastVisible : viewport.visible
+        if searchText.isEmpty && viewport.filterHeaderVisible {
+            continuity.anchor = nil
+        } else if let id = rows.first(where: { visible.contains($0) }) {
+            continuity.anchor = TabScrollAnchor(tabID: id, rootID: snapshot.rootID(for: id))
+        } else if let id = continuity.anchor?.resolve(in: rows) {
+            continuity.anchor = TabScrollAnchor(tabID: id, rootID: snapshot.rootID(for: id))
+        } else {
+            continuity.anchor = nil
+        }
+    }
+
+    private func jumpToActive(in snapshot: TabListSnapshot, matching searchResults: [BrowserTab],
+                              rows: [TabListSnapshot.RowItem], chip: String, proxy: ScrollViewProxy) {
+        guard let id = store.presentedTabID, let root = snapshot.rootID(for: id) else { return }
+        if searchText.isEmpty ? rows.contains(where: { $0.id == id }) : searchResults.contains(where: { $0.id == id }) {
+            proxy.scrollTo(id, anchor: .center)
+            return
+        }
+        if !searchText.isEmpty { searchText = "" }
+        let clusters = snapshot.clusters(filter: filterSection, chip: chip, activeRootID: nil)
+        if !clusters.contains(where: { $0.id == root }) {
+            filterSection = .all
+            selectedChip = ""
+        }
+        collapsed.remove(root)
+        jumpTarget = id
+    }
+
+    private func showCopyNotice() {
+        copyTask?.cancel()
+        copyNotice = true
+        copyTask = Task { @MainActor in
+            do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+            guard !Task.isCancelled else { return }
+            copyNotice = false
+        }
     }
 
     private func requestClose(_ tab: BrowserTab, markChecked: Bool = false, dismissOnClose: Bool = false) {
         guard let live = store.tab(withID: tab.id) else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        withAnimation(.easeOut(duration: 0.16)) {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
             closeConfirmation = store.requestTabClose(tab.id, checkedURL: markChecked ? live.urlString : nil,
                                                      undoable: true)
         }
@@ -186,93 +266,130 @@ struct TabsSheet: View {
         Diagnostics.shared.count(.tabsBody)
         let dupCount = store.duplicateTabCount
         let snapshot = store.tabListSnapshot()
+        // Active selection marks a row without moving its group.
+        let options = chipOptions(for: filterSection, in: snapshot)
+        let chip = options.contains(selectedChip) ? selectedChip : options.first ?? ""
+        let matched = searchText.isEmpty ? [] : snapshot.search(searchText)
         let flatRows = searchText.isEmpty
             ? TabListSnapshot.flatRows(
-                in: snapshot.clusters(filter: filterSection, chip: selectedChip,
-                                      activeRootID: store.tabListActiveRootID(in: snapshot)),
-                collapsed: expansion.collapsed
+                in: snapshot.clusters(filter: filterSection, chip: chip, activeRootID: nil),
+                collapsed: collapsed
             )
             : []
         return NavigationView {
-            List {
-                if let session = store.transientSession, !session.isPresented {
-                    Button("Quay lại tab đang xem tạm") {
-                        if store.resumeTransient(session.id) { finishPresentation() }
-                    }
-                }
-                if dupCount > 0 {
-                    Button {
-                        store.commitPendingTabCloses()
-                        _ = store.removeDuplicateTabs(liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
-                    } label: {
-                        Label("Dọn \(dupCount) tab trùng (ưu tiên giữ PiP & trong hệ thống)", systemImage: "sparkles")
-                            .foregroundColor(.orange)
-                            .font(.subheadline.weight(.semibold))
-                    }
-                }
-
-                if searchText.isEmpty {
-                    filterHeaderSection(snapshot)
-                }
-
-                if !searchText.isEmpty {
-                    let matched = snapshot.search(searchText)
-                    Section("Kết quả tìm kiếm (\(matched.count))") {
-                        ForEach(matched) { tab in
-                            tabRow(tab, in: snapshot, isChild: tab.groupRootID != nil, childCount: snapshot.childCount(for: tab.id), isExpanded: false, canExpand: false)
+            ScrollViewReader { proxy in
+                List {
+                    if let session = store.transientSession, !session.isPresented {
+                        Button("Quay lại tab đang xem tạm") {
+                            if store.resumeTransient(session.id) {
+                                onResumeTransient()
+                                finishPresentation()
+                            }
                         }
                     }
-                } else if flatRows.isEmpty {
-                    Text(filterSection == .group ? "Chưa có thẻ nào trong nhóm này." : "Không có thẻ nào khớp.")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 20)
-                } else {
-                    Section {
-                        ForEach(flatRows) { row in
-                            tabRow(row.tab, in: snapshot, isChild: row.isChild,
-                                   childCount: row.childCount, isExpanded: row.isExpanded)
+                    if dupCount > 0 {
+                        Button {
+                            store.commitPendingTabCloses()
+                            _ = store.removeDuplicateTabs(liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
+                        } label: {
+                            Label("Dọn \(dupCount) tab trùng (ưu tiên giữ PiP & trong hệ thống)", systemImage: "sparkles")
+                                .foregroundColor(.orange)
+                                .font(.subheadline.weight(.semibold))
+                        }
+                    }
+
+                    if searchText.isEmpty {
+                        filterHeaderSection(snapshot, chip: chip)
+                    }
+
+                    if !searchText.isEmpty {
+                        Section("Kết quả tìm kiếm (\(matched.count))") {
+                            ForEach(matched) { tab in
+                                tabRow(tab, in: snapshot, isChild: tab.groupRootID != nil, childCount: snapshot.childCount(for: tab.id), isExpanded: false, canExpand: false)
+                            }
+                        }
+                    } else if flatRows.isEmpty {
+                        Text(filterSection == .group ? "Chưa có thẻ nào trong nhóm này." : "Không có thẻ nào khớp.")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 20)
+                    } else {
+                        Section {
+                            ForEach(flatRows) { row in
+                                tabRow(row.tab, in: snapshot, isChild: row.isChild,
+                                       childCount: row.childCount, isExpanded: row.isExpanded)
+                            }
                         }
                     }
                 }
-            }
-            .listStyle(.insetGrouped)
-            .compactSectionSpacing()
-            .searchable(text: $searchText, prompt: "Tìm tab…")
-            .onChange(of: searchText) { input in
-                Diagnostics.shared.count(.tabsSearchAction)
-                Diagnostics.shared.configure([.searchActive: input.isEmpty ? 0 : 1])
-            }
-            .overlay(alignment: .bottom) {
-                UndoFeedback(store: store, state: store.contentFeedback, surface: .tabs(feedbackID))
-            }
-            .tabCloseDialog($closeConfirmation, store: store) { choice in
-                if dismissAfterClose && choice != .promote { finishPresentation() }
-            }
-            .navigationTitle("Tab (\(snapshot.count))")
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Tab mới") {
-                        store.commitPendingTabCloses()
-                        store.openNewTab(urlString: URLNormalizer.homeURL, title: "Trang chủ", activate: true, groupRootID: nil)
-                        finishPresentation()
+                .listStyle(.insetGrouped)
+                .compactSectionSpacing()
+                .task {
+                    guard !viewport.hasRestored else { return }
+                    viewport.hasRestored = true
+                    Diagnostics.shared.configure([.searchActive: searchText.isEmpty ? 0 : 1])
+                    guard let anchor = continuity.anchor else { return }
+                    let ids = searchText.isEmpty ? flatRows.map(\.id) : matched.map(\.id)
+                    if let id = anchor.resolve(in: ids) { proxy.scrollTo(id, anchor: .top) }
+                }
+                .onChange(of: jumpTarget) { id in
+                    guard let id else { return }
+                    proxy.scrollTo(id, anchor: .center)
+                    jumpTarget = nil
+                }
+                .onDisappear {
+                    guard groupTargetTab == nil else { return }
+                    if !viewport.finished {
+                        let ids = searchText.isEmpty ? flatRows.map(\.id) : matched.map(\.id)
+                        savePosition(snapshot: snapshot, rows: ids, chip: chip)
+                    }
+                    copyTask?.cancel()
+                }
+                .searchable(text: $searchText, prompt: "Tìm tab…")
+                .onChange(of: searchText) { input in
+                    Diagnostics.shared.count(.tabsSearchAction)
+                    Diagnostics.shared.configure([.searchActive: input.isEmpty ? 0 : 1])
+                }
+                .overlay(alignment: .bottom) {
+                    UndoFeedback(store: store, state: store.contentFeedback, surface: .tabs(feedbackID),
+                                 showCopy: copyNotice)
+                }
+                .tabCloseDialog($closeConfirmation, store: store) { choice in
+                    if dismissAfterClose && choice != .promote { finishPresentation() }
+                }
+                .navigationTitle("Tab (\(snapshot.count))")
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        Button("Tab mới") {
+                            store.commitPendingTabCloses()
+                            onOpenHome(.newTab)
+                            finishPresentation()
+                        }
+                    }
+                    ToolbarItemGroup(placement: .navigationBarTrailing) {
+                        Button {
+                            jumpToActive(in: snapshot, matching: matched, rows: flatRows, chip: chip, proxy: proxy)
+                        } label: {
+                            Image(systemName: "scope")
+                        }
+                        .accessibilityLabel("Tới tab đang mở")
+                        .accessibilityHint("Bỏ tìm kiếm hoặc đổi bộ lọc nếu tab đang bị ẩn.")
+                        .disabled(store.presentedTabID.flatMap { snapshot.rootID(for: $0) } == nil)
+                        Button("Xong") {
+                            store.commitPendingTabCloses()
+                            finishPresentation()
+                        }
                     }
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Xong") {
-                        store.commitPendingTabCloses()
-                        finishPresentation()
-                    }
+                .sheet(item: $groupTargetTab) { tab in
+                    GroupPickerSheet(store: store, tab: tab)
                 }
-            }
-            .sheet(item: $groupTargetTab) { tab in
-                GroupPickerSheet(store: store, tab: tab)
             }
         }
     }
 
-    private func filterHeaderSection(_ snapshot: TabListSnapshot) -> some View {
+    private func filterHeaderSection(_ snapshot: TabListSnapshot, chip: String) -> some View {
         let chipOptions = chipOptions(for: filterSection, in: snapshot)
         return Section {
             Picker("Bộ lọc", selection: $filterSection) {
@@ -281,6 +398,8 @@ struct TabsSheet: View {
                 }
             }
             .pickerStyle(.segmented)
+            .onAppear { viewport.filterHeaderVisible = true }
+            .onDisappear { viewport.filterHeaderVisible = false }
             .onChange(of: filterSection) { newSection in
                 if newSection == .all {
                     selectedChip = ""
@@ -298,7 +417,7 @@ struct TabsSheet: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(chipOptions, id: \.self) { option in
-                                let isSelected = (selectedChip == option)
+                                let isSelected = (chip == option)
                                 Button {
                                     selectedChip = option
                                 } label: {
@@ -332,7 +451,10 @@ struct TabsSheet: View {
                 if let live = store.tab(withID: tab.id), store.selectTab(tab.id) { onSelect(live) }
                 finishPresentation()
             },
-            toggle: { expansion.toggle(tab.id) },
+            toggle: {
+                if collapsed.contains(tab.id) { collapsed.remove(tab.id) }
+                else { collapsed.insert(tab.id) }
+            },
             close: { checked, dismissOnClose in
                 requestClose(tab, markChecked: checked, dismissOnClose: dismissOnClose)
             },
@@ -345,16 +467,23 @@ struct TabsSheet: View {
             },
             openChild: {
                 store.commitPendingTabCloses()
-                if let live = store.tab(withID: tab.id) {
-                    store.openChildTab(urlString: URLNormalizer.homeURL, from: live)
+                if store.tab(withID: tab.id) != nil {
+                    onOpenHome(.child(tab.id))
                     finishPresentation()
                 }
             },
+            copyLink: {
+                UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(tab.urlString)
+                showCopyNotice()
+            },
             copyBranch: {
                 UIPasteboard.general.string = store.tabListSnapshot().exportGroupURLs(rootID: tab.id)
+                showCopyNotice()
             }
         )
         .equatable()
+        .onAppear { viewport.appeared(tab.id) }
+        .onDisappear { viewport.disappeared(tab.id) }
     }
 }
 
@@ -372,7 +501,9 @@ private struct TabListRow: View, Equatable {
     let chooseGroup: () -> Void
     let detach: () -> Void
     let openChild: () -> Void
+    let copyLink: () -> Void
     let copyBranch: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     // Actions belong to the same sheet and tab ID. Mutating actions resolve live data.
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -437,13 +568,15 @@ private struct TabListRow: View, Equatable {
                 Button {
                     let timing = Diagnostics.shared.begin()
                     defer { Diagnostics.shared.end(.tabsGroupToggle, timing) }
-                    withAnimation(.easeInOut(duration: 0.18)) { toggle() }
+                    toggle()
                 } label: {
                     HStack(spacing: 3) {
                         Text("\(childCount)")
                             .font(.caption2.bold())
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        Image(systemName: "chevron.right")
                             .font(.caption2.bold())
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: isExpanded)
                     }
                     .foregroundColor(isExpanded ? .blue : .primary)
                     .padding(.horizontal, 8)
@@ -498,7 +631,7 @@ private struct TabListRow: View, Equatable {
                     close(true, true)
                 }
                 Button("Copy link sạch", systemImage: "doc.on.doc") {
-                    UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(tab.urlString)
+                    copyLink()
                 }
             }
             if isChild {

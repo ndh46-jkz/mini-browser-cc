@@ -374,6 +374,38 @@ enum TabFilterSection: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+// A Home presentation carries only the destination policy for a future submission.
+enum NativeHomeIntent {
+    case newTab
+    case child(UUID)
+
+    @discardableResult
+    func open(_ url: String, in store: BrowserStore,
+              liveTabIDs: Set<UUID> = [], activePiPTabID: UUID? = nil) -> Bool {
+        let target = URLNormalizer.coerceInputToURL(url, engine: store.searchEngine)
+        guard target != URLNormalizer.homeURL else { return false }
+        switch self {
+        case .newTab:
+            store.openNewTab(urlString: target, title: "Đang tải…", liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID)
+        case .child(let id):
+            guard let source = store.tab(withID: id) else { return false }
+            store.openChildTab(urlString: target, from: source, liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID)
+        }
+        return true
+    }
+}
+
+struct TabScrollAnchor {
+    let tabID: UUID
+    let rootID: UUID?
+
+    func resolve(in rows: [UUID]) -> UUID? {
+        if rows.contains(tabID) { return tabID }
+        if let rootID, rows.contains(rootID) { return rootID }
+        return rows.first
+    }
+}
+
 private struct TabClosePlan {
     var acceptedBatches: [PendingTabClose] = []
     var closing: Set<UUID> = []
@@ -857,6 +889,7 @@ final class BrowserStore: ObservableObject {
     private struct UndoAction {
         let id = UUID()
         let title: String
+        let animatesSingleRowInsertion: Bool
         let isValid: (BrowserStore) -> Bool
         let undo: (BrowserStore) -> Bool
         var expiresAt: TimeInterval?
@@ -1169,14 +1202,10 @@ final class BrowserStore: ObservableObject {
         let displayTitle = tab.title.isEmpty ? tab.domain : tab.title
         dupToastDismissWorkItem?.cancel()
         let toast = DuplicateTabToast(tabID: tab.id, title: displayTitle, message: msg)
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-            activeDuplicateToast = toast
-        }
+        activeDuplicateToast = toast
         let work = DispatchWorkItem { [weak self] in
             guard self?.activeDuplicateToast?.id == toast.id else { return }
-            withAnimation(.easeOut(duration: 0.2)) {
-                self?.activeDuplicateToast = nil
-            }
+            self?.activeDuplicateToast = nil
         }
         dupToastDismissWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
@@ -1185,9 +1214,7 @@ final class BrowserStore: ObservableObject {
     func dismissDuplicateToast(id: UUID? = nil) {
         guard id == nil || activeDuplicateToast?.id == id else { return }
         dupToastDismissWorkItem?.cancel()
-        withAnimation(.easeOut(duration: 0.15)) {
-            activeDuplicateToast = nil
-        }
+        activeDuplicateToast = nil
     }
 
     @discardableResult
@@ -1566,7 +1593,8 @@ final class BrowserStore: ObservableObject {
                 entries.allSatisfy({ store.checkedEntry(for: $0.displayURL) == $0 }) &&
                 changedKeys.allSatisfy({ store.closedHistory[$0] == expectedVisited[$0] })
             }
-            registerUndo(entries.isEmpty ? "Đã đóng tab" : "Đã đóng & Đã kiểm tra", valid: valid) { store in
+            registerUndo(entries.isEmpty ? "Đã đóng tab" : "Đã đóng & Đã kiểm tra",
+                         animatesSingleRowInsertion: removed.count == 1 && graph.isEmpty, valid: valid) { store in
                 let metric = store.diagnostics.begin()
                 defer { store.diagnostics.end(.tabUndo, metric) }
                 var restored = store.tabs.map { tab in
@@ -1702,11 +1730,18 @@ final class BrowserStore: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + max(0, deadline - now), execute: work)
     }
 
-    private func registerUndo(_ title: String, valid: @escaping (BrowserStore) -> Bool = { _ in true },
+    private func registerUndo(_ title: String, animatesSingleRowInsertion: Bool = false,
+                              valid: @escaping (BrowserStore) -> Bool = { _ in true },
                               _ action: @escaping (BrowserStore) -> Bool) {
-        undoActions.append(UndoAction(title: title, isValid: valid, undo: action))
+        undoActions.append(UndoAction(title: title, animatesSingleRowInsertion: animatesSingleRowInsertion,
+                                      isValid: valid, undo: action))
         contentFeedback.undoWasStale = false
         publishUndoFeedback()
+    }
+
+    func animatesUndoRowInsertion(_ id: UUID) -> Bool {
+        guard case .tabs = contentFeedback.surface, let latest = undoActions.last, latest.id == id else { return false }
+        return latest.animatesSingleRowInsertion
     }
 
     func canOfferUndo(_ id: UUID, on surface: FeedbackSurfaceID) -> Bool {
@@ -1852,14 +1887,10 @@ final class BrowserStore: ObservableObject {
     func showCheckedToast(for entry: CheckedEntry) {
         toastDismissWorkItem?.cancel()
         let toast = CheckedToast(entryID: entry.id, displayURL: entry.displayURL)
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-            activeCheckedToast = toast
-        }
+        activeCheckedToast = toast
         let work = DispatchWorkItem { [weak self] in
             guard self?.activeCheckedToast?.id == toast.id else { return }
-            withAnimation(.easeOut(duration: 0.2)) {
-                self?.activeCheckedToast = nil
-            }
+            self?.activeCheckedToast = nil
         }
         toastDismissWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
@@ -1868,23 +1899,17 @@ final class BrowserStore: ObservableObject {
     func dismissCheckedToast(id: UUID? = nil) {
         guard id == nil || activeCheckedToast?.id == id else { return }
         toastDismissWorkItem?.cancel()
-        withAnimation(.easeOut(duration: 0.15)) {
-            activeCheckedToast = nil
-        }
+        activeCheckedToast = nil
     }
 
     func showOpenedToast(tabID: UUID, label: String) {
         guard positions[tabID] != nil, !pendingDeletedIDs.contains(tabID) else { return }
         openToastDismissWorkItem?.cancel()
         let toast = OpenedTabToast(tabID: tabID, label: label)
-        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-            activeOpenedToast = toast
-        }
+        activeOpenedToast = toast
         let work = DispatchWorkItem { [weak self] in
             guard self?.activeOpenedToast?.id == toast.id else { return }
-            withAnimation(.easeOut(duration: 0.2)) {
-                self?.activeOpenedToast = nil
-            }
+            self?.activeOpenedToast = nil
         }
         openToastDismissWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.4, execute: work)
@@ -1893,9 +1918,7 @@ final class BrowserStore: ObservableObject {
     func dismissOpenedToast(id: UUID? = nil) {
         guard id == nil || activeOpenedToast?.id == id else { return }
         openToastDismissWorkItem?.cancel()
-        withAnimation(.easeOut(duration: 0.15)) {
-            activeOpenedToast = nil
-        }
+        activeOpenedToast = nil
     }
 
     func checkedEntry(for urlString: String) -> CheckedEntry? {
@@ -2013,14 +2036,10 @@ final class BrowserStore: ObservableObject {
         seenToastDismissWorkItem?.cancel()
         dismissDuplicateToast()
         dismissOpenedToast()
-        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-            activeSeenToast = toast
-        }
+        activeSeenToast = toast
         let work = DispatchWorkItem { [weak self] in
             guard self?.activeSeenToast?.id == toast.id else { return }
-            withAnimation(.easeOut(duration: 0.2)) {
-                self?.activeSeenToast = nil
-            }
+            self?.activeSeenToast = nil
         }
         seenToastDismissWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.6, execute: work)
@@ -2030,9 +2049,7 @@ final class BrowserStore: ObservableObject {
         guard id == nil || activeSeenToast?.id == id else { return }
         guard activeSeenToast != nil else { return }
         seenToastDismissWorkItem?.cancel()
-        withAnimation(.easeOut(duration: 0.15)) {
-            activeSeenToast = nil
-        }
+        activeSeenToast = nil
     }
 
     func containsBookmark(urlString: String) -> Bool {
