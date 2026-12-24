@@ -272,6 +272,60 @@ enum InitialLoadPlanner {
     }
 }
 
+enum BackNavigationAction: Equatable {
+    case dismissHomeOverlay
+    case smartBackToHoldPrev(UUID, closeTab: Bool)
+    case smartBackToParent(UUID, closeTab: Bool)
+    case webGoBack
+    case openHome
+    case none
+}
+
+enum BackNavigationPlanner {
+    static func decide(
+        hasHomeOverlay: Bool,
+        tabIsHome: Bool,
+        isHomeFromHold: Bool,
+        prevTabID: UUID?,
+        smartBackParentID: UUID?,
+        isNewChild: Bool,
+        wasAdopted: Bool,
+        hasMountedWebView: Bool,
+        canGoBack: Bool,
+        isLoading: Bool,
+        isAtInitialChildItem: Bool
+    ) -> BackNavigationAction {
+        if hasHomeOverlay { return .dismissHomeOverlay }
+        if tabIsHome {
+            if isHomeFromHold, let prevTabID {
+                return .smartBackToHoldPrev(prevTabID, closeTab: true)
+            }
+            if let parentID = smartBackParentID {
+                return .smartBackToParent(parentID, closeTab: isNewChild && !wasAdopted)
+            }
+            return .none
+        }
+        if hasMountedWebView && canGoBack {
+            return .webGoBack
+        }
+        if let parentID = smartBackParentID {
+            // Only close a child tab when it is live, idle, not adopted, and proven to remain
+            // on its unrevoked initial history item. Loading, hung, cancelled, used, or evicted
+            // tabs still Smart Back to parent without closing.
+            let mayClose = hasMountedWebView && !isLoading && !wasAdopted && isAtInitialChildItem
+            return .smartBackToParent(parentID, closeTab: mayClose)
+        }
+        return .openHome
+    }
+
+    static func fallbackAfterGoBackNil(smartBackParentID: UUID?) -> BackNavigationAction {
+        if let parentID = smartBackParentID {
+            return .smartBackToParent(parentID, closeTab: false)
+        }
+        return .openHome
+    }
+}
+
 final class ContentFeedback: ObservableObject {
     @Published fileprivate(set) var surface: FeedbackSurfaceID = .browser
     @Published fileprivate(set) var actionID: UUID?
@@ -746,6 +800,7 @@ final class BrowserStore: ObservableObject {
 
     func smartBackParent(for tab: BrowserTab) -> UUID? {
         guard let parent = tab.groupRootID,
+              !pendingDeletedIDs.contains(parent),
               let root = self.tab(withID: parent), root.groupRootID == nil else { return nil }
         return parent
     }
@@ -1419,6 +1474,23 @@ final class BrowserStore: ObservableObject {
         commitPendingTabCloses()
         guard positions[id] != nil, childrenByRoot[id] == nil else { return }
         applyClosePlan(TabClosePlan(closing: [id], childrenByRoot: [:]))
+    }
+
+    // Smart Back closes only an unannotated, non-adopted live leaf when no unrelated staged close is pending.
+    @discardableResult
+    func closeSmartBackChild(_ id: UUID) -> Bool {
+        guard pendingTabCloses.isEmpty,
+              !pendingDeletedIDs.contains(id),
+              let index = positions[id],
+              childrenByRoot[id] == nil,
+              visibleChildIDs(of: id).isEmpty else { return false }
+        let tab = tabs[index]
+        guard tab.wasAdopted != true,
+              (tab.note?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+              !tab.hasTags,
+              (tab.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) else { return false }
+        applyClosePlan(TabClosePlan(closing: [id], childrenByRoot: [:]))
+        return true
     }
 
     func requestTabClose(_ id: UUID, checkedURL: String? = nil, staged: Bool = false, undoable: Bool = false) -> TabCloseConfirmation? {

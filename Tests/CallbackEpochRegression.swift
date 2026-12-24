@@ -50,7 +50,10 @@ struct CallbackEpochRegression {
         precondition(liveHistory.contains(originalEntry, isLoading: false)) // Back to the first entry.
         let recreatedHistory = InitialChildHistory<HistoryItem>()
         precondition(!recreatedHistory.contains(recreatedEntry, isLoading: false))
-        liveHistory.item = nil // WebContent termination.
+        // Subsequent navigation or failure/termination permanently revokes auto-close privilege.
+        liveHistory.revoke()
+        precondition(!liveHistory.contains(originalEntry, isLoading: false))
+        liveHistory.recordInitial(originalEntry)
         precondition(!liveHistory.contains(originalEntry, isLoading: false))
     }
 }

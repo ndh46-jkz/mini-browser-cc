@@ -806,42 +806,66 @@ struct ContentView: View {
         focusHomeSearch = focusSearch
     }
 
+    private func performSmartBack(from tab: BrowserTab, to destinationID: UUID, closeTab: Bool) {
+        guard store.selectTab(destinationID) else {
+            Diagnostics.shared.usage(.homeOpen, surface: .toolbar)
+            presentHome(.newTab, focusSearch: false)
+            return
+        }
+        Diagnostics.shared.usage(.smartBack, surface: .toolbar)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if closeTab {
+            store.closeSmartBackChild(tab.id)
+        }
+    }
+
     private func handleBackTap() {
         URLTextField.dismissKeyboard()
-        if home != nil {
+        let tab = store.presentedTab
+        let mountedView = tab.flatMap { $0.isHome ? nil : webPool.mountedWebView(for: $0.id) }
+        let parentID = tab.flatMap { store.smartBackParent(for: $0) }
+        let action = BackNavigationPlanner.decide(
+            hasHomeOverlay: home != nil,
+            tabIsHome: tab?.isHome ?? true,
+            isHomeFromHold: tab?.isHomeFromHold == true,
+            prevTabID: tab?.prevTabID,
+            smartBackParentID: parentID,
+            isNewChild: tab.map { store.isNewChild($0.id) } ?? false,
+            wasAdopted: tab?.wasAdopted == true,
+            hasMountedWebView: mountedView != nil,
+            canGoBack: mountedView?.canGoBack ?? false,
+            isLoading: mountedView?.isLoading ?? false,
+            isAtInitialChildItem: tab.map { webPool.isAtInitialChildItem(for: $0.id) } ?? false
+        )
+        switch action {
+        case .dismissHomeOverlay:
             Diagnostics.shared.usage(.homeReturn, surface: .toolbar)
             home = nil
             addressText = store.presentedTab?.isHome == false ? currentLiveURL() : ""
-            return
-        }
-        guard let tab = store.presentedTab else { return }
-        if tab.isHome {
-            if tab.isHomeFromHold == true, let prevID = tab.prevTabID {
-                Diagnostics.shared.usage(.smartBack, surface: .toolbar)
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                let holdID = tab.id
-                if store.tab(withID: prevID) != nil {
-                    store.selectTab(prevID)
-                }
-                store.closeTransientTab(holdID)
-            } else if let parentID = store.smartBackParent(for: tab) {
-                Diagnostics.shared.usage(.smartBack, surface: .toolbar)
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                store.selectTab(parentID)
-                if store.isNewChild(tab.id) && tab.wasAdopted != true { store.closeTransientTab(tab.id) }
-            }
-            return
-        }
-        guard let view = webPool.mountedWebView(for: tab.id) else { return }
-        if view.canGoBack {
+        case .smartBackToHoldPrev(let prevID, let closeTab):
+            guard let tab else { return }
+            performSmartBack(from: tab, to: prevID, closeTab: closeTab)
+        case .smartBackToParent(let targetParentID, let closeTab):
+            guard let tab else { return }
+            performSmartBack(from: tab, to: targetParentID, closeTab: closeTab)
+        case .webGoBack:
+            guard let mountedView else { return }
             Diagnostics.shared.usage(.back, surface: .toolbar)
-            view.goBack()
-        } else if !view.isLoading, let parentID = store.smartBackParent(for: tab) {
-            Diagnostics.shared.usage(.smartBack, surface: .toolbar)
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            let mayClose = tab.wasAdopted != true && webPool.isAtInitialChildItem(for: tab.id)
-            store.selectTab(parentID)
-            if mayClose { store.closeTransientTab(tab.id) }
+            if mountedView.goBack() == nil {
+                switch BackNavigationPlanner.fallbackAfterGoBackNil(smartBackParentID: parentID) {
+                case .smartBackToParent(let targetParentID, _):
+                    if let tab { performSmartBack(from: tab, to: targetParentID, closeTab: false) }
+                default:
+                    Diagnostics.shared.usage(.homeOpen, surface: .toolbar)
+                    presentHome(.newTab, focusSearch: false)
+                }
+            }
+        case .openHome:
+            guard tab != nil else { return }
+            Diagnostics.shared.usage(.homeOpen, surface: .toolbar)
+            presentHome(.newTab, focusSearch: false)
+        case .none:
+            break
         }
     }
 

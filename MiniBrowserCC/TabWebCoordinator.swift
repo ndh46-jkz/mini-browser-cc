@@ -139,6 +139,10 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         proposedPromotion = nil
         explicitTarget = explicitTransientNavigation ? request.url : nil
         restoredTarget = restoring ? request.url : nil
+        // Fresh normal initial loads call wv.load directly in WebViewPool, so coordinator.load
+        // always represents a continuation or restore and must revoke auto-close before requesting.
+        initialChildNavigation = nil
+        initialChildHistory.revoke()
         requestedNavigation = view.load(request)
         currentNavigation = requestedNavigation
         if requestedNavigation == nil {
@@ -261,7 +265,10 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         commitTiming = nil
         imageGesture = nil
         pageEpoch.invalidate()
-        if initialChildNavigation !== navigation { initialChildNavigation = nil }
+        if initialChildNavigation !== navigation {
+            initialChildNavigation = nil
+            initialChildHistory.revoke()
+        }
         extensionNavigation = navigation
         bridge?.beginNavigation()
         selectedController(for: webView)?.resetNavigationTelemetry()
@@ -324,6 +331,10 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         guard observedView === webView, let navigation, currentNavigation === navigation else { return }
         currentNavigation = nil
         promotion = nil
+        if initialChildNavigation === navigation {
+            initialChildNavigation = nil
+            initialChildHistory.revoke()
+        }
         if requestedNavigation === navigation { requestedNavigation = nil; suppressMetadata = false }
         Diagnostics.shared.end(.navigationFailure, navigationTiming)
         if extensionNavigation === navigation {
@@ -338,6 +349,10 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         guard observedView === webView, let navigation, currentNavigation === navigation else { return }
         currentNavigation = nil
         promotion = nil
+        if initialChildNavigation === navigation {
+            initialChildNavigation = nil
+            initialChildHistory.revoke()
+        }
         if requestedNavigation === navigation { requestedNavigation = nil; suppressMetadata = false }
         Diagnostics.shared.end(.navigationFailure, navigationTiming)
         if extensionNavigation === navigation {
@@ -370,7 +385,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         selectedController(for: webView)?.resetNavigationTelemetry()
         extensionNavigation = nil
         initialChildNavigation = nil
-        initialChildHistory.item = nil
+        initialChildHistory.revoke()
         bridge?.invalidateDocument()
         controller?.poolRef?.clearNavigationState(for: tab.id)
         needsProcessRestore = true
@@ -447,7 +462,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         }
         Diagnostics.shared.end(.navigationFinish, commitTiming)
         if initialChildNavigation === navigation {
-            initialChildHistory.item = webView.backForwardList.currentItem
+            initialChildHistory.recordInitial(webView.backForwardList.currentItem)
             initialChildNavigation = nil
         }
         if let ctrl = selectedController(for: webView) {

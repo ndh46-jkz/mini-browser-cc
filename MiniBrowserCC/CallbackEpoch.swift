@@ -9,12 +9,24 @@ struct CallbackEpoch {
     }
 }
 
-// An entry belongs to one WebView lifetime. Matching URLs do not prove entry identity.
+// An entry belongs to one WebView lifetime. Matching URLs do not prove entry identity,
+// and any subsequent navigation revokes auto-close privilege permanently for this lifetime.
 struct InitialChildHistory<Item: AnyObject> {
     var item: Item?
+    private(set) var isRevoked = false
+
+    mutating func recordInitial(_ newItem: Item?) {
+        guard !isRevoked else { return }
+        item = newItem
+    }
+
+    mutating func revoke() {
+        item = nil
+        isRevoked = true
+    }
 
     func contains(_ current: Item?, isLoading: Bool) -> Bool {
-        guard !isLoading, let item else { return false }
+        guard !isRevoked, !isLoading, let item else { return false }
         return current === item
     }
 }

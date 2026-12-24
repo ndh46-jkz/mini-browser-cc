@@ -1591,6 +1591,125 @@ extension StateRegression {
             isPresented: true, isLoading: false, isBlank: false, rulesReady: true, hasRestoredPage: false
         ) == .skip)
 
+        // EA-P2 v2 (1.4.4.4 / 1040406): BackNavigationPlanner + pending journal safety + goBack() == nil fallback
+        let eaP2Parent = UUID()
+        let eaP2Prev = UUID()
+        precondition(BackNavigationPlanner.decide(
+            hasHomeOverlay: true, tabIsHome: false, isHomeFromHold: false, prevTabID: nil,
+            smartBackParentID: eaP2Parent, isNewChild: true, wasAdopted: false,
+            hasMountedWebView: true, canGoBack: true, isLoading: true, isAtInitialChildItem: true
+        ) == .dismissHomeOverlay)
+        precondition(BackNavigationPlanner.decide(
+            hasHomeOverlay: false, tabIsHome: true, isHomeFromHold: true, prevTabID: eaP2Prev,
+            smartBackParentID: nil, isNewChild: false, wasAdopted: false,
+            hasMountedWebView: false, canGoBack: false, isLoading: false, isAtInitialChildItem: false
+        ) == .smartBackToHoldPrev(eaP2Prev, closeTab: true))
+        precondition(BackNavigationPlanner.decide(
+            hasHomeOverlay: false, tabIsHome: true, isHomeFromHold: false, prevTabID: nil,
+            smartBackParentID: eaP2Parent, isNewChild: true, wasAdopted: false,
+            hasMountedWebView: false, canGoBack: false, isLoading: false, isAtInitialChildItem: false
+        ) == .smartBackToParent(eaP2Parent, closeTab: true))
+        precondition(BackNavigationPlanner.decide(
+            hasHomeOverlay: false, tabIsHome: true, isHomeFromHold: false, prevTabID: nil,
+            smartBackParentID: eaP2Parent, isNewChild: true, wasAdopted: true,
+            hasMountedWebView: false, canGoBack: false, isLoading: false, isAtInitialChildItem: false
+        ) == .smartBackToParent(eaP2Parent, closeTab: false))
+        precondition(BackNavigationPlanner.decide(
+            hasHomeOverlay: false, tabIsHome: true, isHomeFromHold: false, prevTabID: nil,
+            smartBackParentID: nil, isNewChild: false, wasAdopted: false,
+            hasMountedWebView: false, canGoBack: false, isLoading: false, isAtInitialChildItem: false
+        ) == .none)
+        // Live tab with history prefers WebKit goBack() whether idle or loading.
+        precondition(BackNavigationPlanner.decide(
+            hasHomeOverlay: false, tabIsHome: false, isHomeFromHold: false, prevTabID: nil,
+            smartBackParentID: eaP2Parent, isNewChild: false, wasAdopted: false,
+            hasMountedWebView: true, canGoBack: true, isLoading: true, isAtInitialChildItem: false
+        ) == .webGoBack)
+        // Loading/hung child tab Smart Backs to parent WITHOUT closing.
+        precondition(BackNavigationPlanner.decide(
+            hasHomeOverlay: false, tabIsHome: false, isHomeFromHold: false, prevTabID: nil,
+            smartBackParentID: eaP2Parent, isNewChild: true, wasAdopted: false,
+            hasMountedWebView: true, canGoBack: false, isLoading: true, isAtInitialChildItem: true
+        ) == .smartBackToParent(eaP2Parent, closeTab: false))
+        // Idle unused child tab closes ONLY when proven at unrevoked initial item and not adopted.
+        precondition(BackNavigationPlanner.decide(
+            hasHomeOverlay: false, tabIsHome: false, isHomeFromHold: false, prevTabID: nil,
+            smartBackParentID: eaP2Parent, isNewChild: true, wasAdopted: false,
+            hasMountedWebView: true, canGoBack: false, isLoading: false, isAtInitialChildItem: true
+        ) == .smartBackToParent(eaP2Parent, closeTab: true))
+        precondition(BackNavigationPlanner.decide(
+            hasHomeOverlay: false, tabIsHome: false, isHomeFromHold: false, prevTabID: nil,
+            smartBackParentID: eaP2Parent, isNewChild: true, wasAdopted: false,
+            hasMountedWebView: true, canGoBack: false, isLoading: false, isAtInitialChildItem: false
+        ) == .smartBackToParent(eaP2Parent, closeTab: false))
+        precondition(BackNavigationPlanner.decide(
+            hasHomeOverlay: false, tabIsHome: false, isHomeFromHold: false, prevTabID: nil,
+            smartBackParentID: eaP2Parent, isNewChild: true, wasAdopted: true,
+            hasMountedWebView: true, canGoBack: false, isLoading: false, isAtInitialChildItem: true
+        ) == .smartBackToParent(eaP2Parent, closeTab: false))
+        // Evicted/unmounted child tab Smart Backs to parent WITHOUT closing.
+        precondition(BackNavigationPlanner.decide(
+            hasHomeOverlay: false, tabIsHome: false, isHomeFromHold: false, prevTabID: nil,
+            smartBackParentID: eaP2Parent, isNewChild: true, wasAdopted: false,
+            hasMountedWebView: false, canGoBack: false, isLoading: false, isAtInitialChildItem: true
+        ) == .smartBackToParent(eaP2Parent, closeTab: false))
+        // Ordinary tab with no history and no valid parent opens Home.
+        precondition(BackNavigationPlanner.decide(
+            hasHomeOverlay: false, tabIsHome: false, isHomeFromHold: false, prevTabID: nil,
+            smartBackParentID: nil, isNewChild: false, wasAdopted: false,
+            hasMountedWebView: true, canGoBack: false, isLoading: true, isAtInitialChildItem: false
+        ) == .openHome)
+        // goBack() == nil fallback never closes child and prefers valid parent, else Home.
+        precondition(BackNavigationPlanner.fallbackAfterGoBackNil(smartBackParentID: eaP2Parent) == .smartBackToParent(eaP2Parent, closeTab: false))
+        precondition(BackNavigationPlanner.fallbackAfterGoBackNil(smartBackParentID: nil) == .openHome)
+        // Transactional Smart Back: pending parent rejected, unrelated staged close NOT committed.
+        let sbDir = try organizerDirectory(base, "ea-p2-smart-back-pending")
+        let sbStore = BrowserStore(documents: sbDir)
+        let sbMother = sbStore.activeTab!
+        let sbOther = sbStore.openNewTab(urlString: "https://example.test/unrelated")
+        let sbChild = sbStore.openChildTab(urlString: "https://example.test/child", from: sbMother)
+        precondition(sbStore.requestTabClose(sbOther.id, staged: true, undoable: false) == nil)
+        precondition(sbStore.pendingDeletedIDs.contains(sbOther.id))
+        precondition(!sbStore.closeSmartBackChild(sbChild.id))
+        precondition(sbStore.tab(withID: sbChild.id) != nil)
+        precondition(sbStore.pendingDeletedIDs.contains(sbOther.id))
+        let sbDir2 = try organizerDirectory(base, "ea-p2-smart-back-pending-parent")
+        let sbStore2 = BrowserStore(documents: sbDir2)
+        let sbMother2 = sbStore2.activeTab!
+        let sbChild2 = sbStore2.openChildTab(urlString: "https://example.test/child2", from: sbMother2)
+        let motherConfirm = sbStore2.requestTabClose(sbMother2.id, staged: true, undoable: false)!
+        precondition(sbStore2.confirmTabClose(motherConfirm, choice: .branch))
+        precondition(sbStore2.pendingDeletedIDs.contains(sbMother2.id))
+        precondition(sbStore2.smartBackParent(for: sbChild2) == nil)
+        precondition(!sbStore2.selectTab(sbMother2.id))
+        let sbDir3 = try organizerDirectory(base, "ea-p2-smart-back-clean-close")
+        let sbStore3 = BrowserStore(documents: sbDir3)
+        let sbMother3 = sbStore3.activeTab!
+        let sbChild3 = sbStore3.openChildTab(urlString: "https://example.test/child3", from: sbMother3)
+        precondition(sbStore3.smartBackParent(for: sbChild3) == sbMother3.id)
+        precondition(sbStore3.selectTab(sbMother3.id))
+        precondition(sbStore3.closeSmartBackChild(sbChild3.id))
+        precondition(sbStore3.tab(withID: sbChild3.id) == nil)
+        // Annotated or adopted child tabs on initial page must NEVER auto-close; data persists.
+        let sbDir4 = try organizerDirectory(base, "ea-p2-smart-back-metadata")
+        let sbStore4 = BrowserStore(documents: sbDir4)
+        let sbM4 = BrowserTab(urlString: "https://example.test/m4", title: "M4")
+        let sbNote = BrowserTab(urlString: "https://example.test/note", title: "Note", groupRootID: sbM4.id)
+        let sbTag = BrowserTab(urlString: "https://example.test/tag", title: "Tag", groupRootID: sbM4.id, tagIDs: [UUID()])
+        let sbGroup = BrowserTab(urlString: "https://example.test/grp", title: "Grp", groupRootID: sbM4.id, groupTag: "reading")
+        let sbAdopted = BrowserTab(urlString: "https://example.test/ad", title: "Ad", groupRootID: sbM4.id, wasAdopted: true)
+        sbStore4.replaceTabs([sbM4, sbNote, sbTag, sbGroup, sbAdopted])
+        _ = try sbStore4.saveTabNote("Keep me", on: sbNote.id, replacing: nil)
+        precondition(sbStore4.selectTab(sbM4.id))
+        precondition(!sbStore4.closeSmartBackChild(sbNote.id))
+        precondition(sbStore4.tab(withID: sbNote.id)?.note == "Keep me")
+        precondition(!sbStore4.closeSmartBackChild(sbTag.id))
+        precondition(sbStore4.tab(withID: sbTag.id)?.hasTags == true)
+        precondition(!sbStore4.closeSmartBackChild(sbGroup.id))
+        precondition(sbStore4.tab(withID: sbGroup.id)?.groupTag == "reading")
+        precondition(!sbStore4.closeSmartBackChild(sbAdopted.id))
+        precondition(sbStore4.tab(withID: sbAdopted.id)?.wasAdopted == true)
+
         // EA-P1.2 (1.4.4.2 / 1040404): Usage Analytics (OFF/LIGHT/TRACE, privacy, quota immunity, drop/rotation, no double count, 1500 tabs)
         let usageOffDir = try organizerDirectory(base, "ea-p12-usage-off")
         let offDiag = Diagnostics(directory: usageOffDir, batchDelay: 60)
