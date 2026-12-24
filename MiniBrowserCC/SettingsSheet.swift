@@ -14,6 +14,7 @@ struct SettingsSheet: View {
     @State private var importPreview: ImportPreview?
     @State private var statusMsg = ""
     @State private var showChecked = false
+    @State private var showOrganizer = false
     @State private var editingChecked: CheckedEntry?
     @State private var checkedNote = ""
     @State private var openRouterKey = ""
@@ -38,6 +39,11 @@ struct SettingsSheet: View {
     var body: some View {
         NavigationView {
             Form {
+                Section("Tab") {
+                    Toggle("Hiển thị chỉ báo ghi chú và nhóm thẻ", isOn: $store.showTabMetadataIndicators)
+                    Button("Tổ chức tab") { showOrganizer = true }
+                }
+
                 Section("Tìm kiếm") {
                     Picker("Tìm kiếm chữ", selection: $store.searchEngine) {
                         ForEach(SearchEngine.allCases) { engine in
@@ -221,6 +227,16 @@ struct SettingsSheet: View {
                     Button("Xóa toàn bộ tab & Đã kiểm tra", role: .destructive) {
                         showClearAllConfirm = true
                     }
+                }
+            }
+            .sheet(isPresented: $showOrganizer) {
+                NavigationStack {
+                    TabOrganizer(store: store)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Đóng") { showOrganizer = false }
+                            }
+                        }
                 }
             }
             .navigationTitle("Cài đặt")

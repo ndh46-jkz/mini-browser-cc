@@ -28,6 +28,17 @@ final class Diagnostics {
         case tabsSheetClose, tabsBody, tabsGroupToggle, tabsSearchAction, tabsToolbar
         case listLookup, searchLookup, listInvalidated, listLayoutItems, listPublication, listRowsBuild, listOptionsBuild, indexBuild, deleteStage, deletePromotion, saveDebounce
         case memoryPressure, frameInterval, mainProbeScheduleGap, mainProbeSkipped, tabsFilter
+        case metadataMigrationBegin, metadataMigration, metadataBackupFailure, metadataBackupSuccess
+        case metadataMigrationTabs, metadataMigrationTags, metadataMigrationMemberships, metadataMigrationNotes
+        case metadataMigrationValidated, metadataRecoveryRequired, metadataRecoveryRestored, metadataSchemaVersion
+        case metadataUnsupportedSchema, metadataInvalidCatalog, metadataMissingTag, metadataDuplicateMembership
+        case organizerOpen, organizerClose, organizerProjection, organizerFilter, organizerSelection
+        case organizerPreparation, organizerParentSelector, organizerValidation, organizerCommit, organizerUndo
+        case organizerAccepted, organizerRejected, organizerStale, organizerInvalidGraph, organizerProjectionInvalidated
+        case organizerTagCreate, organizerTagRename, organizerTagDelete, organizerTagMembership, organizerTagBatch
+        case organizerNoteCreate, organizerNoteUpdate, organizerNoteDelete, organizerReparent, organizerDissolve, organizerPromote
+        case organizerTargets, organizerChanged, organizerNoOp, organizerDirtyRevision, organizerSmartBackAdjusted
+        case saveSubmittedRevision, savePersistedRevision
     }
 
     enum HealthField: String, CaseIterable {
@@ -373,7 +384,9 @@ final class Diagnostics {
     }
 
     func count(_ event: Event) { record(event, timing: nil, value: nil, unit: "") }
-    func quantity(_ event: Event, _ value: UInt64) { record(event, timing: nil, value: value, unit: "count") }
+    func quantity(_ event: Event, _ value: UInt64, in operation: Timing? = nil) {
+        record(event, timing: operation, value: value, unit: "count")
+    }
     func duration(_ event: Event, microseconds: UInt64) { record(event, timing: nil, value: microseconds, unit: "us") }
 
     func point(_ event: Event, in operation: Timing?) {
@@ -438,7 +451,8 @@ final class Diagnostics {
              .listLookup, .searchLookup, .frameInterval:
             if let measured, unit == "us", measured >= 50_000 { return .slow }
             return nil
-        case .saveFailure, .navigationFailure, .webContentTermination, .mainStall, .adBlockFailure,
+        case .metadataBackupFailure, .metadataRecoveryRequired, .organizerInvalidGraph,
+             .metadataUnsupportedSchema, .metadataInvalidCatalog, .metadataMissingTag, .metadataDuplicateMembership, .saveFailure, .navigationFailure, .webContentTermination, .mainStall, .adBlockFailure,
              .bridgeFailure, .memoryPressure, .saveBackground, .webRestore, .pipOwnershipChange:
             return .important
         default:

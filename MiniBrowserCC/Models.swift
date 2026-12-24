@@ -133,6 +133,11 @@ enum CloseTabJumpMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+struct TabTag: Identifiable, Codable, Equatable {
+    let id: UUID
+    var name: String
+}
+
 struct BrowserTab: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
     var urlString: String
@@ -152,6 +157,11 @@ struct BrowserTab: Identifiable, Codable, Equatable {
     /// `true` khi tab này vốn là tab lẻ và được "nhận nuôi" vào 1 nhánh (D1 / F-02).
     /// Smart Back ở trang 1 sẽ chỉ quay về tab mẹ chứ KHÔNG đóng tab.
     var wasAdopted: Bool? = nil
+    var tagIDs: [UUID]? = nil
+    var note: String? = nil
+
+    var hasTags: Bool { !(tagIDs?.isEmpty ?? true) }
+    var hasNote: Bool { note?.isEmpty == false }
 
     var isHome: Bool {
         urlString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == URLNormalizer.homeURL
@@ -534,6 +544,8 @@ final class TabListSnapshot {
     var count: Int { tabs.count }
     private let tabs: [BrowserTab]
     private let domainByID: [UUID: String]
+    let tags: [TabTag]
+    private let tagNames: [UUID: String]
     private var lastFilter: (section: TabFilterSection, chip: String, root: UUID?, clusters: [Cluster])?
     private var recentSearches: [(query: String, tabs: [BrowserTab])] = []
     private let diagnostics: Diagnostics
@@ -561,11 +573,13 @@ final class TabListSnapshot {
         return Set(tabs.lazy.filter { !$0.isHome }.compactMap { self.domainByID[$0.id] }).sorted()
     }()
 
-    init(tabs: [BrowserTab], layout: Layout, domainByID: [UUID: String], diagnostics: Diagnostics) {
+    init(tabs: [BrowserTab], layout: Layout, domainByID: [UUID: String], tags: [TabTag] = [], diagnostics: Diagnostics) {
         self.diagnostics = diagnostics
         self.tabs = tabs
         self.layout = layout
         self.domainByID = domainByID
+        self.tags = tags
+        self.tagNames = Dictionary(uniqueKeysWithValues: tags.map { ($0.id, $0.name) })
     }
 
     func childCount(for id: UUID) -> Int { layout.childrenByRoot[id]?.count ?? 0 }
@@ -585,11 +599,23 @@ final class TabListSnapshot {
         defer { diagnostics.end(.tabsFilter, timing) }
         var result = clusters
         if !chip.isEmpty && filter != .all {
+            let tagID = filter == .group ? UUID(uuidString: chip) : nil
             let matches: (BrowserTab) -> Bool = { tab in
+                if let tagID { return tab.tagIDs?.contains(tagID) == true }
                 if filter == .group { return tab.groupTag?.caseInsensitiveCompare(chip) == .orderedSame }
                 return self.domain(for: tab) == chip
             }
-            result = clusters.filter { matches($0.root) || $0.children.contains(where: matches) }
+            if tagID != nil {
+                result = clusters.flatMap { branch -> [Cluster] in
+                    let children = branch.children.filter(matches)
+                    if matches(branch.root) {
+                        return [Cluster(root: branch.root, children: children, latestAt: branch.latestAt)]
+                    }
+                    return children.map { Cluster(root: $0, children: [], latestAt: $0.createdAt) }
+                }
+            } else {
+                result = clusters.filter { matches($0.root) || $0.children.contains(where: matches) }
+            }
         }
         if let index = result.firstIndex(where: { $0.id == activeRootID }), index > 0 {
             let active = result.remove(at: index)
@@ -614,7 +640,10 @@ final class TabListSnapshot {
             let tab = tabs[index]
             if tab.title.localizedCaseInsensitiveContains(query) ||
                 tab.urlString.localizedCaseInsensitiveContains(query) ||
-                tab.groupTag?.localizedCaseInsensitiveContains(query) == true { return tab }
+                tab.groupTag?.localizedCaseInsensitiveContains(query) == true ||
+                tab.tagIDs?.contains(where: { tagNames[$0]?.localizedCaseInsensitiveContains(query) == true }) == true {
+                return tab
+            }
             return nil
         }
         recentSearches.append((query, matches))
@@ -872,7 +901,14 @@ final class BrowserStore: ObservableObject {
 
     @Published var checkedEntries: [CheckedEntry] = [] { didSet { if oldValue != checkedEntries { markStateDirty() } } }
     @Published var bookmarks: [BookmarkItem] = [] { didSet { if oldValue != bookmarks { markStateDirty() } } }
-    @Published var customGroups: [String] = [] { didSet { if oldValue != customGroups { markStateDirty() } } }
+    @Published private(set) var tagCatalog: [TabTag] = []
+    @Published var showTabMetadataIndicators = true {
+        didSet {
+            guard oldValue != showTabMetadataIndicators else { return }
+            markStateDirty()
+            didChangeTabList()
+        }
+    }
     @Published var adBlockMode: AdBlockMode = .light {
         didSet { if oldValue != adBlockMode { markStateDirty() } }
     }
@@ -1120,41 +1156,6 @@ final class BrowserStore: ObservableObject {
         tab.groupRootID ?? tab.id
     }
 
-    /// Danh sách nhóm thẻ tùy chỉnh hiện có (gồm nhóm đã tạo + nhóm đang gắn trên tab).
-    var availableGroups: [String] {
-        var result: [String] = []
-        var seen = Set<String>()
-        for g in customGroups {
-            let trimmed = g.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty && seen.insert(trimmed.lowercased()).inserted {
-                result.append(trimmed)
-            }
-        }
-        for tab in tabs {
-            if let g = tab.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !g.isEmpty,
-               seen.insert(g.lowercased()).inserted {
-                result.append(g)
-            }
-        }
-        return result
-    }
-
-    /// Các nhóm thẻ đang thực sự có ít nhất 1 tab mở.
-    func assignGroup(_ name: String?, to tabID: UUID) {
-        guard let index = positions[tabID] else { return }
-        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !trimmed.isEmpty && !customGroups.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
-            customGroups.append(trimmed)
-        }
-        var tab = tabs[index]
-        let group = trimmed.isEmpty ? nil : trimmed
-        if tab.groupTag != group {
-            tab.groupTag = group
-            replaceTab(tab, at: index)
-        }
-    }
-
     var duplicateTabCount: Int { urlIndex.duplicateCount }
 
     init(documents: URL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0],
@@ -1197,8 +1198,8 @@ final class BrowserStore: ObservableObject {
         let bInSystem = (bIsChild || bChildren > 0) ? 1 : 0
         if aInSystem != bInSystem { return aInSystem > bInSystem }
 
-        let aHasGroup = (a.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? 1 : 0
-        let bHasGroup = (b.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? 1 : 0
+        let aHasGroup = (a.hasTags || a.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? 1 : 0
+        let bHasGroup = (b.hasTags || b.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? 1 : 0
         if aHasGroup != bHasGroup { return aHasGroup > bHasGroup }
 
         if aChildren != bChildren { return aChildren > bChildren }
@@ -1642,11 +1643,15 @@ final class BrowserStore: ObservableObject {
                    !store.hasChildren(expectedPlaceholder.id) {
                     restored.removeAll { $0.id == expectedPlaceholder.id }
                 }
+                let liveTagIDs = Set(store.tagCatalog.map(\.id))
                 for item in removed.reversed() {
                     let index = item.nextSurvivor.map { next in
                         restored.firstIndex { $0.id == next } ?? min(item.index, restored.count)
                     } ?? restored.count
-                    restored.insert(item.tab, at: index)
+                    var tab = item.tab
+                    // Explicit catalog deletion applies even to temporarily closed records.
+                    tab.tagIDs = tab.tagIDs?.filter(liveTagIDs.contains)
+                    restored.insert(tab, at: index)
                 }
                 guard Self.validTabGraph(restored) else { return false }
                 let inserted = Set(addedChecked.map(\.id))
@@ -1880,7 +1885,7 @@ final class BrowserStore: ObservableObject {
         }
         let domains = cachedTabDomains ?? urlIndex.entries.mapValues(\.domain)
         cachedTabDomains = domains
-        let snapshot = TabListSnapshot(tabs: visible, layout: layout, domainByID: domains, diagnostics: diagnostics)
+        let snapshot = TabListSnapshot(tabs: visible, layout: layout, domainByID: domains, tags: tagCatalog, diagnostics: diagnostics)
         cachedTabList = snapshot
         return snapshot
     }
@@ -1989,7 +1994,7 @@ final class BrowserStore: ObservableObject {
 
     // The V1 hash-only sidecar stays untouched as the migration backup. V2 uses
     // the same hash/date representation inside the atomic snapshot.
-    private func migrateClosedHistoryIfNeeded() -> Bool {
+    private func migrateClosedHistoryIfNeeded(legacySource: Data?) -> Bool {
         guard !loadedEmbeddedHistory else { return false }
         do {
             if let data = try readIfPresent(closedHistoryURL) {
@@ -2000,7 +2005,7 @@ final class BrowserStore: ObservableObject {
                 pruneClosedHistoryLocked(&history)
                 closedHistory = history
             }
-            if let lastValidData {
+            if let lastValidData = legacySource ?? lastValidData {
                 let backup = stateURL.appendingPathExtension("before-content-status")
                 if try readIfPresent(backup) == nil {
                     try lastValidData.write(to: backup, options: .withoutOverwriting)
@@ -2117,24 +2122,34 @@ final class BrowserStore: ObservableObject {
         guard positions.count == tabs.count else { return 0 }
 
         var loserToWinner: [UUID: UUID] = [:]
-        var winnerInheritedTag: [UUID: String] = [:]
+        var winnerMetadata: [UUID: BrowserTab] = [:]
 
         for ids in urlIndex.eligibleByKey.values where ids.count > 1 {
             let sorted = ids.compactMap(tab(withID:)).sorted {
                 isHigherPriority($0, than: $1, liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID)
             }
             guard let winner = sorted.first else { continue }
-            // [XOÁ-OPT-TAG] Chỉ kế thừa tag khi tab thắng chưa có tag (không bao giờ ghi đè tag sẵn có của winner)
-            var inherited = winner.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            var merged = winner
+            var notes = Set(winner.note.map { [Data($0.utf8)] } ?? [])
+            var memberships = Set(winner.tagIDs ?? [])
             for loser in sorted.dropFirst() {
                 loserToWinner[loser.id] = winner.id
-                if inherited.isEmpty,
-                   let lt = loser.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !lt.isEmpty {
-                    inherited = lt
-                    winnerInheritedTag[winner.id] = lt
+                for id in loser.tagIDs ?? [] where memberships.insert(id).inserted {
+                    if merged.tagIDs == nil { merged.tagIDs = [] }
+                    merged.tagIDs?.append(id)
+                }
+                if let note = loser.note, !note.isEmpty, notes.insert(Data(note.utf8)).inserted {
+                    if let existing = merged.note, !existing.isEmpty {
+                        merged.note = existing + "\n\n────────\n\n" + note
+                    } else {
+                        merged.note = note
+                    }
+                }
+                if merged.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                    merged.groupTag = loser.groupTag
                 }
             }
+            winnerMetadata[winner.id] = merged
         }
 
         guard !loserToWinner.isEmpty else { return 0 }
@@ -2180,8 +2195,7 @@ final class BrowserStore: ObservableObject {
         }
 
         let kept = survivors.map { tab in
-            var tab = tab
-            if let tag = winnerInheritedTag[tab.id] { tab.groupTag = tag }
+            var tab = winnerMetadata[tab.id] ?? tab
             let root = rootByID[tab.id]
             if root == tab.id {
                 if tab.groupRootID != nil { tab.wasAdopted = nil }
@@ -2307,6 +2321,9 @@ final class BrowserStore: ObservableObject {
         var bookmarks: [BookmarkItem]?
         var showMediaFloatingButton: Bool?
         var customGroups: [String]?
+        var tagCatalog: [TabTag]?
+        var tabMetadataVersion: Int?
+        var showTabMetadataIndicators: Bool?
         var trackClosedHistory: Bool?
         var closeTabJumpMode: CloseTabJumpMode?
         var autoPiPOnFullscreen: Bool?
@@ -2329,7 +2346,10 @@ final class BrowserStore: ObservableObject {
             searchEngine: searchEngine,
             bookmarks: bookmarks,
             showMediaFloatingButton: showMediaFloatingButton,
-            customGroups: customGroups,
+            customGroups: nil,
+            tagCatalog: tagCatalog,
+            tabMetadataVersion: 1,
+            showTabMetadataIndicators: showTabMetadataIndicators,
             trackClosedHistory: trackClosedHistory,
             closeTabJumpMode: closeTabJumpMode,
             autoPiPOnFullscreen: autoPiPOnFullscreen,
@@ -2344,7 +2364,20 @@ final class BrowserStore: ObservableObject {
         )
     }
 
-    private enum StateError: Error { case invalid, changed }
+    private enum StateError: Error {
+        case invalid, changed, invalidGraph, unsupportedMetadata, invalidCatalog, missingTag, duplicateMembership
+
+        var diagnostic: Diagnostics.Event? {
+            switch self {
+            case .invalidGraph: return .organizerInvalidGraph
+            case .unsupportedMetadata: return .metadataUnsupportedSchema
+            case .invalidCatalog: return .metadataInvalidCatalog
+            case .missingTag: return .metadataMissingTag
+            case .duplicateMembership: return .metadataDuplicateMembership
+            case .invalid, .changed: return nil
+            }
+        }
+    }
 
     private static func validTabGraph(_ tabs: [BrowserTab]) -> Bool {
         let ids = Set(tabs.map(\.id))
@@ -2354,10 +2387,22 @@ final class BrowserStore: ObservableObject {
     }
 
     private static func validate(_ snap: Snapshot) throws {
-        guard validTabGraph(snap.tabs),
-              snap.activeTabID.map({ id in snap.tabs.contains { $0.id == id } }) ?? true,
+        guard validTabGraph(snap.tabs) else { throw StateError.invalidGraph }
+        guard snap.activeTabID.map({ id in snap.tabs.contains { $0.id == id } }) ?? true,
               Set(snap.checkedEntries.map(\.id)).count == snap.checkedEntries.count else {
             throw StateError.invalid
+        }
+        if let version = snap.tabMetadataVersion {
+            guard version == 1, let catalog = snap.tagCatalog else { throw StateError.unsupportedMetadata }
+            let ids = Set(catalog.map(\.id))
+            guard ids.count == catalog.count, snap.customGroups == nil else { throw StateError.invalidCatalog }
+            for tab in snap.tabs {
+                guard let membership = tab.tagIDs, !membership.isEmpty else { continue }
+                guard Set(membership).count == membership.count else { throw StateError.duplicateMembership }
+                guard membership.allSatisfy(ids.contains) else { throw StateError.missingTag }
+            }
+        } else if snap.tagCatalog != nil || snap.tabs.contains(where: { $0.hasTags }) {
+            throw StateError.unsupportedMetadata
         }
         if let bookmarks = snap.bookmarks, Set(bookmarks.map(\.id)).count != bookmarks.count {
             throw StateError.invalid
@@ -2368,6 +2413,75 @@ final class BrowserStore: ObservableObject {
         let snap = try JSONDecoder().decode(Snapshot.self, from: data)
         try validate(snap)
         return snap
+    }
+
+    private func migrateTabMetadata(_ snapshot: inout Snapshot, original: Data) throws {
+        let timing = diagnostics.begin(operation: true)
+        diagnostics.point(.metadataMigrationBegin, in: timing)
+        diagnostics.quantity(.metadataSchemaVersion, 1, in: timing)
+        defer { diagnostics.end(.metadataMigration, timing) }
+        do {
+            try archiveBeforeTabMetadata(original)
+        } catch {
+            diagnostics.point(.metadataBackupFailure, in: timing)
+            throw error
+        }
+        diagnostics.point(.metadataBackupSuccess, in: timing)
+
+        // Compare UTF-8 bytes so even canonically equivalent legacy spellings
+        // retain distinct identities. Keep whitespace-only legacy strings as-is.
+        var catalog: [TabTag] = []
+        var byName: [Data: UUID] = [:]
+        func tagID(for name: String) -> UUID {
+            let key = Data(name.utf8)
+            if let id = byName[key] { return id }
+            let id = UUID()
+            byName[key] = id
+            catalog.append(TabTag(id: id, name: name))
+            return id
+        }
+        for name in snapshot.customGroups ?? [] { _ = tagID(for: name) }
+        var memberships = 0
+        var notes = 0
+        for index in snapshot.tabs.indices {
+            if snapshot.tabs[index].hasNote { notes += 1 }
+            guard let name = snapshot.tabs[index].groupTag else { continue }
+            snapshot.tabs[index].tagIDs = [tagID(for: name)]
+            snapshot.tabs[index].groupTag = nil
+            memberships += 1
+        }
+        snapshot.customGroups = nil
+        snapshot.tabMetadataVersion = 1
+        snapshot.tagCatalog = catalog
+        try Self.validate(snapshot)
+        diagnostics.quantity(.metadataMigrationTabs, UInt64(snapshot.tabs.count), in: timing)
+        diagnostics.quantity(.metadataMigrationTags, UInt64(catalog.count), in: timing)
+        diagnostics.quantity(.metadataMigrationMemberships, UInt64(memberships), in: timing)
+        diagnostics.quantity(.metadataMigrationNotes, UInt64(notes), in: timing)
+        diagnostics.point(.metadataMigrationValidated, in: timing)
+    }
+
+    private func archiveBeforeTabMetadata(_ original: Data) throws {
+        let fm = FileManager.default
+        let archive = documents.appendingPathComponent("MiniCC-before-tab-metadata", isDirectory: true)
+        let files = [(stateURL, Optional(original)), (closedHistoryURL, try readIfPresent(closedHistoryURL)),
+                     (backupURL, try readIfPresent(backupURL))]
+        func matches(_ directory: URL) throws -> Bool {
+            try files.allSatisfy { url, data in
+                try readIfPresent(directory.appendingPathComponent(url.lastPathComponent)) == data
+            }
+        }
+        if fm.fileExists(atPath: archive.path), try matches(archive) { return }
+        let destination = fm.fileExists(atPath: archive.path)
+            ? archive.appendingPathExtension(UUID().uuidString) : archive
+        let staging = documents.appendingPathComponent(".tab-metadata-backup-" + UUID().uuidString)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: staging) }
+        for (url, data) in files {
+            if let data { try data.write(to: staging.appendingPathComponent(url.lastPathComponent), options: .atomic) }
+        }
+        guard try matches(staging), try readIfPresent(stateURL) == original else { throw StateError.changed }
+        try fm.moveItem(at: staging, to: destination)
     }
 
     private func readIfPresent(_ url: URL) throws -> Data? {
@@ -2420,6 +2534,7 @@ final class BrowserStore: ObservableObject {
         diagnostics.quantity(.saveBacklog, dirtyRevision - acknowledgedRevision)
         diagnostics.quantity(.saveCoalesced, dirtyRevision > submittedRevision ? dirtyRevision - submittedRevision - 1 : 0)
         submittedRevision = dirtyRevision
+        diagnostics.quantity(.saveSubmittedRevision, submittedRevision, in: operation)
         let metric = diagnostics.begin(in: operation)
         defer { diagnostics.end(.saveSnapshot, metric) }
         return (snapshot(), dirtyRevision)
@@ -2514,7 +2629,7 @@ final class BrowserStore: ObservableObject {
         enqueueSave()
     }
 
-    private func write(_ snap: Snapshot, revision: UInt64, operation: Diagnostics.Timing?) -> Bool {
+    private func write(_ snap: Snapshot, revision: UInt64, operation: Diagnostics.Timing?, rotateBackup: Bool = true) -> Bool {
         guard revision > persistedRevision else { return true }
         do {
             try Self.validate(snap)
@@ -2532,17 +2647,23 @@ final class BrowserStore: ObservableObject {
             // Refuse to rotate a file changed outside this writer, including after launch.
             guard try readIfPresent(stateURL) == lastValidData else { throw StateError.changed }
             if data != lastValidData {
-                if let previous = lastValidData {
-                    try previous.write(to: backupURL, options: .atomic)
-                } else if try readIfPresent(backupURL) != nil {
-                    throw StateError.changed
+                if rotateBackup {
+                    if let previous = lastValidData {
+                        try previous.write(to: backupURL, options: .atomic)
+                    } else if try readIfPresent(backupURL) != nil {
+                        throw StateError.changed
+                    }
                 }
                 try data.write(to: stateURL, options: .atomic)
                 lastValidData = data
             }
             persistedRevision = revision
+            diagnostics.quantity(.savePersistedRevision, revision, in: operation)
             return true
         } catch {
+            if let integrity = (error as? StateError)?.diagnostic {
+                diagnostics.point(integrity, in: operation)
+            }
             diagnostics.point(.saveFailure, in: operation)
             return false
         }
@@ -2566,9 +2687,25 @@ final class BrowserStore: ObservableObject {
         let timing = diagnostics.begin(operation: true)
         defer { diagnostics.end(.stateRestore, timing) }
         do {
+            var legacySource: Data?
             if let data = try readIfPresent(stateURL) {
-                apply(try Self.decode(data))
+                var loaded = try Self.decode(data)
                 lastValidData = data
+                if loaded.tabMetadataVersion == nil {
+                    legacySource = data
+                    try migrateTabMetadata(&loaded, original: data)
+                    // Commit before presenting generated IDs. After an interrupted
+                    // write the primary is either intact legacy or fully migrated.
+                    let revision = dirtyRevision + 1
+                    let migrated = saveQueue.sync {
+                        write(loaded, revision: revision, operation: timing, rotateBackup: false)
+                    }
+                    guard migrated else { throw StateError.changed }
+                    dirtyRevision = revision
+                    submittedRevision = revision
+                    acknowledgedRevision = revision
+                }
+                apply(loaded)
             } else {
                 guard try readIfPresent(backupURL) == nil, !recoveryRequired else {
                     throw StateError.invalid
@@ -2578,7 +2715,7 @@ final class BrowserStore: ObservableObject {
                 replaceTabs([first])
                 activeTabID = first.id
             }
-            let migratedHistory = migrateClosedHistoryIfNeeded()
+            let migratedHistory = migrateClosedHistoryIfNeeded(legacySource: legacySource)
             basecoreBookmarkName = resolveBasecoreFolderURL()?.lastPathComponent
             isLoadingState = false
             recoveryRequired = false
@@ -2587,6 +2724,10 @@ final class BrowserStore: ObservableObject {
             if lastValidData == nil || migratedHistory { markStateDirty() }
             if !pendingTabCloses.isEmpty { finishTabClosesAndFlush() }
         } catch {
+            if let integrity = (error as? StateError)?.diagnostic {
+                diagnostics.point(integrity, in: timing)
+            }
+            diagnostics.point(.metadataRecoveryRequired, in: timing)
             recoveryRequired = true
             recoveryBackup = try? Data(contentsOf: backupURL)
             backupTabCount = recoveryBackup.flatMap { try? Self.decode($0).tabs.count }
@@ -2614,12 +2755,14 @@ final class BrowserStore: ObservableObject {
             try backup.write(to: stateURL, options: .atomic)
             loadState()
             restoreFailed = recoveryRequired
+            if !recoveryRequired { diagnostics.count(.metadataRecoveryRestored) }
         } catch {
             restoreFailed = true
         }
     }
 
     private func apply(_ snap: Snapshot) {
+        tagCatalog = snap.tagCatalog ?? []
         replaceTabs(snap.tabs)
         pendingTabCloses = snap.pendingTabCloses ?? []
         refreshPendingCloseProjection()
@@ -2633,7 +2776,7 @@ final class BrowserStore: ObservableObject {
         searchEngine = snap.searchEngine ?? .google
         bookmarks = snap.bookmarks ?? Self.defaultBookmarks
         showMediaFloatingButton = snap.showMediaFloatingButton ?? false
-        customGroups = snap.customGroups ?? []
+        showTabMetadataIndicators = snap.showTabMetadataIndicators ?? true
         trackClosedHistory = snap.trackClosedHistory ?? false
         closeTabJumpMode = snap.closeTabJumpMode ?? .recent
         autoPiPOnFullscreen = snap.autoPiPOnFullscreen ?? false
@@ -2810,5 +2953,279 @@ final class BrowserStore: ObservableObject {
             }
         })();
         """
+    }
+}
+
+extension BrowserStore {
+    enum OrganizerEdit {
+        case createTag(String, assigningTo: UUID? = nil)
+        case renameTag(UUID, String)
+        case deleteTag(UUID)
+        case membership(Set<UUID>, add: Set<UUID>, remove: Set<UUID>)
+        case note(UUID, String)
+        case reparent(Set<UUID>, to: UUID?)
+        case dissolve(UUID)
+        case promote(UUID)
+    }
+
+    enum OrganizerError: LocalizedError {
+        case stale, name, graph, pending, recovery
+
+        var errorDescription: String? {
+            switch self {
+            case .stale: return "Dữ liệu đã thay đổi. Hãy kiểm tra lại lựa chọn."
+            case .name: return "Tên nhóm thẻ phải có nội dung và không được trùng."
+            case .graph: return "Không thể tạo quan hệ này. Tab chính phải ở tầng ngoài và tab có con không thể chuyển thành tab phụ."
+            case .pending: return "Hãy hoàn tất thao tác đóng tab trước khi sửa quan hệ."
+            case .recovery: return "Cần khôi phục dữ liệu trước khi chỉnh sửa."
+            }
+        }
+    }
+
+    fileprivate struct OrganizerDelta {
+        enum Value {
+            case membership([UUID]?)
+            case note(String?)
+            case relationship(root: UUID?, adopted: Bool?, heldHome: Bool?, previous: UUID?)
+        }
+
+        let id: UUID
+        let value: Value
+
+        func restore(_ tab: inout BrowserTab) {
+            switch value {
+            case let .membership(ids): tab.tagIDs = ids
+            case let .note(text): tab.note = text
+            case let .relationship(root, adopted, heldHome, previous):
+                tab.groupRootID = root
+                tab.wasAdopted = adopted
+                tab.isHomeFromHold = heldHome
+                tab.prevTabID = previous
+            }
+        }
+    }
+
+    struct OrganizerUndo {
+        fileprivate let revision: UInt64
+        fileprivate let before: [OrganizerDelta]
+        fileprivate let catalog: [TabTag]?
+        fileprivate let freshChildren: Set<UUID>
+        fileprivate let graphChanged: Bool
+    }
+
+    var organizerRevision: UInt64 { dirtyRevision }
+
+    func editOrganizer(_ edit: OrganizerEdit, at revision: UInt64) throws -> OrganizerUndo? {
+        let timing = diagnostics.begin(operation: true)
+        var accepted = false
+        defer {
+            if !accepted { diagnostics.end(.organizerValidation, timing) }
+            diagnostics.point(accepted ? .organizerAccepted : .organizerRejected, in: timing)
+        }
+        guard !recoveryRequired, !isLoadingState else { throw OrganizerError.recovery }
+        guard revision == dirtyRevision else {
+            diagnostics.point(.organizerStale, in: timing)
+            throw OrganizerError.stale
+        }
+
+        var catalog = tagCatalog
+        var changed: [BrowserTab] = []
+        var targetCount = 0
+        var graphChanged = false
+        func live(_ id: UUID) throws -> BrowserTab {
+            guard let tab = tab(withID: id), !pendingDeletedIDs.contains(id) else { throw OrganizerError.stale }
+            return tab
+        }
+        func name(_ raw: String, excluding id: UUID? = nil) throws -> String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !catalog.contains(where: {
+                $0.id != id && $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .caseInsensitiveCompare(trimmed) == .orderedSame
+            }) else { throw OrganizerError.name }
+            return trimmed
+        }
+        func relationship(_ id: UUID, to root: UUID?) throws -> BrowserTab {
+            var tab = try live(id)
+            guard tab.groupRootID != root else { return tab }
+            tab.groupRootID = root
+            // A formerly attached tab must remain conservative even if it
+            // later becomes a child through a different manual transaction.
+            tab.wasAdopted = root == nil ? nil : true
+            tab.isHomeFromHold = nil
+            tab.prevTabID = nil
+            return tab
+        }
+
+        let event: Diagnostics.Event
+        switch edit {
+        case let .createTag(raw, assigningTo):
+            event = .organizerTagCreate
+            let tag = TabTag(id: UUID(), name: try name(raw))
+            if let id = assigningTo {
+                var tab = try live(id)
+                tab.tagIDs = (tab.tagIDs ?? []) + [tag.id]
+                changed = [tab]
+                targetCount = 1
+            }
+            catalog.append(tag)
+        case let .renameTag(id, raw):
+            event = .organizerTagRename
+            guard let index = catalog.firstIndex(where: { $0.id == id }) else { throw OrganizerError.stale }
+            let newName = try name(raw, excluding: id)
+            catalog[index].name = newName
+        case let .deleteTag(id):
+            event = .organizerTagDelete
+            guard catalog.contains(where: { $0.id == id }) else { throw OrganizerError.stale }
+            catalog.removeAll { $0.id == id }
+            changed = tabs.compactMap { tab in
+                guard tab.tagIDs?.contains(id) == true else { return nil }
+                var tab = tab
+                tab.tagIDs?.removeAll { $0 == id }
+                if tab.tagIDs?.isEmpty == true { tab.tagIDs = nil }
+                return tab
+            }
+            targetCount = changed.count
+        case let .membership(ids, add, remove):
+            event = ids.count > 1 ? .organizerTagBatch : .organizerTagMembership
+            let known = Set(catalog.map(\.id))
+            guard add.isDisjoint(with: remove), add.union(remove).isSubset(of: known) else {
+                throw OrganizerError.stale
+            }
+            let additions = catalog.compactMap { add.contains($0.id) ? $0.id : nil }
+            targetCount = ids.count
+            changed = try ids.map { id in
+                var tab = try live(id)
+                var membership = (tab.tagIDs ?? []).filter { !remove.contains($0) }
+                let present = Set(membership)
+                membership.append(contentsOf: additions.filter { !present.contains($0) })
+                tab.tagIDs = membership.isEmpty ? nil : membership
+                return tab
+            }
+        case let .note(id, draft):
+            var tab = try live(id)
+            let note = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draft
+            event = note == nil ? .organizerNoteDelete : (tab.hasNote ? .organizerNoteUpdate : .organizerNoteCreate)
+            tab.note = note
+            changed = [tab]
+            targetCount = 1
+        case let .reparent(ids, root):
+            event = .organizerReparent
+            graphChanged = true
+            guard pendingTabCloses.isEmpty else { throw OrganizerError.pending }
+            if let root {
+                guard try live(root).groupRootID == nil, !ids.contains(root),
+                      ids.allSatisfy({ !hasChildren($0) }) else {
+                    diagnostics.point(.organizerInvalidGraph, in: timing)
+                    throw OrganizerError.graph
+                }
+            }
+            targetCount = ids.count
+            changed = try ids.map { try relationship($0, to: root) }
+        case let .dissolve(root):
+            event = .organizerDissolve
+            graphChanged = true
+            guard pendingTabCloses.isEmpty else { throw OrganizerError.pending }
+            guard try live(root).groupRootID == nil else { throw OrganizerError.graph }
+            changed = try childrenByRoot[root, default: []].map { try relationship($0, to: nil) }
+            targetCount = changed.count
+        case let .promote(child):
+            event = .organizerPromote
+            graphChanged = true
+            guard pendingTabCloses.isEmpty else { throw OrganizerError.pending }
+            guard let root = try live(child).groupRootID else { throw OrganizerError.graph }
+            changed = [try relationship(child, to: nil), try relationship(root, to: child)]
+            changed += try childrenByRoot[root, default: []].filter { $0 != child }.map {
+                try relationship($0, to: child)
+            }
+            targetCount = changed.count
+        }
+        diagnostics.point(event, in: timing)
+        var updated = tabs
+        var before: [OrganizerDelta] = []
+        var invalidates = catalog != tagCatalog || graphChanged
+        for tab in changed {
+            guard let index = positions[tab.id] else { throw OrganizerError.stale }
+            let previous = tabs[index]
+            guard previous != tab else { continue }
+            let value: OrganizerDelta.Value
+            if graphChanged {
+                value = .relationship(root: previous.groupRootID, adopted: previous.wasAdopted,
+                                      heldHome: previous.isHomeFromHold, previous: previous.prevTabID)
+            } else if previous.tagIDs != tab.tagIDs {
+                value = .membership(previous.tagIDs)
+            } else {
+                value = .note(previous.note)
+            }
+            before.append(OrganizerDelta(id: previous.id, value: value))
+            updated[index] = tab
+            invalidates = invalidates || previous.tagIDs != tab.tagIDs || previous.hasNote != tab.hasNote
+        }
+        if graphChanged, !Self.validTabGraph(updated) {
+            diagnostics.point(.organizerInvalidGraph, in: timing)
+            throw OrganizerError.graph
+        }
+        accepted = true
+        diagnostics.end(.organizerValidation, timing)
+        diagnostics.quantity(.organizerTargets, UInt64(targetCount), in: timing)
+        diagnostics.quantity(.organizerChanged, UInt64(before.count), in: timing)
+        diagnostics.quantity(.organizerNoOp, UInt64(targetCount - before.count), in: timing)
+        guard catalog != tagCatalog || !before.isEmpty else { return nil }
+
+        let commit = diagnostics.begin(in: timing)
+        let previousCatalog = catalog == tagCatalog ? nil : tagCatalog
+        let freshChildren = graphChanged ? newChildIDs.intersection(before.map(\.id)) : []
+        if graphChanged {
+            newChildIDs.subtract(freshChildren)
+            diagnostics.quantity(.organizerSmartBackAdjusted, UInt64(before.count), in: timing)
+        }
+        applyOrganizer(before.isEmpty ? nil : updated, catalog: catalog, graph: graphChanged, invalidate: invalidates)
+        if invalidates { diagnostics.point(.organizerProjectionInvalidated, in: timing) }
+        diagnostics.quantity(.organizerDirtyRevision, dirtyRevision, in: timing)
+        diagnostics.end(.organizerCommit, commit)
+        return OrganizerUndo(revision: dirtyRevision, before: before, catalog: previousCatalog,
+                             freshChildren: freshChildren, graphChanged: graphChanged)
+    }
+
+    func undoOrganizer(_ undo: OrganizerUndo) throws {
+        let timing = diagnostics.begin(operation: true)
+        defer { diagnostics.end(.organizerUndo, timing) }
+        guard !recoveryRequired, undo.revision == dirtyRevision,
+              undo.freshChildren.isDisjoint(with: newChildIDs) else {
+            diagnostics.point(.organizerStale, in: timing)
+            throw OrganizerError.stale
+        }
+        var updated = tabs
+        var invalidates = undo.graphChanged || undo.catalog != nil
+        for delta in undo.before {
+            guard let index = positions[delta.id] else { throw OrganizerError.stale }
+            let before = updated[index]
+            delta.restore(&updated[index])
+            invalidates = invalidates || before.hasNote != updated[index].hasNote || before.tagIDs != updated[index].tagIDs
+        }
+        if undo.graphChanged, !Self.validTabGraph(updated) { throw OrganizerError.graph }
+        newChildIDs.formUnion(undo.freshChildren)
+        applyOrganizer(undo.before.isEmpty ? nil : updated, catalog: undo.catalog ?? tagCatalog, graph: undo.graphChanged, invalidate: invalidates)
+        diagnostics.quantity(.organizerDirtyRevision, dirtyRevision, in: timing)
+    }
+
+    private func applyOrganizer(_ updated: [BrowserTab]?, catalog: [TabTag], graph: Bool, invalidate: Bool) {
+        if tagCatalog != catalog { tagCatalog = catalog }
+        if graph, let updated {
+            // Positions, URLs, recency, selection and WebView identities are unchanged.
+            var children: [UUID: [UUID]] = [:]
+            for tab in updated {
+                if let root = tab.groupRootID { children[root, default: []].append(tab.id) }
+            }
+            childrenByRoot = children
+        }
+        if let updated { tabs = updated } else { markStateDirty() }
+        if invalidate { invalidateTabList(closePlan: graph) }
+    }
+
+    func saveTabNote(_ draft: String, on id: UUID, replacing expected: String?) throws -> OrganizerUndo? {
+        guard let tab = tab(withID: id), tab.note == expected, !pendingDeletedIDs.contains(id) else {
+            throw OrganizerError.stale
+        }
+        return try editOrganizer(.note(id, draft), at: organizerRevision)
     }
 }

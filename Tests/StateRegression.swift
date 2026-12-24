@@ -15,6 +15,12 @@ struct StateRegression {
             try benchmarkDiagnostics(in: dir)
             return
         }
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--ea-fixture" {
+            try verifyOrganizer(in: dir, fixture: URL(fileURLWithPath: CommandLine.arguments[2]))
+            return
+        }
+        try verifyOrganizer(in: dir)
+        try benchmarkOrganizer(in: dir)
         let main = dir.appendingPathComponent("minibrowser_state.json")
         let backup = main.appendingPathExtension("bak")
         func read(_ url: URL) throws -> Data { try Data(contentsOf: url) }
@@ -861,11 +867,15 @@ struct StateRegression {
         store.finishTabClosesAndSave { firstFinished = true }
         precondition(writerEntered.wait(timeout: .now() + 5) == .success)
         store.updateMetadata(tabID: tabs[0].id, url: tabs[0].urlString, title: "Newest")
+        _ = try store.editOrganizer(.createTag("During write", assigningTo: tabs[1].id), at: store.organizerRevision)
+        _ = try store.saveTabNote("Persist after busy writer", on: tabs[1].id, replacing: nil)
         releaseWriter.signal()
         awaitCondition { firstFinished }
         let afterFlight = BrowserStore(documents: directory)
         precondition(afterFlight.tabs.first?.title == "Newest" && encodes == 4)
         precondition(afterFlight.tabs.count == tabCount)
+        precondition(afterFlight.tabs[1].note == "Persist after busy writer")
+        precondition(afterFlight.tabs[1].tagIDs == afterFlight.tagCatalog.map(\.id))
         store.resumeSaving()
 
         // A continuous stream faster than the quiet delay still reaches disk.
@@ -1193,4 +1203,272 @@ struct StateRegression {
 
 private extension Array {
     var only: Element? { count == 1 ? first : nil }
+}
+
+extension StateRegression {
+    private static func organizerDirectory(_ base: URL, _ name: String) throws -> URL {
+        let directory = base.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        return directory
+    }
+
+    private static func verifyOrganizer(in base: URL, fixture: URL? = nil) throws {
+        let directory = try organizerDirectory(base, "ea")
+        let state = directory.appendingPathComponent("minibrowser_state.json")
+        let backup = directory.appendingPathComponent("MiniCC-before-tab-metadata/minibrowser_state.json")
+        let root = BrowserTab(urlString: "https://example.org/root", title: "Root", groupTag: "Hồ sơ")
+        let leaf = BrowserTab(urlString: "https://example.org/leaf", title: "Leaf", groupRootID: root.id, groupTag: "hồ sơ")
+        let other = BrowserTab(urlString: "https://example.org/other", title: "Other", groupTag: "Hồ sơ")
+        let root2 = BrowserTab(urlString: "https://example.org/root2", title: "Root 2")
+        let blank = BrowserTab(urlString: "https://example.org/blank", title: "Blank", groupTag: " ")
+        let checked = CheckedEntry(normalizedURL: leaf.normalizedKey, displayURL: leaf.urlString, note: "Checked note")
+        let originalTabs = [root, leaf, other, root2, blank]
+        let legacy = try JSONSerialization.data(withJSONObject: [
+            "tabs": JSONSerialization.jsonObject(with: JSONEncoder().encode(originalTabs)),
+            "activeTabID": leaf.id.uuidString,
+            "adBlockMode": AdBlockMode.light.rawValue,
+            "checkedEntries": JSONSerialization.jsonObject(with: JSONEncoder().encode([checked])),
+            "customGroups": ["Hồ sơ", "hồ sơ", "Chưa dùng"],
+            "visitedHashes": [:]
+        ], options: .sortedKeys)
+        try legacy.write(to: state)
+
+        // Backup read failure must leave the source untouched and block writes.
+        let previousBackup = state.appendingPathExtension("bak")
+        try FileManager.default.createDirectory(at: previousBackup, withIntermediateDirectories: false)
+        let blocked = BrowserStore(documents: directory)
+        precondition(blocked.recoveryRequired)
+        blocked.flushSaveState()
+        let blockedBytes = try Data(contentsOf: state)
+        precondition(blockedBytes == legacy)
+        try FileManager.default.removeItem(at: previousBackup)
+
+        // Simulate a changed primary after archive creation but before the
+        // atomic write. Retry from the untouched pre-EA backup.
+        let foreignBytes = Data("interrupted".utf8)
+        let interrupted = BrowserStore(documents: directory, beforeSnapshotEncoding: {
+            try! foreignBytes.write(to: state, options: .atomic)
+        })
+        precondition(interrupted.recoveryRequired)
+        let archived = try Data(contentsOf: backup)
+        precondition(archived == legacy)
+        try archived.write(to: state, options: .atomic)
+
+        let store = BrowserStore(documents: directory)
+        precondition(!store.recoveryRequired && store.activeTabID == leaf.id && store.checkedEntries == [checked])
+        precondition(store.tabs.map(\.id) == originalTabs.map(\.id))
+        precondition(store.tabs.map(\.urlString) == originalTabs.map(\.urlString))
+        precondition(store.tabs.map(\.title) == originalTabs.map(\.title))
+        precondition(store.tabs.map(\.groupRootID) == originalTabs.map(\.groupRootID))
+        precondition(store.tabs.map(\.wasAdopted) == originalTabs.map(\.wasAdopted))
+        precondition(store.tabs.allSatisfy { $0.groupTag == nil })
+        precondition(store.tagCatalog.map(\.name) == ["Hồ sơ", "hồ sơ", "Chưa dùng", " "])
+        precondition(store.tab(withID: root.id)?.tagIDs == store.tab(withID: other.id)?.tagIDs)
+        precondition(store.tab(withID: root.id)?.tagIDs != store.tab(withID: leaf.id)?.tagIDs)
+        precondition(store.tab(withID: root2.id)?.tagIDs == nil)
+        let relaunched = BrowserStore(documents: directory)
+        precondition(relaunched.tagCatalog == store.tagCatalog && relaunched.tabs == store.tabs)
+
+        @discardableResult
+        func apply(_ edit: BrowserStore.OrganizerEdit) throws -> BrowserStore.OrganizerUndo? {
+            try store.editOrganizer(edit, at: store.organizerRevision)
+        }
+        func reject(_ edit: BrowserStore.OrganizerEdit, at revision: UInt64? = nil) {
+            let before = store.tabs
+            do {
+                _ = try store.editOrganizer(edit, at: revision ?? store.organizerRevision)
+                preconditionFailure("Organizer accepted invalid transaction")
+            } catch {
+                precondition(store.tabs == before)
+            }
+        }
+
+        reject(.createTag("   "))
+        reject(.createTag("  HỒ SƠ  "))
+        try apply(.createTag("Tiếng Việt"))
+        let tag = store.tagCatalog.last!.id
+        try apply(.renameTag(tag, "Việc cần làm"))
+        precondition(store.tagCatalog.last?.id == tag)
+        let stale = store.organizerRevision
+        let beforeTags = store.tabs
+        let assigned = try apply(.membership([root.id, leaf.id, other.id], add: [tag], remove: []))!
+        precondition(store.tab(withID: root.id)?.tagIDs?.count == 2)
+        let noOp = try apply(.membership([root.id], add: [tag], remove: []))
+        precondition(noOp == nil)
+        let filtered = store.tabListSnapshot().clusters(filter: .group, chip: tag.uuidString, activeRootID: nil)
+        precondition(Set(filtered.flatMap { [$0.root.id] + $0.children.map(\.id) }) == [root.id, leaf.id, other.id])
+        reject(.membership([root.id, UUID()], add: [], remove: [tag]))
+        try store.undoOrganizer(assigned)
+        precondition(store.tabs == beforeTags)
+        reject(.membership([root.id], add: [tag], remove: []), at: stale)
+        try apply(.membership([leaf.id], add: [tag], remove: []))
+        let childOnly = store.tabListSnapshot().clusters(filter: .group, chip: tag.uuidString, activeRootID: nil)
+        precondition(childOnly.map(\.root.id) == [leaf.id] && childOnly.first?.children.isEmpty == true)
+        let beforeDelete = store.tabs
+        let deletion = try apply(.deleteTag(tag))!
+        precondition(store.tabs.count == originalTabs.count && !store.tagCatalog.contains { $0.id == tag })
+        precondition(store.tabs.map(\.groupRootID) == originalTabs.map(\.groupRootID))
+        try store.undoOrganizer(deletion)
+        precondition(store.tabs == beforeDelete && store.tagCatalog.last?.id == tag)
+        try apply(.membership([leaf.id], add: [], remove: [tag]))
+        precondition(store.tab(withID: leaf.id)?.tagIDs?.contains(tag) == false)
+
+        try apply(.note(leaf.id, "Tab note"))
+        let withNote = store.tabListSnapshot()
+        let noteUndo = try store.saveTabNote("Edited", on: leaf.id, replacing: "Tab note")!
+        precondition(store.tabListSnapshot() === withNote)
+        precondition(store.checkedEntries == [checked])
+        do {
+            _ = try store.saveTabNote("Stale", on: leaf.id, replacing: "Tab note")
+            preconditionFailure("Stale note was accepted")
+        } catch {}
+        try store.undoOrganizer(noteUndo)
+        precondition(store.tab(withID: leaf.id)?.note == "Tab note")
+        try apply(.note(leaf.id, ""))
+        precondition(store.tab(withID: leaf.id)?.note == nil)
+
+        reject(.reparent([root.id], to: root.id))
+        reject(.reparent([root.id], to: leaf.id))
+        reject(.reparent([root.id, other.id], to: root2.id))
+        let beforeGraph = store.tabs
+        let move = try apply(.reparent([leaf.id, other.id], to: root2.id))!
+        precondition(store.childTabs(of: root2.id).map(\.id) == [leaf.id, other.id])
+        precondition(store.tab(withID: leaf.id)?.wasAdopted == true && !store.isNewChild(leaf.id))
+        precondition(store.tabs.map(\.id) == beforeGraph.map(\.id))
+        try store.undoOrganizer(move)
+        precondition(store.tabs == beforeGraph)
+        try apply(.reparent([leaf.id], to: nil))
+        precondition(store.tab(withID: leaf.id)?.groupRootID == nil)
+        try apply(.reparent([leaf.id, other.id], to: root.id))
+        let beforePromotion = store.tabs
+        let promoted = try apply(.promote(other.id))!
+        precondition(store.childTabs(of: other.id).map(\.id) == [root.id, leaf.id])
+        precondition(store.childTabs(of: other.id).allSatisfy { $0.wasAdopted == true && !store.isNewChild($0.id) })
+        try store.undoOrganizer(promoted)
+        precondition(store.tabs == beforePromotion)
+        try apply(.dissolve(root.id))
+        precondition(store.tabs.allSatisfy { $0.groupRootID == nil })
+
+        try apply(.membership([leaf.id], add: [tag], remove: []))
+        let staleUndo = try apply(.note(leaf.id, "Keep this"))!
+        store.updateMetadata(tabID: other.id, url: other.urlString, title: "Unrelated change")
+        do {
+            try store.undoOrganizer(staleUndo)
+            preconditionFailure("Stale Undo was accepted")
+        } catch {}
+        precondition(store.tab(withID: leaf.id)?.note == "Keep this")
+        let beforeClose = store.tab(withID: leaf.id)
+        _ = store.requestTabClose(leaf.id, staged: true, undoable: true)
+        precondition(store.pendingDeletedIDs.contains(leaf.id))
+        reject(.reparent([other.id], to: root2.id))
+        reject(.membership([leaf.id, other.id], add: [], remove: [tag]))
+        try apply(.note(other.id, "Allowed during a pending close"))
+        store.undoPendingTabClose()
+        precondition(store.tab(withID: leaf.id) == beforeClose)
+        _ = store.requestTabClose(leaf.id, undoable: true)
+        precondition(store.tab(withID: leaf.id) == nil)
+        reject(.note(leaf.id, "Closed tab"))
+        _ = store.undoLastAction()
+        precondition(store.tab(withID: leaf.id) == beforeClose)
+
+        let duplicate = store.openNewTab(urlString: leaf.urlString, title: "Duplicate", activate: false, bypassDedup: true)
+        try apply(.note(duplicate.id, "Second source"))
+        try apply(.membership([duplicate.id], add: [store.tagCatalog[0].id], remove: []))
+        let removed = store.removeDuplicateTabs()
+        precondition(removed == 1)
+        let merged = store.tabs.first { $0.urlString == leaf.urlString }!
+        precondition(merged.note?.contains("Keep this") == true && merged.note?.contains("Second source") == true)
+        precondition(Set(merged.tagIDs ?? []).count == 3)
+        let catalog = store.tagCatalog
+        let imported = store.importURLsFromText("https://example.invalid/new")
+        precondition(imported == 1 && store.tagCatalog == catalog)
+        store.showTabMetadataIndicators = false
+        store.flushSaveState()
+        let saved = try Data(contentsOf: state)
+        let final = BrowserStore(documents: directory)
+        precondition(final.tabs == store.tabs && final.tagCatalog == store.tagCatalog && !final.showTabMetadataIndicators)
+        let stillArchived = try Data(contentsOf: backup)
+        precondition(stillArchived == legacy)
+        if let fixture { try saved.write(to: fixture, options: .atomic) }
+
+        // Recover the first EA state after a corrupt primary and reject bad references.
+        var bad = try JSONSerialization.jsonObject(with: saved) as! [String: Any]
+        var badTabs = bad["tabs"] as! [[String: Any]]
+        badTabs[0]["tagIDs"] = [UUID().uuidString]
+        bad["tabs"] = badTabs
+        let badBytes = try JSONSerialization.data(withJSONObject: bad)
+        try badBytes.write(to: state, options: .atomic)
+        let recovery = BrowserStore(documents: directory)
+        precondition(recovery.recoveryRequired)
+        recovery.restoreBackup()
+        precondition(!recovery.recoveryRequired && recovery.tabs.map(\.id) == originalTabs.map(\.id))
+
+        // Malformed legacy types enter recovery and leave bytes available.
+        var malformed = try JSONSerialization.jsonObject(with: legacy) as! [String: Any]
+        var malformedTabs = malformed["tabs"] as! [[String: Any]]
+        malformedTabs[0]["groupTag"] = ["unexpected"]
+        malformed["tabs"] = malformedTabs
+        let malformedBytes = try JSONSerialization.data(withJSONObject: malformed)
+        try malformedBytes.write(to: state, options: .atomic)
+        let malformedStore = BrowserStore(documents: directory)
+        precondition(malformedStore.recoveryRequired)
+        malformedStore.flushSaveState()
+        let unchanged = try Data(contentsOf: state)
+        precondition(unchanged == malformedBytes)
+        print("EA organizer migration, recovery, transaction and metadata regressions passed")
+    }
+
+    private static func benchmarkOrganizer(in base: URL) throws {
+        for count in [800, 1_500, 2_000, 5_000] {
+            let directory = try organizerDirectory(base, "ea-workload-\(count)")
+            var encodes = 0
+            let store = BrowserStore(documents: directory, beforeSnapshotEncoding: { encodes += 1 })
+            let tabs = (0..<count).map { index in
+                BrowserTab(urlString: "https://example.org/\(index)", title: "Tab \(index)")
+            }
+            store.replaceTabs(tabs)
+            store.flushSaveState()
+
+            func timed<T>(_ action: () throws -> T) rethrows -> (T, Double) {
+                let start = DispatchTime.now().uptimeNanoseconds
+                let value = try action()
+                return (value, Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+            }
+            func apply(_ edit: BrowserStore.OrganizerEdit) throws {
+                _ = try store.editOrganizer(edit, at: store.organizerRevision)
+            }
+
+            let (_, bare) = timed { store.tabListSnapshot().clusters.count }
+            let (_, tags) = try timed {
+                for index in 0..<120 { try apply(.createTag("Tag \(index)")) }
+            }
+            let ids = Set(tabs.dropFirst().map(\.id))
+            let tagIDs = Set(store.tagCatalog.prefix(5).map(\.id))
+            let (_, batch) = try timed {
+                try apply(.membership(ids, add: tagIDs, remove: []))
+                try apply(.membership(ids, add: [], remove: Set(tagIDs.prefix(2))))
+            }
+            for tab in tabs.prefix(20) { try apply(.note(tab.id, "Sample note")) }
+            let (_, graph) = try timed { try apply(.reparent(ids, to: tabs[0].id)) }
+            let (_, projection) = timed {
+                let snapshot = store.tabListSnapshot()
+                _ = snapshot.search("Tab 9")
+                _ = snapshot.clusters(filter: .group, chip: store.tagCatalog[0].id.uuidString, activeRootID: nil)
+                _ = snapshot.domains
+            }
+            let sample = tabs[1].id
+            let (_, closeUndo) = timed {
+                _ = store.requestTabClose(sample, undoable: true)
+                _ = store.undoLastAction()
+            }
+            let before = encodes
+            let (_, write) = timed { store.flushSaveState() }
+            precondition(encodes == before + 1)
+            let restored = BrowserStore(documents: directory)
+            precondition(restored.tabs == store.tabs && restored.tagCatalog == store.tagCatalog)
+            let metrics = [bare, tags, batch, graph, projection, closeUndo, write]
+                .map { String(format: "%.2f", $0) }.joined(separator: "/")
+            print("EA \(count) tabs | bare/catalog/batch/graph/query/close-undo/write ms \(metrics) | 1 encode")
+        }
+    }
 }

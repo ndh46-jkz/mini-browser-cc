@@ -689,7 +689,7 @@ struct ContentView: View {
         if target.lowercased() != URLNormalizer.homeURL,
            let existing = store.bestExistingTab(matching: target, excluding: tab.id, liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID) {
             let currentHasChildren = store.hasChildren(tab.id)
-            let currentHasGroup = !(tab.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let currentHasGroup = tab.hasTags
             // Nếu đang ở tab con trống (vd: mở từ "Mở tab con mới") và gõ/dán link trùng tab lẻ,
             // kéo tab lẻ đó vào nhánh của tab mẹ rồi đóng tab trống này.
             if tab.isHome, let parentRootID = tab.groupRootID, !currentHasChildren, !currentHasGroup {
