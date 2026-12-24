@@ -41,7 +41,10 @@ struct SettingsSheet: View {
             Form {
                 Section("Tab") {
                     Toggle("Hiển thị chỉ báo ghi chú và nhóm thẻ", isOn: $store.showTabMetadataIndicators)
-                    Button("Tổ chức tab") { showOrganizer = true }
+                    Button("Tổ chức tab") {
+                        Diagnostics.shared.usage(.organizerOpen, surface: .settings)
+                        showOrganizer = true
+                    }
                 }
 
                 Section("Tìm kiếm") {
@@ -205,10 +208,12 @@ struct SettingsSheet: View {
                     }
                     .disabled(importText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     Button("Copy toàn bộ tab đang mở") {
+                        Diagnostics.shared.usage(.dataExport, surface: .settings)
                         UIPasteboard.general.string = store.exportTabsAsText()
                         statusMsg = "Đã copy \(store.tabs.count) link."
                     }
                     Button("Copy danh sách Đã kiểm tra") {
+                        Diagnostics.shared.usage(.checkedExport, surface: .settings)
                         UIPasteboard.general.string = store.exportCheckedAsText()
                         statusMsg = "Đã copy \(store.checkedEntries.count) mục Đã kiểm tra."
                     }
@@ -256,6 +261,7 @@ struct SettingsSheet: View {
                 ) { url in
                     switch picker {
                     case .extJS:
+                        Diagnostics.shared.usage(.extensionImport, surface: .settings)
                         switch BridgeManager.importXamvnBundle(from: url) {
                         case .success(let msg):
                             extStatusMsg = msg
@@ -356,6 +362,7 @@ struct SettingsSheet: View {
                     }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Nhập") {
+                            Diagnostics.shared.usage(.dataImport, surface: .settings)
                             let count = store.importURLsFromText(preview.text)
                             statusMsg = "Đã thêm \(count) tab mới."
                             importText = ""

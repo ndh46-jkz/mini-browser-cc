@@ -74,6 +74,8 @@ struct TabNoteSheet: View {
                         guard loaded else { return }
                         do {
                             let undo = try store.saveTabNote(draft, on: tabID, replacing: originalNote)
+                            let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            Diagnostics.shared.usage(trimmed.isEmpty ? .noteDelete : .noteSave, surface: .noteSheet)
                             onCommit?(undo)
                             dismiss()
                         } catch {
@@ -88,7 +90,10 @@ struct TabNoteSheet: View {
                 }
             }
             .confirmationDialog("Bỏ thay đổi ghi chú?", isPresented: $confirmsDiscard) {
-                Button("Bỏ thay đổi", role: .destructive) { dismiss() }
+                Button("Bỏ thay đổi", role: .destructive) {
+                    Diagnostics.shared.usage(.noteDiscard, surface: .noteSheet, outcome: .cancel)
+                    dismiss()
+                }
             }
             .alert("Không thể lưu", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
                 Button("OK", role: .cancel) {}
@@ -131,9 +136,11 @@ struct TabMembershipSheet: View {
                             guard let id = targets.first else { return }
                             do {
                                 let undo = try store.editOrganizer(.createTag(newName, assigningTo: id), at: revision)
+                                Diagnostics.shared.usage(.organizerTagCreate, surface: .groupPicker, outcome: undo != nil ? .done : .cancel)
                                 onCommit?(undo)
                                 dismiss()
                             } catch {
+                                Diagnostics.shared.usage(.organizerTagCreate, surface: .groupPicker, outcome: .blocked)
                                 self.error = error.localizedDescription
                             }
                         }
@@ -164,9 +171,11 @@ struct TabMembershipSheet: View {
                             let remove = removing ? picked : initial.subtracting(picked)
                             let add = removing ? [] : picked.subtracting(initial)
                             let undo = try store.editOrganizer(.membership(targets, add: add, remove: remove), at: revision)
+                            Diagnostics.shared.usage(.organizerTagMembership, surface: .groupPicker, outcome: undo != nil ? .done : .cancel)
                             onCommit?(undo)
                             dismiss()
                         } catch {
+                            Diagnostics.shared.usage(.organizerTagMembership, surface: .groupPicker, outcome: .blocked)
                             self.error = error.localizedDescription
                         }
                     }
@@ -338,7 +347,13 @@ struct TabOrganizer: View {
                     icon: "arrow.uturn.backward",
                     actionTitle: "Hoàn tác",
                     action: {
-                        do { try store.undoOrganizer(undo) } catch { self.error = error.localizedDescription }
+                        do {
+                            try store.undoOrganizer(undo)
+                            Diagnostics.shared.usage(.organizerUndo, surface: .organizer)
+                        } catch {
+                            Diagnostics.shared.usage(.organizerUndo, surface: .organizer, outcome: .stale)
+                            self.error = error.localizedDescription
+                        }
                         clearUndo()
                     },
                     close: clearUndo
@@ -353,7 +368,14 @@ struct TabOrganizer: View {
                 TabMembershipSheet(store: store, targets: ids, revision: revision, removing: removing, onCommit: showUndo)
             case let .parent(ids, revision):
                 ParentTabSheet(store: store, targets: ids) { id in
-                    showUndo(try store.editOrganizer(.reparent(ids, to: id), at: revision))
+                    do {
+                        let undo = try store.editOrganizer(.reparent(ids, to: id), at: revision)
+                        Diagnostics.shared.usage(.organizerReparent, surface: .organizer, outcome: undo != nil ? .done : .cancel)
+                        showUndo(undo)
+                    } catch {
+                        Diagnostics.shared.usage(.organizerReparent, surface: .organizer, outcome: .blocked)
+                        throw error
+                    }
                 }
             case .catalog:
                 TagCatalogSheet(store: store, onCommit: showUndo) { tag = $0 }
@@ -435,9 +457,29 @@ struct TabOrganizer: View {
         }
     }
 
+    private static func usageAction(for edit: BrowserStore.OrganizerEdit) -> Diagnostics.UsageAction {
+        switch edit {
+        case .createTag: return .organizerTagCreate
+        case .renameTag: return .organizerTagRename
+        case .deleteTag: return .organizerTagDelete
+        case .membership: return .organizerTagMembership
+        case .note: return .noteSave
+        case .reparent: return .organizerReparent
+        case .dissolve: return .organizerDissolve
+        case .promote: return .tabsBranchPromote
+        }
+    }
+
     private func commit(_ edit: BrowserStore.OrganizerEdit, at revision: UInt64) {
-        do { showUndo(try store.editOrganizer(edit, at: revision)) }
-        catch { self.error = error.localizedDescription }
+        let action = Self.usageAction(for: edit)
+        do {
+            let undo = try store.editOrganizer(edit, at: revision)
+            Diagnostics.shared.usage(action, surface: .organizer, outcome: undo != nil ? .done : .cancel)
+            showUndo(undo)
+        } catch {
+            Diagnostics.shared.usage(action, surface: .organizer, outcome: .blocked)
+            self.error = error.localizedDescription
+        }
     }
 
     private func showUndo(_ value: BrowserStore.OrganizerUndo?) {
@@ -593,12 +635,25 @@ private struct TagCatalogSheet: View {
     }
 
     private func apply(_ edit: BrowserStore.OrganizerEdit) {
+        let action: Diagnostics.UsageAction
+        switch edit {
+        case .createTag: action = .organizerTagCreate
+        case .renameTag: action = .organizerTagRename
+        case .deleteTag: action = .organizerTagDelete
+        case .membership: action = .organizerTagMembership
+        case .note: action = .noteSave
+        case .reparent: action = .organizerReparent
+        case .dissolve: action = .organizerDissolve
+        case .promote: action = .tabsBranchPromote
+        }
         do {
             let undo = try store.editOrganizer(edit, at: revision ?? store.organizerRevision)
+            Diagnostics.shared.usage(action, surface: .organizer, outcome: undo != nil ? .done : .cancel)
             onCommit(undo)
             reset()
             if undo != nil { dismiss() }
         } catch {
+            Diagnostics.shared.usage(action, surface: .organizer, outcome: .blocked)
             self.error = error.localizedDescription
         }
     }

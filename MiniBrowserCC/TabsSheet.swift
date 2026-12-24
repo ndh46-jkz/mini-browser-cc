@@ -218,14 +218,17 @@ struct TabsSheet: View {
         // Giữ nguyên guard pending close của BrowserStore.editOrganizer — KHÔNG tự commit tab đang chờ xóa.
         do {
             let undo = try store.editOrganizer(.dissolve(target.id), at: target.revision)
+            Diagnostics.shared.usage(.tabsBranchDissolve, surface: .tabsSheet, outcome: undo != nil ? .done : .cancel)
             showOrganizerUndo(undo)
         } catch {
+            Diagnostics.shared.usage(.tabsBranchDissolve, surface: .tabsSheet, outcome: .blocked)
             organizerError = error.localizedDescription
         }
     }
 
     private func requestClose(_ id: UUID, markChecked: Bool = false, dismissOnClose: Bool = false) {
         guard let live = store.tab(withID: id) else { return }
+        Diagnostics.shared.usage(.tabsClose, surface: .tabsSheet, outcome: .attempted)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
             closeConfirmation = store.requestTabClose(id, checkedURL: markChecked ? live.urlString : nil,
@@ -263,6 +266,7 @@ struct TabsSheet: View {
                     if let session = store.transientSession, !session.isPresented {
                         Button("Quay lại tab đang xem tạm") {
                             if store.resumeTransient(session.id) {
+                                Diagnostics.shared.usage(.tabsResumeTransient, surface: .tabsSheet)
                                 onResumeTransient()
                                 finishPresentation()
                             }
@@ -329,6 +333,9 @@ struct TabsSheet: View {
                     clearOrganizerUndo()
                 }
                 .searchable(text: $searchText, prompt: "Tìm tab…")
+                .onSubmit(of: .search) {
+                    if !searchText.isEmpty { Diagnostics.shared.usage(.tabsSearch, surface: .tabsSheet) }
+                }
                 .onChange(of: searchText) { input in
                     Diagnostics.shared.count(.tabsSearchAction)
                     Diagnostics.shared.configure([.searchActive: input.isEmpty ? 0 : 1])
@@ -340,7 +347,13 @@ struct TabsSheet: View {
                             icon: "arrow.uturn.backward",
                             actionTitle: "Hoàn tác",
                             action: {
-                                do { try store.undoOrganizer(undo) } catch { organizerError = error.localizedDescription }
+                                do {
+                                    try store.undoOrganizer(undo)
+                                    Diagnostics.shared.usage(.organizerUndo, surface: .tabsSheet)
+                                } catch {
+                                    Diagnostics.shared.usage(.organizerUndo, surface: .tabsSheet, outcome: .stale)
+                                    organizerError = error.localizedDescription
+                                }
                                 clearOrganizerUndo()
                             },
                             close: clearOrganizerUndo
@@ -381,6 +394,7 @@ struct TabsSheet: View {
                 .toolbar {
                     ToolbarItem(placement: .navigationBarLeading) {
                         Button("Tab mới") {
+                            Diagnostics.shared.usage(.tabsNewTab, surface: .tabsSheet)
                             store.commitPendingTabCloses()
                             onOpenHome(.newTab)
                             finishPresentation()
@@ -431,6 +445,7 @@ struct TabsSheet: View {
             .onAppear { viewport.filterHeaderVisible = true }
             .onDisappear { viewport.filterHeaderVisible = false }
             .onChange(of: filterSection) { newSection in
+                Diagnostics.shared.usage(.tabsFilter, surface: .tabsSheet)
                 if newSection == .all {
                     selectedChip = ""
                 } else {
@@ -494,10 +509,14 @@ struct TabsSheet: View {
             isChild: isChild || tab.groupRootID != nil, childCount: childCount, isExpanded: isExpanded, canExpand: canExpand,
             select: {
                 store.commitPendingTabCloses()
-                if let live = store.tab(withID: id), store.selectTab(id) { onSelect(live) }
+                if let live = store.tab(withID: id), store.selectTab(id) {
+                    Diagnostics.shared.usage(.tabsSelect, surface: .tabsSheet)
+                    onSelect(live)
+                }
                 finishPresentation()
             },
             toggle: {
+                Diagnostics.shared.usage(.tabsGroupToggle, surface: .tabsSheet)
                 if collapsed.contains(id) { collapsed.remove(id) }
                 else { collapsed.insert(id) }
             },
@@ -513,6 +532,7 @@ struct TabsSheet: View {
             openChild: {
                 store.commitPendingTabCloses()
                 if store.tab(withID: id) != nil {
+                    Diagnostics.shared.usage(.tabsNewChild, surface: .tabsSheet)
                     onOpenHome(.child(id))
                     finishPresentation()
                 }
@@ -675,9 +695,11 @@ private struct TabListRow: View, Equatable {
         }
         .contextMenu {
             Button("Thêm vào nhóm thẻ", systemImage: "folder.badge.plus") {
+                Diagnostics.shared.usage(.tabsTagsOpen, surface: .tabsSheet)
                 chooseGroup()
             }
             Button("Ghi chú thẻ", systemImage: "note.text") {
+                Diagnostics.shared.usage(.tabsNoteOpen, surface: .tabsSheet)
                 editNote()
             }
             if !isHome {
@@ -734,10 +756,21 @@ extension View {
             let complete: (TabBranchClose) -> Void = { choice in
                 if store.confirmTabClose(confirmation, choice: choice) { onClosed(choice) }
             }
-            Button("Cả nhánh (\(confirmation.childIDs.count + 1))", role: .destructive) { complete(.branch) }
-            Button("Đôn tab con") { complete(.promote) }
-            Button("Tách nhóm") { complete(.dissolve) }
-            Button("Hủy", role: .cancel) {}
+            Button("Cả nhánh (\(confirmation.childIDs.count + 1))", role: .destructive) {
+                Diagnostics.shared.usage(.tabsBranchClose, surface: .tabsSheet)
+                complete(.branch)
+            }
+            Button("Đôn tab con") {
+                Diagnostics.shared.usage(.tabsBranchPromote, surface: .tabsSheet)
+                complete(.promote)
+            }
+            Button("Tách nhóm") {
+                Diagnostics.shared.usage(.tabsBranchDissolve, surface: .tabsSheet)
+                complete(.dissolve)
+            }
+            Button("Hủy", role: .cancel) {
+                Diagnostics.shared.usage(.tabsClose, surface: .tabsSheet, outcome: .cancel)
+            }
         } message: { confirmation in
             if confirmation.checkedURL != nil {
                 Text("Tab chính có \(confirmation.childIDs.count) tab phụ. Chỉ tab chính được đánh dấu Đã kiểm tra.")

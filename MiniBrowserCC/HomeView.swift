@@ -175,6 +175,7 @@ struct HomeView: View {
                     LazyVGrid(columns: columns, spacing: 14) {
                         ForEach(store.bookmarks) { item in
                             Button {
+                                Diagnostics.shared.usage(.homeBookmarkOpen, surface: .home)
                                 onNavigate(item.urlString)
                             } label: {
                                 VStack(spacing: 6) {
@@ -248,6 +249,7 @@ struct HomeView: View {
                 // Read-only Basecore Card (chỉ hiện khi đã liên kết thư mục hoặc có bản backup cục bộ)
                 if hasAvailableBasecore {
                 Button {
+                    Diagnostics.shared.usage(.homeBasecoreOpen, surface: .home)
                     onOpenBasecore()
                 } label: {
                     HStack(spacing: 12) {
@@ -318,6 +320,7 @@ struct HomeView: View {
         guard !trimmed.isEmpty else { return }
         let target = URLNormalizer.coerceInputToURL(trimmed, engine: store.searchEngine)
         queryText = ""
+        Diagnostics.shared.usage(.homeNavigate, surface: .home)
         onNavigate(target)
     }
 }

@@ -147,7 +147,8 @@ struct UndoFeedback: View {
         let animation: Animation? = !reduceMotion && store.animatesUndoRowInsertion(id)
             ? .spring(response: 0.24, dampingFraction: 0.85) : nil
         withAnimation(animation) {
-            _ = store.undoLastAction(id: id, on: surface)
+            let applied = store.undoLastAction(id: id, on: surface)
+            Diagnostics.shared.usage(.undoTap, surface: .banner, outcome: applied ? .done : .stale)
         }
     }
 }

@@ -35,6 +35,7 @@ struct MediaListSheet: View {
                             Spacer(minLength: 4)
                             Button {
                                 UIPasteboard.general.string = urlString
+                                Diagnostics.shared.usage(.mediaCopy, surface: .mediaSheet)
                                 onCopy("Đã copy link stream")
                             } label: {
                                 Image(systemName: "doc.on.doc")
@@ -44,6 +45,7 @@ struct MediaListSheet: View {
                             }
                             .buttonStyle(.borderless)
                             Button(role: .destructive) {
+                                Diagnostics.shared.usage(.mediaBlockPattern, surface: .mediaSheet)
                                 onBlockPattern(urlString)
                             } label: {
                                 Image(systemName: "hand.raised.slash")
@@ -71,6 +73,7 @@ struct MediaListSheet: View {
                     Button("Basecore") {
                         dismiss()
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                            Diagnostics.shared.usage(.mediaSendToBasecore, surface: .mediaSheet)
                             onOpenBasecore()
                         }
                     }

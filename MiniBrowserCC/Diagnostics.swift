@@ -65,6 +65,40 @@ final class Diagnostics {
         case start, end, background, foreground, pause, resume, memoryPressure, modeChange, framePaused, frameResumed
     }
 
+    enum UsageSurface: String, CaseIterable {
+        case toolbar, urlMenu, backHistory, tabsSheet, organizer, noteSheet, groupPicker
+        case home, settings, mediaSheet, urlStatus, networkSheet, banner, pip, bookmark
+    }
+
+    enum UsageAction: String, CaseIterable {
+        case back, smartBack, backHistoryOpen, backHistorySelect
+        case urlEditSubmit, urlMenuOpen, urlPasteGo, urlCopyClean
+        case urlBookmarkAdd, urlBookmarkRemove, urlGroupOpen, urlNoteOpen
+        case urlClose, urlCloseChecked, urlStatusOpen, networkSheetOpen
+        case tabsOpen, homeOpen, homeReturn, personalToolsOpen, settingsOpen
+        case tabsSelect, tabsClose, tabsNewTab, tabsNewChild, tabsResumeTransient
+        case tabsSearch, tabsFilter, tabsGroupToggle
+        case tabsNoteOpen, tabsTagsOpen, tabsDetach, tabsBranchDissolve, tabsBranchClose, tabsBranchPromote
+        case organizerOpen, organizerClose, organizerTagCreate, organizerTagRename, organizerTagDelete
+        case organizerTagMembership, organizerReparent, organizerDissolve, organizerUndo
+        case noteSave, noteDelete, noteDiscard
+        case mediaListOpen, mediaCopy, mediaBlockPattern, mediaSendToBasecore, pipTrigger
+        case homeNavigate, homeBookmarkOpen, homeBasecoreOpen
+        case checkedOpenIntercept, checkedNoteSave, checkedDelete, openedToastJump
+        case dataExport, dataImport, checkedExport, bookmarkExport, bookmarkImport, extensionImport, blacklistOpen
+        case transientOpen, transientLeave, undoTap
+    }
+
+    enum UsageOutcome: String, CaseIterable {
+        case done, attempted, cancel, blocked, stale
+    }
+
+    private struct UsageKey: Hashable {
+        let surface: UsageSurface
+        let action: UsageAction
+        let outcome: UsageOutcome
+    }
+
     private enum Priority: Int {
         case ordinary, slow, important
         var limit: Int {
@@ -220,6 +254,8 @@ final class Diagnostics {
         let health: [HealthSample]
         let counters: [HealthField: UInt64]
         let totals: Accounting
+        let usageCounts: [UsageKey: UInt64]
+        let usageTotal: UInt64
 
         var important: Bool { !samples[Priority.important.rawValue].isEmpty || !milestones.isEmpty }
     }
@@ -261,6 +297,10 @@ final class Diagnostics {
     private var health: [HealthSample] = []
     private var counters: [HealthField: UInt64] = [:]
     private var totals = Accounting()
+    private var usageCounts: [UsageKey: UInt64] = [:]
+    private var usageTotal: UInt64 = 0
+    private var usageDroppedBatches: UInt64 = 0
+    private var usageDroppedEvents: UInt64 = 0
     private var pending: [Batch] = []
     private var writerRunning = false
     private var scheduled: DispatchWorkItem?
@@ -384,6 +424,18 @@ final class Diagnostics {
     }
 
     func count(_ event: Event) { record(event, timing: nil, value: nil, unit: "") }
+
+    /// Records a user-initiated action into the batch-aggregated usage map (never subject to TRACE sample quota).
+    /// Closed enums only — no free-text, URL, domain, title, note, tag, search query, or tab identifiers.
+    func usage(_ action: UsageAction, surface: UsageSurface, outcome: UsageOutcome = .done) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard mode == .trace, pausedAt == nil, directory != nil else { return }
+        let key = UsageKey(surface: surface, action: action, outcome: outcome)
+        usageCounts[key, default: 0] &+= 1
+        usageTotal &+= 1
+        scheduleLocked()
+    }
     func quantity(_ event: Event, _ value: UInt64, in operation: Timing? = nil) {
         record(event, timing: operation, value: value, unit: "count")
     }
@@ -523,24 +575,33 @@ final class Diagnostics {
         scheduled = nil
         scheduleID &+= 1
         guard mode != .off, pausedAt == nil, let directory, let header, let launch, let session,
-              !summaries.isEmpty || !health.isEmpty || !milestones.isEmpty || !configChanges.isEmpty || !counters.isEmpty else { return }
+              !summaries.isEmpty || !health.isEmpty || !milestones.isEmpty || !configChanges.isEmpty || !counters.isEmpty || !usageCounts.isEmpty else { return }
         let end = now()
         sequence &+= 1
         let batch = Batch(mode: mode, launch: launch, session: session, sequence: sequence, header: header,
                           startUs: (windowStart - origin) / 1000, endUs: (end - origin) / 1000,
                           configRevision: configRevision, config: config, initialConfig: initialConfig,
                           configDrops: configDrops, milestoneDrops: milestoneDrops, configChanges: configChanges, milestones: milestones,
-                          summaries: summaries, samples: samples, health: health, counters: counters, totals: totals)
+                          summaries: summaries, samples: samples, health: health, counters: counters, totals: totals,
+                          usageCounts: usageCounts, usageTotal: usageTotal)
         if pending.count < pendingLimit {
             pending.append(batch)
         } else if let replaceable = pending.firstIndex(where: { !$0.important }) ?? (batch.important ? 0 : nil) {
             let removed = pending.remove(at: replaceable)
             pendingDrops &+= 1
             pendingLostEvents &+= removed.totals.offered
+            if removed.usageTotal > 0 {
+                usageDroppedBatches &+= 1
+                usageDroppedEvents &+= removed.usageTotal
+            }
             pending.append(batch)
         } else {
             pendingDrops &+= 1
             pendingLostEvents &+= batch.totals.offered
+            if batch.usageTotal > 0 {
+                usageDroppedBatches &+= 1
+                usageDroppedEvents &+= batch.usageTotal
+            }
         }
         queuePeak = max(queuePeak, pending.count)
         windowStart = end
@@ -555,6 +616,8 @@ final class Diagnostics {
         configChanges = []
         milestones = []
         totals = Accounting()
+        usageCounts = [:]
+        usageTotal = 0
         if !writerRunning {
             writerRunning = true
             queue.async { [weak self] in self?.drain(to: directory) }
@@ -575,6 +638,10 @@ final class Diagnostics {
         var storageBackoffUntil: UInt64 = 0
         var storageSkippedBatches = 0
         var storageSkippedEvents: UInt64 = 0
+        var storageSkippedUsageBatches: UInt64 = 0
+        var storageSkippedUsageEvents: UInt64 = 0
+        var traceWriteFailedUsageBatches: UInt64 = 0
+        var traceWriteFailedUsageEvents: UInt64 = 0
         var storageFailures = 0
     }
 
@@ -590,6 +657,8 @@ final class Diagnostics {
             let failures = writerFailures
             let dropped = pendingDrops
             let lostEvents = pendingLostEvents
+            let usageLostBatches = usageDroppedBatches
+            let usageLostEvents = usageDroppedEvents
             let peak = queuePeak
             lock.unlock()
 
@@ -597,6 +666,10 @@ final class Diagnostics {
             if current < writerStats.storageBackoffUntil {
                 writerStats.storageSkippedBatches += 1
                 writerStats.storageSkippedEvents &+= batch.totals.offered
+                if batch.mode == .trace && batch.usageTotal > 0 {
+                    writerStats.storageSkippedUsageBatches &+= 1
+                    writerStats.storageSkippedUsageEvents &+= batch.usageTotal
+                }
                 continue
             }
             let writeStart = DispatchTime.now().uptimeNanoseconds
@@ -613,9 +686,21 @@ final class Diagnostics {
             ] + batch.configChanges + batch.milestones
             let light = Event.allCases.compactMap { event in batch.summaries[event].map { "LIGHT \(event.rawValue) \($0.line)" } }
             let ordered = batch.samples.flatMap { $0 }.sorted { $0.sequence < $1.sequence }
-            let trace = ordered.map { sample in
+            var trace = ordered.map { sample in
                 let value = sample.value.map { " value=\($0) unit=\(sample.unit)" } ?? ""
                 return "TRACE \(sample.event.rawValue) t_us=\(sample.elapsed) op=\(sample.operation)\(value) event_seq=\(sample.sequence)"
+            }
+            let totalLostUsageBatches = usageLostBatches &+ writerStats.storageSkippedUsageBatches &+ writerStats.traceWriteFailedUsageBatches
+            if batch.mode == .trace && (batch.usageTotal > 0 || totalLostUsageBatches > 0) {
+                let usageRows = batch.usageCounts.sorted { lhs, rhs in
+                    if lhs.key.surface.rawValue != rhs.key.surface.rawValue { return lhs.key.surface.rawValue < rhs.key.surface.rawValue }
+                    if lhs.key.action.rawValue != rhs.key.action.rawValue { return lhs.key.action.rawValue < rhs.key.action.rawValue }
+                    return lhs.key.outcome.rawValue < rhs.key.outcome.rawValue
+                }
+                trace.append("USAGE_SUMMARY offered=\(batch.usageTotal) keys=\(usageRows.count) dropped_batches=\(usageLostBatches) dropped_events=\(usageLostEvents) storage_skipped_batches=\(writerStats.storageSkippedUsageBatches) storage_skipped_events=\(writerStats.storageSkippedUsageEvents) write_failed_batches=\(writerStats.traceWriteFailedUsageBatches) write_failed_events=\(writerStats.traceWriteFailedUsageEvents) window_us=\(batch.endUs - batch.startUs) uncertain=\(totalLostUsageBatches > 0 ? 1 : 0)")
+                for (key, count) in usageRows {
+                    trace.append("USAGE surface=\(key.surface.rawValue) action=\(key.action.rawValue) outcome=\(key.outcome.rawValue) count=\(count)")
+                }
             }
             var healthRows = batch.health.map { sample in
                 "HEALTH t_us=\(sample.elapsed)" + HealthField.allCases.compactMap { field in
@@ -639,6 +724,10 @@ final class Diagnostics {
                     if stream == .trace { writerStats.tracePersistedEvents &+= events }
                 } catch {
                     newFailures += 1
+                    if stream == .trace && batch.usageTotal > 0 {
+                        writerStats.traceWriteFailedUsageBatches &+= 1
+                        writerStats.traceWriteFailedUsageEvents &+= batch.usageTotal
+                    }
                     let reason = error as NSError
                     if reason.code == CocoaError.fileWriteOutOfSpace.rawValue && reason.domain == NSCocoaErrorDomain
                         || reason.code == Int(ENOSPC) && reason.domain == NSPOSIXErrorDomain {

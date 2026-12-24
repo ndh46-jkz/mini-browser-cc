@@ -233,11 +233,12 @@ struct ContentView: View {
                     NetworkOverlay(
                         monitor: networkMonitor,
                         controller: webController,
-                        onTap: { showNetworkPopover = true }
+                        onTap: { Diagnostics.shared.usage(.networkSheetOpen, surface: .toolbar); showNetworkPopover = true }
                     )
                 }
                 if showMediaBtn {
                     Button {
+                        Diagnostics.shared.usage(.mediaListOpen, surface: .mediaSheet)
                         showMediaSheet = true
                     } label: {
                         Label("Media (\(webController.detectedMediaURLs.count))", systemImage: "film.stack")
@@ -488,6 +489,7 @@ struct ContentView: View {
             set: { if !$0 { checkedPromptForDialog = nil } }
         ), titleVisibility: .visible, presenting: checkedPromptForDialog) { prompt in
             Button("Xem tạm") {
+                Diagnostics.shared.usage(.transientOpen, surface: .banner)
                 if store.openTransient(prompt) {
                     home = nil
                 } else {
@@ -495,7 +497,10 @@ struct ContentView: View {
                     store.dismissCheckedOpenPrompt(prompt.id)
                 }
             }
-            Button("Hủy", role: .cancel) { store.dismissCheckedOpenPrompt(prompt.id) }
+            Button("Hủy", role: .cancel) {
+                Diagnostics.shared.usage(.checkedOpenIntercept, surface: .banner, outcome: .cancel)
+                store.dismissCheckedOpenPrompt(prompt.id)
+            }
         }
         .onChange(of: store.presentedTab?.isHome) { legacyHome in
             if legacyHome == true, let tab = store.presentedTab, tab.isHome {
@@ -573,6 +578,7 @@ struct ContentView: View {
             if let id = settingsFeedbackID {
                 SettingsSheet(store: store, feedbackID: id, onTriggerPiP: {
                     if let activeID = store.presentedTabID {
+                        Diagnostics.shared.usage(.pipTrigger, surface: .settings)
                         webPool.triggerPiP(for: activeID)
                     }
                 })
@@ -786,6 +792,7 @@ struct ContentView: View {
         let id = UUID()
         tabsFeedbackID = id
         tabsSelection = nil
+        Diagnostics.shared.usage(.tabsOpen, surface: .toolbar)
         store.setFeedbackSurface(.tabs(id))
         showTabs = true
     }
@@ -802,6 +809,7 @@ struct ContentView: View {
     private func handleBackTap() {
         URLTextField.dismissKeyboard()
         if home != nil {
+            Diagnostics.shared.usage(.homeReturn, surface: .toolbar)
             home = nil
             addressText = store.presentedTab?.isHome == false ? currentLiveURL() : ""
             return
@@ -809,6 +817,7 @@ struct ContentView: View {
         guard let tab = store.presentedTab else { return }
         if tab.isHome {
             if tab.isHomeFromHold == true, let prevID = tab.prevTabID {
+                Diagnostics.shared.usage(.smartBack, surface: .toolbar)
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 let holdID = tab.id
                 if store.tab(withID: prevID) != nil {
@@ -816,6 +825,7 @@ struct ContentView: View {
                 }
                 store.closeTransientTab(holdID)
             } else if let parentID = store.smartBackParent(for: tab) {
+                Diagnostics.shared.usage(.smartBack, surface: .toolbar)
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 store.selectTab(parentID)
                 if store.isNewChild(tab.id) && tab.wasAdopted != true { store.closeTransientTab(tab.id) }
@@ -824,8 +834,10 @@ struct ContentView: View {
         }
         guard let view = webPool.mountedWebView(for: tab.id) else { return }
         if view.canGoBack {
+            Diagnostics.shared.usage(.back, surface: .toolbar)
             view.goBack()
         } else if !view.isLoading, let parentID = store.smartBackParent(for: tab) {
+            Diagnostics.shared.usage(.smartBack, surface: .toolbar)
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             let mayClose = tab.wasAdopted != true && webPool.isAtInitialChildItem(for: tab.id)
             store.selectTab(parentID)
@@ -835,6 +847,7 @@ struct ContentView: View {
 
     private func openPersonalTools() {
         guard settingsFeedbackID == nil, tabsFeedbackID == nil else { return }
+        Diagnostics.shared.usage(.personalToolsOpen, surface: .toolbar)
         personalTools.show()
     }
 
@@ -842,6 +855,7 @@ struct ContentView: View {
         guard settingsFeedbackID == nil, tabsFeedbackID == nil, !personalTools.isPresented else { return }
         let id = UUID()
         settingsFeedbackID = id
+        Diagnostics.shared.usage(.settingsOpen, surface: .toolbar)
         store.setFeedbackSurface(.settings(id))
         showSettings = true
     }
@@ -867,6 +881,7 @@ struct ContentView: View {
         let entries = webController.backHistoryItems
         guard !entries.isEmpty else { return }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        Diagnostics.shared.usage(.backHistoryOpen, surface: .backHistory)
         backHistory = BackHistoryPresentation(context: toolbarContext(), entries: entries)
     }
 
@@ -878,7 +893,7 @@ struct ContentView: View {
     @ViewBuilder private var urlActions: some View {
         let context = toolbarContext()
         Button("Dán & mở", systemImage: "doc.on.clipboard") {
-            runURLAction(context) {
+            runURLAction(context, action: .urlPasteGo) {
                 if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
                     navigateActiveTab(to: pasted)
                 }
@@ -887,7 +902,7 @@ struct ContentView: View {
         if !context.isHome, let tabID = context.tabID, let location = context.location {
             if canTriggerToolbarPiP(for: tabID) {
                 Button("Bật PiP", systemImage: "pip.enter") {
-                    runURLAction(context) {
+                    runURLAction(context, action: .pipTrigger) {
                         guard canTriggerToolbarPiP(for: tabID) else {
                             showQuickNotice("PiP hiện không khả dụng cho tab này.")
                             return
@@ -897,17 +912,17 @@ struct ContentView: View {
                 }
             }
             Button("Copy link sạch", systemImage: "link") {
-                runURLAction(context) {
+                runURLAction(context, action: .urlCopyClean) {
                     UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(location)
                     showCopyNotice()
                 }
             }
             if !context.isTemporary {
                 Button("Thêm vào nhóm", systemImage: "folder.badge.plus") {
-                    runURLAction(context) { groupPickerTabID = tabID }
+                    runURLAction(context, action: .urlGroupOpen) { groupPickerTabID = tabID }
                 }
                 Button("Ghi chú thẻ", systemImage: "note.text") {
-                    runURLAction(context) {
+                    runURLAction(context, action: .urlNoteOpen) {
                         guard store.tab(withID: tabID) != nil, !store.pendingDeletedIDs.contains(tabID) else {
                             showStaleToolbarContext()
                             return
@@ -919,7 +934,7 @@ struct ContentView: View {
             let key = URLNormalizer.normalize(location)
             if let bookmark = store.bookmarks.first(where: { URLNormalizer.normalize($0.urlString) == key }) {
                 Button("Xóa dấu trang", systemImage: "star.slash", role: .destructive) {
-                    runURLAction(context) {
+                    runURLAction(context, action: .urlBookmarkRemove) {
                         guard store.bookmarks.contains(where: { $0.id == bookmark.id && $0.urlString == bookmark.urlString }) else {
                             showQuickNotice("Dấu trang đã thay đổi.")
                             return
@@ -930,7 +945,7 @@ struct ContentView: View {
                 }
             } else {
                 Button("Thêm dấu trang", systemImage: "star") {
-                    runURLAction(context) {
+                    runURLAction(context, action: .urlBookmarkAdd) {
                         guard !store.containsBookmark(urlString: location) else { return }
                         let tab = store.presentedTab
                         let title = tab?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -941,7 +956,7 @@ struct ContentView: View {
                 }
             }
             Button("Đóng", systemImage: "xmark.circle", role: .destructive) {
-                runURLAction(context) {
+                runURLAction(context, action: .urlClose, outcome: .attempted) {
                     if context.isTemporary {
                         store.leaveTransient()
                         cleanTransientIfNeeded()
@@ -952,7 +967,7 @@ struct ContentView: View {
             }
             if !context.isTemporary {
                 Button("Đóng & Đã kiểm tra", systemImage: "checkmark.circle", role: .destructive) {
-                    runURLAction(context) {
+                    runURLAction(context, action: .urlCloseChecked, outcome: .attempted) {
                         guard store.tab(withID: tabID)?.normalizedKey == URLNormalizer.normalize(location) else {
                             showStaleToolbarContext()
                             return
@@ -964,11 +979,14 @@ struct ContentView: View {
         }
     }
 
-    private func runURLAction(_ context: ToolbarContext, perform: () -> Void) {
+    private func runURLAction(_ context: ToolbarContext, action: Diagnostics.UsageAction? = nil,
+                              outcome: Diagnostics.UsageOutcome = .done, perform: () -> Void) {
         guard context.permits(toolbarContext(), in: store) else {
+            if let action { Diagnostics.shared.usage(action, surface: .urlMenu, outcome: .stale) }
             showStaleToolbarContext()
             return
         }
+        if let action { Diagnostics.shared.usage(action, surface: .urlMenu, outcome: outcome) }
         perform()
     }
 
@@ -1009,6 +1027,7 @@ struct ContentView: View {
                 Button {
                     guard !activeTabIsHome else { return }
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    Diagnostics.shared.usage(.urlStatusOpen, surface: .toolbar)
                     showURLStatusSheet = true
                 } label: {
                     Circle()
@@ -1037,6 +1056,7 @@ struct ContentView: View {
                         return
                     }
                     addressDraftTabID = nil
+                    Diagnostics.shared.usage(.urlEditSubmit, surface: .toolbar)
                     navigateActiveTab(to: addressText)
                 }
             }
@@ -1068,6 +1088,7 @@ struct ContentView: View {
                     guard !activeTabIsHome, store.presentedTabID == tabID, webController.selectionEpoch == selectionID,
                           !personalTools.isPresented else { return }
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    Diagnostics.shared.usage(.homeOpen, surface: .toolbar)
                     presentHome(.newTab, focusSearch: true)
                 }
             ) {

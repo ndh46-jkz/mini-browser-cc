@@ -1591,6 +1591,122 @@ extension StateRegression {
             isPresented: true, isLoading: false, isBlank: false, rulesReady: true, hasRestoredPage: false
         ) == .skip)
 
+        // EA-P1.2 (1.4.4.2 / 1040404): Usage Analytics (OFF/LIGHT/TRACE, privacy, quota immunity, drop/rotation, no double count, 1500 tabs)
+        let usageOffDir = try organizerDirectory(base, "ea-p12-usage-off")
+        let offDiag = Diagnostics(directory: usageOffDir, batchDelay: 60)
+        offDiag.usage(.urlNoteOpen, surface: .urlMenu)
+        offDiag.usage(.smartBack, surface: .toolbar)
+        let offDone = DispatchSemaphore(value: 0)
+        offDiag.flush { offDone.signal() }
+        offDone.wait()
+        precondition(!FileManager.default.fileExists(atPath: usageOffDir.appendingPathComponent("MiniCC-Trace.txt").path))
+
+        let usageTraceDir = try organizerDirectory(base, "ea-p12-usage-trace")
+        let traceDiag = Diagnostics(directory: usageTraceDir, batchDelay: 60)
+        traceDiag.setMode(.trace, tabCount: 1500)
+        // LIGHT mode must NOT collect or emit usage records.
+        let usageLightDir = try organizerDirectory(base, "ea-p12-usage-light")
+        let lightDiag = Diagnostics(directory: usageLightDir, batchDelay: 60)
+        lightDiag.setMode(.light, tabCount: 1500)
+        lightDiag.usage(.tabsSelect, surface: .tabsSheet)
+        lightDiag.usage(.checkedExport, surface: .settings)
+        lightDiag.count(.tabSelect)
+        let lightDone = DispatchSemaphore(value: 0)
+        lightDiag.flush { lightDone.signal() }
+        lightDone.wait()
+        let lightFile = usageLightDir.appendingPathComponent("MiniCC-Light.txt")
+        precondition(FileManager.default.fileExists(atPath: lightFile.path))
+        let lightText = try String(contentsOf: lightFile, encoding: .utf8)
+        precondition(!lightText.contains("USAGE_SUMMARY") && !lightText.contains("USAGE "))
+        precondition(!FileManager.default.fileExists(atPath: usageLightDir.appendingPathComponent("MiniCC-Trace.txt").path))
+
+        for _ in 0..<400 { traceDiag.count(.tabSelect) }
+        traceDiag.usage(.urlNoteOpen, surface: .urlMenu)
+        traceDiag.usage(.urlNoteOpen, surface: .urlMenu)
+        traceDiag.usage(.urlNoteOpen, surface: .urlMenu, outcome: .stale)
+        traceDiag.usage(.tabsClose, surface: .tabsSheet, outcome: .attempted)
+        traceDiag.usage(.tabsClose, surface: .tabsSheet, outcome: .cancel)
+        traceDiag.usage(.checkedExport, surface: .settings)
+        traceDiag.usage(.smartBack, surface: .toolbar)
+        let traceDone = DispatchSemaphore(value: 0)
+        traceDiag.flush { traceDone.signal() }
+        traceDone.wait()
+        let traceText = try String(contentsOf: usageTraceDir.appendingPathComponent("MiniCC-Trace.txt"), encoding: .utf8)
+        precondition(traceText.contains("SESSION schema=3"))
+        precondition(traceText.contains("USAGE_SUMMARY offered=7 keys=6 dropped_batches=0 dropped_events=0 storage_skipped_batches=0 storage_skipped_events=0 write_failed_batches=0 write_failed_events=0"))
+        precondition(traceText.contains("window_us=") && traceText.contains("uncertain=0") && !traceText.contains("session_us="))
+        precondition(traceText.contains("USAGE surface=urlMenu action=urlNoteOpen outcome=done count=2"))
+        precondition(traceText.contains("USAGE surface=urlMenu action=urlNoteOpen outcome=stale count=1"))
+        precondition(traceText.contains("USAGE surface=tabsSheet action=tabsClose outcome=attempted count=1"))
+        precondition(traceText.contains("USAGE surface=tabsSheet action=tabsClose outcome=cancel count=1"))
+        precondition(traceText.contains("USAGE surface=settings action=checkedExport outcome=done count=1"))
+        precondition(!traceText.contains("action=bookmarkExport"))
+        precondition(traceText.contains("USAGE surface=toolbar action=smartBack outcome=done count=1"))
+        let usageLines = traceText.split(separator: "\n").filter { $0.hasPrefix("USAGE ") }
+        precondition(usageLines.count == 6)
+        for line in usageLines {
+            precondition(!line.contains("http") && !line.contains("://") && !line.contains("example"))
+        }
+
+        // Usage-only batch (no Event samples) must still seal and write SESSION + USAGE_SUMMARY + USAGE.
+        let usageOnlyDir = try organizerDirectory(base, "ea-p12-usage-only")
+        let onlyDiag = Diagnostics(directory: usageOnlyDir, batchDelay: 60)
+        onlyDiag.setMode(.trace, tabCount: 1500)
+        onlyDiag.usage(.organizerTagCreate, surface: .groupPicker, outcome: .done)
+        onlyDiag.usage(.organizerDissolve, surface: .organizer, outcome: .blocked)
+        onlyDiag.usage(.undoTap, surface: .banner, outcome: .done)
+        let onlyDone = DispatchSemaphore(value: 0)
+        onlyDiag.flush { onlyDone.signal() }
+        onlyDone.wait()
+        let onlyText = try String(contentsOf: usageOnlyDir.appendingPathComponent("MiniCC-Trace.txt"), encoding: .utf8)
+        precondition(onlyText.contains("SESSION schema=3"))
+        precondition(onlyText.contains("USAGE_SUMMARY offered=3 keys=3 dropped_batches=0 dropped_events=0"))
+        precondition(onlyText.contains("USAGE surface=groupPicker action=organizerTagCreate outcome=done count=1"))
+        precondition(onlyText.contains("USAGE surface=organizer action=organizerDissolve outcome=blocked count=1"))
+        precondition(onlyText.contains("USAGE surface=banner action=undoTap outcome=done count=1"))
+
+        // Mode switch TRACE -> LIGHT must seal TRACE usage without leaking into LIGHT.
+        let switchDir = try organizerDirectory(base, "ea-p12-usage-switch")
+        let switchDiag = Diagnostics(directory: switchDir, batchDelay: 60)
+        switchDiag.setMode(.trace, tabCount: 1500)
+        switchDiag.usage(.tabsFilter, surface: .tabsSheet)
+        switchDiag.setMode(.light, tabCount: 1500)
+        switchDiag.usage(.tabsSearch, surface: .tabsSheet)
+        let switchDone = DispatchSemaphore(value: 0)
+        switchDiag.flush { switchDone.signal() }
+        switchDone.wait()
+        let switchTrace = try String(contentsOf: switchDir.appendingPathComponent("MiniCC-Trace.txt"), encoding: .utf8)
+        let switchLight = try String(contentsOf: switchDir.appendingPathComponent("MiniCC-Light.txt"), encoding: .utf8)
+        precondition(switchTrace.contains("USAGE surface=tabsSheet action=tabsFilter outcome=done count=1"))
+        precondition(!switchTrace.contains("action=tabsSearch"))
+        precondition(!switchLight.contains("USAGE_SUMMARY") && !switchLight.contains("USAGE "))
+
+        let usageRotDir = try organizerDirectory(base, "ea-p12-usage-rot")
+        let rotDiag = Diagnostics(directory: usageRotDir, batchDelay: 60, fileLimit: 4096)
+        rotDiag.setMode(.trace, tabCount: 1500)
+        var rotDone = DispatchSemaphore(value: 0)
+        for _ in 0..<8 {
+            rotDiag.usage(.dataExport, surface: .settings)
+            rotDiag.usage(.organizerOpen, surface: .settings)
+            rotDiag.flush { rotDone.signal() }
+            rotDone.wait()
+            rotDone = DispatchSemaphore(value: 0)
+        }
+        let rotPrev = usageRotDir.appendingPathComponent("MiniCC-Trace.previous.txt")
+        let rotCurr = try String(contentsOf: usageRotDir.appendingPathComponent("MiniCC-Trace.txt"), encoding: .utf8)
+        precondition(FileManager.default.fileExists(atPath: rotPrev.path))
+        precondition(rotCurr.contains("ROTATION retained_bytes="))
+
+        let perfUsageDiag = Diagnostics(directory: try organizerDirectory(base, "ea-p12-usage-perf"), batchDelay: 60)
+        perfUsageDiag.setMode(.trace, tabCount: 1500)
+        let usageStart = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<1500 { perfUsageDiag.usage(.tabsSelect, surface: .tabsSheet) }
+        let usageMs = Double(DispatchTime.now().uptimeNanoseconds - usageStart) / 1_000_000
+        precondition(usageMs < 500, "Usage aggregation exceeded budget: \(usageMs) ms")
+        let perfDone = DispatchSemaphore(value: 0)
+        perfUsageDiag.flush { perfDone.signal() }
+        perfDone.wait()
+
         print("EA organizer migration, recovery, transaction and metadata regressions passed")
     }
 
