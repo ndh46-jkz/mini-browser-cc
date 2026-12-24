@@ -22,6 +22,7 @@ final class WebViewPool: ObservableObject {
     private var pipHandlers: [UUID: PiPMessageHandler] = [:]
     private var coordinators: [UUID: TabWebCoordinator] = [:]
     private var lruOrder: [UUID] = []
+    private var pendingInitialLoads: [UUID: PendingInitialLoad] = [:]
     private var initialLoads: [UUID: () -> Void] = [:]
     private struct RuleRequest {
         let mode: AdBlockMode
@@ -59,12 +60,78 @@ final class WebViewPool: ObservableObject {
         entries[tabID] != nil
     }
 
+    private func isBlank(_ webView: WKWebView) -> Bool {
+        guard let raw = webView.url?.absoluteString else { return true }
+        return raw.isEmpty || raw == "about:blank"
+    }
+
+    private func isRulesReady(for tabID: UUID, mode: AdBlockMode) -> Bool {
+        ruleRequests[tabID] == nil && (appliedModes[tabID] == mode || failedModes[tabID] == mode)
+    }
+
+    private func runPendingInitialLoad(tabID: UUID,
+                                       wv: WKWebView,
+                                       coord: TabWebCoordinator?,
+                                       store: BrowserStore,
+                                       searchEngine: SearchEngine,
+                                       rulesReady: Bool) {
+        guard entries[tabID] === wv else {
+            pendingInitialLoads.removeValue(forKey: tabID)
+            initialLoads.removeValue(forKey: tabID)
+            return
+        }
+        guard let current = store.tabForRendering(tabID) else {
+            pendingInitialLoads.removeValue(forKey: tabID)
+            initialLoads.removeValue(forKey: tabID)
+            return
+        }
+        let hasRestore = store.hasRestoredPage(for: current.id, url: current.urlString)
+        let pending = pendingInitialLoads[tabID] ?? (
+            hasRestore
+                ? PendingInitialLoad(tabID: tabID, expectedURL: current.urlString, newChild: false, restoreIntent: true)
+                : nil
+        )
+        let decision = InitialLoadPlanner.decide(
+            pending: pending,
+            currentURL: current.urlString,
+            isHome: current.isHome,
+            isPendingDeleted: store.pendingDeletedIDs.contains(tabID),
+            isPresented: store.presentedTabID == current.id,
+            isLoading: wv.isLoading,
+            isBlank: isBlank(wv),
+            rulesReady: rulesReady,
+            hasRestoredPage: hasRestore
+        )
+        switch decision {
+        case .waitForForeground, .waitForRules:
+            if let pending { pendingInitialLoads[tabID] = pending }
+            return
+        case .skip:
+            pendingInitialLoads.removeValue(forKey: tabID)
+            initialLoads.removeValue(forKey: tabID)
+            return
+        case let .load(restoring, markInitialChild):
+            pendingInitialLoads.removeValue(forKey: tabID)
+            initialLoads.removeValue(forKey: tabID)
+            let resolved = URLNormalizer.coerceInputToURL(current.urlString, engine: searchEngine)
+            guard let url = URL(string: resolved) else { return }
+            let request = URLRequest(url: url)
+            let navigation: WKNavigation?
+            if restoring, let coord, store.takeRestoredPage(for: current.id, url: current.urlString) != nil {
+                navigation = coord.load(request, in: wv, restoring: true)
+            } else {
+                navigation = wv.load(request)
+            }
+            if markInitialChild { coord?.initialChildNavigation = navigation }
+        }
+    }
+
     /// BUG-01: Load URL trực tiếp vào đúng WKWebView của tabID (tránh load nhầm vào tab cũ khi đi từ HomeView).
     func loadIfExists(tabID: UUID, urlString: String, explicitTransientNavigation: Bool = false) {
         guard let wv = entries[tabID], let url = URL(string: urlString) else { return }
         touch(tabID)
         // The initial callback reads the current store URL after rules are installed.
-        guard initialLoads[tabID] == nil else { return }
+        guard pendingInitialLoads[tabID] == nil, initialLoads[tabID] == nil else { return }
         coordinators[tabID]?.load(URLRequest(url: url), in: wv, explicitTransientNavigation: explicitTransientNavigation)
     }
 
@@ -106,9 +173,10 @@ final class WebViewPool: ObservableObject {
                 self.failedModes[tabID] = mode
                 Diagnostics.shared.count(.adBlockFailure)
             }
-            if let initial = self.initialLoads.removeValue(forKey: tabID) {
+            if let initial = self.initialLoads[tabID] {
                 initial()
-            } else if complete, self.activePiPTabID != tabID,
+            } else if self.pendingInitialLoads[tabID] == nil,
+                      complete, self.activePiPTabID != tabID,
                       let controller = self.coordinators[tabID]?.selectedController(for: view),
                       !controller.video.snapshot.playing {
                 view.reload()
@@ -157,6 +225,18 @@ final class WebViewPool: ObservableObject {
             controller.attachIfNeeded(webView: existing, tabID: tab.id, mode: adBlockMode)
             updateAdBlock(tabID: tab.id, mode: adBlockMode)
             coordinators[tab.id]?.restoreAfterTermination(existing)
+            if pendingInitialLoads[tab.id] != nil || store.hasRestoredPage(for: tab.id, url: tab.urlString) {
+                let rulesReady = isRulesReady(for: tab.id, mode: adBlockMode)
+                if !rulesReady && initialLoads[tab.id] == nil {
+                    initialLoads[tab.id] = { [weak self, weak existing, weak store] in
+                        guard let self, let existing, let store else { return }
+                        self.runPendingInitialLoad(tabID: tab.id, wv: existing, coord: self.coordinators[tab.id],
+                                                   store: store, searchEngine: searchEngine, rulesReady: true)
+                    }
+                }
+                runPendingInitialLoad(tabID: tab.id, wv: existing, coord: coordinators[tab.id],
+                                      store: store, searchEngine: searchEngine, rulesReady: rulesReady)
+            }
             return existing
         }
 
@@ -243,22 +323,17 @@ final class WebViewPool: ObservableObject {
         controller.attachIfNeeded(webView: wv, tabID: tab.id, mode: adBlockMode)
 
         let newChild = store.consumeNewChild(tab.id)
+        let hasRestore = store.hasRestoredPage(for: tab.id, url: tab.urlString)
+        pendingInitialLoads[tabID] = PendingInitialLoad(
+            tabID: tabID,
+            expectedURL: tab.urlString,
+            newChild: newChild && !hasRestore,
+            restoreIntent: hasRestore
+        )
         initialLoads[tabID] = { [weak self, weak wv, weak coord, weak store] in
-            guard let self, let wv, self.entries[tab.id] === wv, let store,
-                  let current = store.tabForRendering(tab.id), !current.isHome,
-                  !wv.isLoading,
-                  wv.url == nil || wv.url?.absoluteString == "about:blank" else { return }
-            let resolved = URLNormalizer.coerceInputToURL(current.urlString, engine: searchEngine)
-            if let url = URL(string: resolved) {
-                let request = URLRequest(url: url)
-                let navigation: WKNavigation?
-                if let coord, store.takeRestoredPage(for: current.id, url: current.urlString) != nil {
-                    navigation = coord.load(request, in: wv, restoring: true)
-                } else {
-                    navigation = wv.load(request)
-                }
-                if newChild && current.urlString == tab.urlString { coord?.initialChildNavigation = navigation }
-            }
+            guard let self, let wv, let store else { return }
+            self.runPendingInitialLoad(tabID: tabID, wv: wv, coord: coord, store: store,
+                                       searchEngine: searchEngine, rulesReady: true)
         }
         updateAdBlock(tabID: tabID, mode: adBlockMode)
         return wv
@@ -418,6 +493,7 @@ final class WebViewPool: ObservableObject {
         failedModes.removeValue(forKey: tabID)
         if videoFrames.removeValue(forKey: tabID) != nil { videoAvailability.refresh() }
         lastDiagAt.removeValue(forKey: tabID)
+        pendingInitialLoads.removeValue(forKey: tabID)
         initialLoads.removeValue(forKey: tabID)
         pipOwnership.clear(tabID: tabID)
         publishPiPOwner()

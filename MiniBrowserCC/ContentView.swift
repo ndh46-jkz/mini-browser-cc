@@ -86,6 +86,7 @@ struct ContentView: View {
     @State private var blockedPopupURLs: [String] = []
     @State private var popupDismissWorkItem: DispatchWorkItem?
     @State private var groupPickerTabID: UUID?
+    @State private var noteEditorTabID: UUID?
     @State private var quickNotice: (id: UUID, message: String)?
     @State private var quickNoticeWorkItem: DispatchWorkItem?
     @State private var statusToast: (id: UUID, message: String, isSevere: Bool, tabID: UUID?, url: String)?
@@ -531,6 +532,14 @@ struct ContentView: View {
                 }
             }
         }
+        .sheet(isPresented: Binding(
+            get: { noteEditorTabID != nil },
+            set: { if !$0 { noteEditorTabID = nil } }
+        )) {
+            if let tabID = noteEditorTabID, store.tab(withID: tabID) != nil {
+                TabNoteSheet(store: store, tabID: tabID)
+            }
+        }
         .sheet(isPresented: $showTabs, onDismiss: {
             Diagnostics.shared.count(.tabsSheetClose)
             Diagnostics.shared.configure([.tabSheet: 0, .searchActive: 0])
@@ -896,6 +905,15 @@ struct ContentView: View {
             if !context.isTemporary {
                 Button("Thêm vào nhóm", systemImage: "folder.badge.plus") {
                     runURLAction(context) { groupPickerTabID = tabID }
+                }
+                Button("Ghi chú thẻ", systemImage: "note.text") {
+                    runURLAction(context) {
+                        guard store.tab(withID: tabID) != nil, !store.pendingDeletedIDs.contains(tabID) else {
+                            showStaleToolbarContext()
+                            return
+                        }
+                        noteEditorTabID = tabID
+                    }
                 }
             }
             let key = URLNormalizer.normalize(location)

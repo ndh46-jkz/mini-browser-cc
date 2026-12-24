@@ -236,6 +236,42 @@ struct RestoredPageIntent: Equatable {
     func matches(tabID: UUID, url: String) -> Bool { self.tabID == tabID && self.url == url }
 }
 
+struct PendingInitialLoad: Equatable {
+    let tabID: UUID
+    let expectedURL: String
+    let newChild: Bool
+    var restoreIntent: Bool
+}
+
+enum InitialLoadAction: Equatable {
+    case waitForForeground
+    case waitForRules
+    case skip
+    case load(restoring: Bool, markInitialChild: Bool)
+}
+
+enum InitialLoadPlanner {
+    static func decide(
+        pending: PendingInitialLoad?,
+        currentURL: String?,
+        isHome: Bool,
+        isPendingDeleted: Bool,
+        isPresented: Bool,
+        isLoading: Bool,
+        isBlank: Bool,
+        rulesReady: Bool,
+        hasRestoredPage: Bool
+    ) -> InitialLoadAction {
+        guard let pending, !isHome, !isPendingDeleted else { return .skip }
+        guard isBlank, !isLoading else { return .skip }
+        guard rulesReady else { return .waitForRules }
+        if !isPresented { return .waitForForeground }
+        guard let currentURL, !currentURL.isEmpty else { return .skip }
+        let markInitialChild = pending.newChild && !hasRestoredPage && currentURL == pending.expectedURL
+        return .load(restoring: hasRestoredPage, markInitialChild: markInitialChild)
+    }
+}
+
 final class ContentFeedback: ObservableObject {
     @Published fileprivate(set) var surface: FeedbackSurfaceID = .browser
     @Published fileprivate(set) var actionID: UUID?
@@ -1673,6 +1709,11 @@ final class BrowserStore: ObservableObject {
             }
         }
         if let entry = entries.last { showCheckedToast(for: entry) }
+    }
+
+    func hasRestoredPage(for tabID: UUID, url: String) -> Bool {
+        guard let intent = restoredPage else { return false }
+        return intent.matches(tabID: tabID, url: url) && tab(withID: tabID)?.urlString == url
     }
 
     func takeRestoredPage(for tabID: UUID, url: String) -> RestoredPageIntent? {

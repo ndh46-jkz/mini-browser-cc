@@ -1487,6 +1487,110 @@ extension StateRegression {
         precondition(p1Relaunch.tab(withID: p1ChildA.id)?.tagIDs == [keepTagID])
         precondition(p1Relaunch.tab(withID: p1ChildA.id)?.note == "KeepNoteA")
         precondition(p1Relaunch.tab(withID: p1Root.id)?.note == "KeepNoteRoot")
+        // EA-P1.1 v2: URL-bar tab note reuse (create/update/delete/stale/isolation) on parent & child
+        let noteStore = BrowserStore(documents: try organizerDirectory(base, "ea-p11-note"))
+        let noteParent = BrowserTab(urlString: "https://example.test/p11-parent", title: "P11 Parent")
+        let noteChild = BrowserTab(urlString: "https://example.test/p11-child", title: "P11 Child", groupRootID: noteParent.id)
+        noteStore.replaceTabs([noteParent, noteChild])
+        noteStore.selectTab(noteChild.id)
+        let createdChildNote = try noteStore.saveTabNote("Ghi chu con", on: noteChild.id, replacing: nil)
+        precondition(createdChildNote != nil && noteStore.tab(withID: noteChild.id)?.note == "Ghi chu con")
+        precondition(noteStore.tab(withID: noteParent.id)?.note == nil)
+        let createdParentNote = try noteStore.saveTabNote("Ghi chu me", on: noteParent.id, replacing: nil)
+        precondition(createdParentNote != nil && noteStore.tab(withID: noteParent.id)?.note == "Ghi chu me")
+        do {
+            _ = try noteStore.saveTabNote("Xung dot", on: noteChild.id, replacing: nil)
+            preconditionFailure("Expected stale note save rejection")
+        } catch {
+            precondition(noteStore.tab(withID: noteChild.id)?.note == "Ghi chu con")
+        }
+        _ = try noteStore.saveTabNote("Ghi chu con sua", on: noteChild.id, replacing: "Ghi chu con")
+        precondition(noteStore.tab(withID: noteChild.id)?.note == "Ghi chu con sua")
+        _ = try noteStore.saveTabNote("   ", on: noteChild.id, replacing: "Ghi chu con sua")
+        precondition(noteStore.tab(withID: noteChild.id)?.note == nil && noteStore.tab(withID: noteParent.id)?.note == "Ghi chu me")
+
+        // EA-P1.1 v2: UN-01 close-with-Undo restore intent (active checked, active child in branch, background lazy, rapid switch)
+        let unStore = BrowserStore(documents: try organizerDirectory(base, "ea-p11-un01"))
+        let unA = BrowserTab(urlString: "https://example.test/un-a", title: "UN A")
+        let unParent = BrowserTab(urlString: "https://example.test/un-parent", title: "UN Parent")
+        let unChild = BrowserTab(urlString: "https://example.test/un-child", title: "UN Child", groupRootID: unParent.id)
+        let unOther = BrowserTab(urlString: "https://example.test/un-other", title: "UN Other")
+        unStore.replaceTabs([unA, unParent, unChild, unOther])
+        unStore.selectTab(unA.id)
+        let unNow = ProcessInfo.processInfo.systemUptime
+        precondition(unStore.requestTabClose(unA.id, checkedURL: unA.urlString, undoable: true) == nil)
+        let checkedUndoID = unStore.contentFeedback.actionID!
+        unStore.presentUndoFeedback(checkedUndoID, on: .browser, at: unNow)
+        precondition(unStore.checkedEntry(for: unA.urlString) != nil)
+        precondition(unStore.undoLastAction(id: checkedUndoID, on: .browser, at: unNow + 1.0))
+        precondition(unStore.activeTabID == unA.id && unStore.checkedEntry(for: unA.urlString) == nil)
+        precondition(unStore.hasRestoredPage(for: unA.id, url: unA.urlString))
+        precondition(unStore.takeRestoredPage(for: unA.id, url: unA.urlString)?.matches(tabID: unA.id, url: unA.urlString) == true)
+        precondition(!unStore.hasRestoredPage(for: unA.id, url: unA.urlString))
+        precondition(unStore.takeRestoredPage(for: unA.id, url: unA.urlString) == nil)
+
+        unStore.selectTab(unChild.id)
+        let branchReq = unStore.requestTabClose(unParent.id, undoable: true)!
+        precondition(unStore.confirmTabClose(branchReq, choice: .branch))
+        let branchUndoID = unStore.contentFeedback.actionID!
+        unStore.presentUndoFeedback(branchUndoID, on: .browser, at: unNow)
+        precondition(unStore.undoLastAction(id: branchUndoID, on: .browser, at: unNow + 1.0))
+        precondition(unStore.activeTabID == unChild.id && unStore.tab(withID: unChild.id)?.groupRootID == unParent.id)
+        precondition(!unStore.hasRestoredPage(for: unParent.id, url: unParent.urlString))
+        precondition(unStore.takeRestoredPage(for: unChild.id, url: unChild.urlString)?.matches(tabID: unChild.id, url: unChild.urlString) == true)
+
+        unStore.selectTab(unA.id)
+        precondition(unStore.requestTabClose(unOther.id, undoable: true) == nil)
+        let bgUndoID = unStore.contentFeedback.actionID!
+        unStore.presentUndoFeedback(bgUndoID, on: .browser, at: unNow)
+        precondition(unStore.undoLastAction(id: bgUndoID, on: .browser, at: unNow + 1.0))
+        precondition(unStore.activeTabID == unA.id && unStore.tab(withID: unOther.id) != nil)
+        precondition(unStore.takeRestoredPage(for: unOther.id, url: unOther.urlString) == nil)
+
+        unStore.selectTab(unOther.id)
+        precondition(unStore.requestTabClose(unOther.id, undoable: true) == nil)
+        let rapidUndoID = unStore.contentFeedback.actionID!
+        unStore.presentUndoFeedback(rapidUndoID, on: .browser, at: unNow)
+        precondition(unStore.undoLastAction(id: rapidUndoID, on: .browser, at: unNow + 1.0))
+        unStore.selectTab(unA.id)
+        precondition(unStore.hasRestoredPage(for: unOther.id, url: unOther.urlString))
+        precondition(unStore.takeRestoredPage(for: unOther.id, url: unOther.urlString)?.matches(tabID: unOther.id, url: unOther.urlString) == true)
+
+        // EA-P1.1 v2: InitialLoadPlanner lifecycle seam (Smart Back preservation, rule gate, restore isolation, pending close)
+        let freshChildPending = PendingInitialLoad(tabID: unChild.id, expectedURL: unChild.urlString, newChild: true, restoreIntent: false)
+        precondition(InitialLoadPlanner.decide(
+            pending: freshChildPending, currentURL: unChild.urlString, isHome: false, isPendingDeleted: false,
+            isPresented: true, isLoading: false, isBlank: true, rulesReady: true, hasRestoredPage: false
+        ) == .load(restoring: false, markInitialChild: true))
+        precondition(InitialLoadPlanner.decide(
+            pending: freshChildPending, currentURL: unChild.urlString, isHome: false, isPendingDeleted: false,
+            isPresented: false, isLoading: false, isBlank: true, rulesReady: true, hasRestoredPage: false
+        ) == .waitForForeground)
+        precondition(InitialLoadPlanner.decide(
+            pending: freshChildPending, currentURL: unChild.urlString, isHome: false, isPendingDeleted: false,
+            isPresented: true, isLoading: false, isBlank: true, rulesReady: false, hasRestoredPage: false
+        ) == .waitForRules)
+        precondition(InitialLoadPlanner.decide(
+            pending: freshChildPending, currentURL: "https://example.test/changed", isHome: false, isPendingDeleted: false,
+            isPresented: true, isLoading: false, isBlank: true, rulesReady: true, hasRestoredPage: false
+        ) == .load(restoring: false, markInitialChild: false))
+        precondition(InitialLoadPlanner.decide(
+            pending: freshChildPending, currentURL: unChild.urlString, isHome: false, isPendingDeleted: false,
+            isPresented: true, isLoading: false, isBlank: true, rulesReady: true, hasRestoredPage: true
+        ) == .load(restoring: true, markInitialChild: false))
+        precondition(InitialLoadPlanner.decide(
+            pending: nil, currentURL: unA.urlString, isHome: false, isPendingDeleted: false,
+            isPresented: true, isLoading: false, isBlank: true, rulesReady: true, hasRestoredPage: false
+        ) == .skip)
+        precondition(InitialLoadPlanner.decide(
+            pending: freshChildPending, currentURL: unChild.urlString, isHome: false, isPendingDeleted: true,
+            isPresented: true, isLoading: false, isBlank: true, rulesReady: true, hasRestoredPage: false
+        ) == .skip)
+        precondition(InitialLoadPlanner.decide(
+            pending: freshChildPending, currentURL: unChild.urlString, isHome: false, isPendingDeleted: false,
+            isPresented: true, isLoading: false, isBlank: false, rulesReady: true, hasRestoredPage: false
+        ) == .skip)
+
         print("EA organizer migration, recovery, transaction and metadata regressions passed")
     }
 
