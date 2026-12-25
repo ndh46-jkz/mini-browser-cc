@@ -1591,6 +1591,180 @@ extension StateRegression {
             isPresented: true, isLoading: false, isBlank: false, rulesReady: true, hasRestoredPage: false
         ) == .skip)
 
+        // EA-DND v2 (1.4.4.6 / 1040408): Pure OrganizerDragPlanner + session/token/lifecycle decisions
+        // AND BrowserStore.editOrganizer(.reparent) contract (non-throwing preconditions, staged pending close).
+        let dndDir = try organizerDirectory(base, "ea-dnd-v2")
+        let dndStore = BrowserStore(documents: dndDir)
+        let dndRootA = BrowserTab(urlString: "https://example.test/root-a", title: "Root A")
+        let dndRootB = BrowserTab(urlString: "https://example.test/root-b", title: "Root B")
+        let dndChildA = BrowserTab(urlString: "https://example.test/child-a", title: "Child A", groupRootID: dndRootA.id)
+        let dndSolo1 = BrowserTab(urlString: "https://example.test/solo-1", title: "Solo 1")
+        let dndSolo2 = BrowserTab(urlString: "https://example.test/solo-2", title: "Solo 2")
+        let dndHidden = BrowserTab(urlString: "https://example.test/hidden", title: "Hidden")
+        dndStore.replaceTabs([dndRootA, dndRootB, dndChildA, dndSolo1, dndSolo2, dndHidden])
+        let dndOriginalIDs = dndStore.tabs.map(\.id)
+        let dndOriginalURLs = dndStore.tabs.map(\.urlString)
+        _ = try dndStore.editOrganizer(.createTag("DNDTag"), at: dndStore.organizerRevision)
+        let dndTagID = dndStore.tagCatalog[0].id
+        _ = try dndStore.editOrganizer(.membership([dndSolo1.id, dndChildA.id], add: [dndTagID], remove: []), at: dndStore.organizerRevision)
+        _ = try dndStore.editOrganizer(.note(dndSolo1.id, "KeepDNDNote"), at: dndStore.organizerRevision)
+
+        // 1) Pure planner: startTargets (selected ∩ visibleIDs vs unselected)
+        let visibleSet: Set<UUID> = [dndRootA.id, dndRootB.id, dndChildA.id, dndSolo1.id, dndSolo2.id]
+        precondition(OrganizerDragPlanner.startTargets(
+            draggedID: dndSolo1.id,
+            selected: [dndSolo1.id, dndSolo2.id, dndHidden.id],
+            visibleIDs: visibleSet
+        ) == [dndSolo1.id, dndSolo2.id])
+        precondition(OrganizerDragPlanner.startTargets(
+            draggedID: dndSolo1.id,
+            selected: [dndSolo2.id, dndHidden.id],
+            visibleIDs: visibleSet
+        ) == [dndSolo1.id])
+
+        // 2) Pure planner: makeSession + O(1) canAcceptHover + evaluate
+        let soloSession = OrganizerDragPlanner.makeSession(
+            draggedID: dndSolo1.id,
+            selected: [dndSolo1.id],
+            visibleIDs: visibleSet,
+            store: dndStore
+        )
+        precondition(soloSession.isSourceEligible)
+        precondition(soloSession.canAcceptHover(destination: .root(dndRootB.id), currentRevision: dndStore.organizerRevision, recoveryRequired: false, hasPendingClose: false, isRootTab: { dndStore.tab(withID: $0)?.groupRootID == nil }))
+        precondition(!soloSession.canAcceptHover(destination: .root(dndSolo1.id), currentRevision: dndStore.organizerRevision, recoveryRequired: false, hasPendingClose: false, isRootTab: { dndStore.tab(withID: $0)?.groupRootID == nil }))
+        precondition(!soloSession.canAcceptHover(destination: .root(dndChildA.id), currentRevision: dndStore.organizerRevision, recoveryRequired: false, hasPendingClose: false, isRootTab: { dndStore.tab(withID: $0)?.groupRootID == nil }))
+        precondition(!soloSession.canAcceptHover(destination: .detach, currentRevision: dndStore.organizerRevision, recoveryRequired: false, hasPendingClose: false, isRootTab: { dndStore.tab(withID: $0)?.groupRootID == nil })) // already standalone
+        precondition(!soloSession.canAcceptHover(destination: .root(dndRootB.id), currentRevision: dndStore.organizerRevision + 1, recoveryRequired: false, hasPendingClose: false, isRootTab: { dndStore.tab(withID: $0)?.groupRootID == nil }))
+        precondition(!soloSession.canAcceptHover(destination: .root(dndRootB.id), currentRevision: dndStore.organizerRevision, recoveryRequired: true, hasPendingClose: false, isRootTab: { dndStore.tab(withID: $0)?.groupRootID == nil }))
+        precondition(!soloSession.canAcceptHover(destination: .root(dndRootB.id), currentRevision: dndStore.organizerRevision, recoveryRequired: false, hasPendingClose: true, isRootTab: { dndStore.tab(withID: $0)?.groupRootID == nil }))
+
+        // Mixed root-with-children + solo => ineligible all-or-nothing
+        let mixedSession = OrganizerDragPlanner.makeSession(
+            draggedID: dndSolo1.id,
+            selected: [dndSolo1.id, dndRootA.id],
+            visibleIDs: visibleSet,
+            store: dndStore
+        )
+        precondition(!mixedSession.isSourceEligible)
+        precondition(!mixedSession.canAcceptHover(destination: .root(dndRootB.id), currentRevision: dndStore.organizerRevision, recoveryRequired: false, hasPendingClose: false, isRootTab: { dndStore.tab(withID: $0)?.groupRootID == nil }))
+        if case .blocked = OrganizerDragPlanner.evaluate(session: mixedSession, destination: .root(dndRootB.id), store: dndStore, currentVisibleIDs: visibleSet) {} else {
+            preconditionFailure("Mixed root+solo session must be blocked")
+        }
+
+        // Token binding & session-end cancellation safety
+        let newerSession = OrganizerDragPlanner.makeSession(draggedID: dndSolo2.id, selected: [dndSolo2.id], visibleIDs: visibleSet, store: dndStore)
+        precondition(OrganizerDragPlanner.verifyDropToken(payloadData: soloSession.tokenData, capturedSession: soloSession, currentSession: soloSession))
+        precondition(!OrganizerDragPlanner.verifyDropToken(payloadData: Data("wrong".utf8), capturedSession: soloSession, currentSession: soloSession))
+        precondition(!OrganizerDragPlanner.verifyDropToken(payloadData: nil, capturedSession: soloSession, currentSession: soloSession))
+        precondition(!OrganizerDragPlanner.verifyDropToken(payloadData: soloSession.tokenData, capturedSession: soloSession, currentSession: newerSession))
+        precondition(!OrganizerDragPlanner.verifyDropToken(payloadData: soloSession.tokenData, capturedSession: soloSession, currentSession: nil))
+        var committedSession = soloSession
+        committedSession.committed = true
+        precondition(!OrganizerDragPlanner.verifyDropToken(payloadData: committedSession.tokenData, capturedSession: committedSession, currentSession: committedSession))
+        if case .blocked = OrganizerDragPlanner.evaluate(session: committedSession, destination: .root(dndRootB.id), store: dndStore, currentVisibleIDs: visibleSet) {} else {
+            preconditionFailure("Already committed session must be blocked")
+        }
+        precondition(OrganizerDragPlanner.shouldClearOnSessionEnd(endedToken: soloSession.token, isCanceledOrForbidden: true, currentSession: soloSession, inFlightDropToken: nil))
+        precondition(!OrganizerDragPlanner.shouldClearOnSessionEnd(endedToken: soloSession.token, isCanceledOrForbidden: true, currentSession: newerSession, inFlightDropToken: nil))
+        precondition(!OrganizerDragPlanner.shouldClearOnSessionEnd(endedToken: soloSession.token, isCanceledOrForbidden: false, currentSession: soloSession, inFlightDropToken: soloSession.token))
+        precondition(OrganizerDragPlanner.shouldClearOnSessionEnd(endedToken: soloSession.token, isCanceledOrForbidden: false, currentSession: soloSession, inFlightDropToken: nil))
+
+        // Filter change invalidates pending drop visibility
+        let reducedVisible: Set<UUID> = [dndRootA.id, dndRootB.id]
+        if case .blocked = OrganizerDragPlanner.evaluate(session: soloSession, destination: .root(dndRootB.id), store: dndStore, currentVisibleIDs: reducedVisible) {} else {
+            preconditionFailure("Hidden target after filter change must be blocked")
+        }
+
+        // 3) No-op reparent/detach (compute throwing calls OUTSIDE precondition autoclosure)
+        let revBeforeNoOp = dndStore.organizerRevision
+        let noOpSameParent = try dndStore.editOrganizer(.reparent([dndChildA.id], to: dndRootA.id), at: revBeforeNoOp)
+        let noOpAlreadyRoot = try dndStore.editOrganizer(.reparent([dndSolo1.id], to: nil), at: revBeforeNoOp)
+        precondition(noOpSameParent == nil)
+        precondition(noOpAlreadyRoot == nil)
+        precondition(dndStore.organizerRevision == revBeforeNoOp)
+
+        // 4) Invalid store transactions: self, third tier, root-with-children, mixed all-or-nothing
+        for badEdit in [
+            BrowserStore.OrganizerEdit.reparent([dndRootB.id], to: dndRootB.id),
+            .reparent([dndSolo1.id], to: dndChildA.id),
+            .reparent([dndRootA.id], to: dndRootB.id),
+            .reparent([dndSolo1.id, dndRootA.id], to: dndRootB.id)
+        ] {
+            var threwGraph = false
+            do {
+                _ = try dndStore.editOrganizer(badEdit, at: dndStore.organizerRevision)
+            } catch BrowserStore.OrganizerError.graph {
+                threwGraph = true
+            }
+            precondition(threwGraph)
+        }
+        precondition(dndStore.tab(withID: dndSolo1.id)?.groupRootID == nil)
+
+        // 5) Valid single reparent + Undo restores Smart Back flags, tag, note, order
+        let singleUndo = try dndStore.editOrganizer(.reparent([dndSolo1.id], to: dndRootB.id), at: dndStore.organizerRevision)
+        precondition(singleUndo != nil)
+        precondition(dndStore.tab(withID: dndSolo1.id)?.groupRootID == dndRootB.id)
+        precondition(dndStore.tab(withID: dndSolo1.id)?.wasAdopted == true)
+        precondition(dndStore.tab(withID: dndSolo1.id)?.tagIDs == [dndTagID])
+        precondition(dndStore.tab(withID: dndSolo1.id)?.note == "KeepDNDNote")
+        precondition(dndStore.tabs.map(\.id) == dndOriginalIDs)
+        precondition(dndStore.tabs.map(\.urlString) == dndOriginalURLs)
+        try dndStore.undoOrganizer(singleUndo!)
+        precondition(dndStore.tab(withID: dndSolo1.id)?.groupRootID == nil)
+        precondition(dndStore.tab(withID: dndSolo1.id)?.wasAdopted == nil)
+
+        // 6) Stale revision rejected (simulating change while confirmation dialog is open)
+        let staleDndRev = dndStore.organizerRevision
+        _ = try dndStore.editOrganizer(.note(dndSolo2.id, "Bump"), at: dndStore.organizerRevision)
+        var staleThrew = false
+        do {
+            _ = try dndStore.editOrganizer(.reparent([dndSolo1.id, dndSolo2.id], to: dndRootB.id), at: staleDndRev)
+        } catch BrowserStore.OrganizerError.stale {
+            staleThrew = true
+        }
+        precondition(staleThrew)
+        precondition(dndStore.tab(withID: dndSolo1.id)?.groupRootID == nil)
+
+        // 7) Valid multi-tab reparent -> detach -> Undo -> staged pending close blocks reparent safely
+        let batchUndo = try dndStore.editOrganizer(.reparent([dndSolo1.id, dndSolo2.id], to: dndRootB.id), at: dndStore.organizerRevision)
+        precondition(batchUndo != nil)
+        let detachUndo = try dndStore.editOrganizer(.reparent([dndSolo1.id, dndSolo2.id], to: nil), at: dndStore.organizerRevision)
+        precondition(detachUndo != nil)
+        precondition(dndStore.tab(withID: dndSolo1.id)?.groupRootID == nil)
+        precondition(dndStore.tab(withID: dndSolo2.id)?.groupRootID == nil)
+        precondition(dndStore.tab(withID: dndSolo1.id)?.tagIDs == [dndTagID])
+        precondition(dndStore.tab(withID: dndSolo1.id)?.note == "KeepDNDNote")
+        try dndStore.undoOrganizer(detachUndo!)
+        precondition(dndStore.tab(withID: dndSolo1.id)?.groupRootID == dndRootB.id)
+        precondition(dndStore.tab(withID: dndSolo2.id)?.groupRootID == dndRootB.id)
+
+        // Staged pending tab close MUST use staged: true, undoPendingTabClose(), and keep all tabs intact
+        let tabsBeforePending = dndStore.tabs
+        _ = dndStore.requestTabClose(dndChildA.id, staged: true, undoable: true)
+        precondition(dndStore.pendingDeletedIDs.contains(dndChildA.id))
+        var pendingThrew = false
+        do {
+            _ = try dndStore.editOrganizer(.reparent([dndSolo1.id], to: dndRootA.id), at: dndStore.organizerRevision)
+        } catch BrowserStore.OrganizerError.pending {
+            pendingThrew = true
+        }
+        precondition(pendingThrew)
+        precondition(dndStore.pendingDeletedIDs.contains(dndChildA.id))
+        precondition(dndStore.tabs == tabsBeforePending)
+        dndStore.undoPendingTabClose()
+        precondition(dndStore.pendingDeletedIDs.isEmpty)
+        precondition(dndStore.tabs == tabsBeforePending)
+
+        // 8) Persistence roundtrip preserves exact reparented graph, IDs, order, tags, notes, URLs
+        dndStore.flushSaveState()
+        let dndReopened = BrowserStore(documents: dndDir)
+        precondition(dndReopened.tabs.map(\.id) == dndOriginalIDs)
+        precondition(dndReopened.tabs.map(\.urlString) == dndOriginalURLs)
+        precondition(dndReopened.tab(withID: dndSolo1.id)?.groupRootID == dndRootB.id)
+        precondition(dndReopened.tab(withID: dndSolo2.id)?.groupRootID == dndRootB.id)
+        precondition(dndReopened.tab(withID: dndSolo1.id)?.tagIDs == [dndTagID])
+        precondition(dndReopened.tab(withID: dndSolo1.id)?.note == "KeepDNDNote")
+
         // EA-BM v2 (1.4.4.5 / 1040407): Home bookmark folder tree — exact state filename, visible-order reparent,
         // bounded ranks (nil/explicit/Int.max/Int.min), scoped tolerant decode with verified backup-before-repair,
         // path disambiguation, cycle/self/stale rejection, flush/reopen, and 1500-tab scale sanity.
