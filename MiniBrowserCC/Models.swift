@@ -3892,3 +3892,219 @@ extension BrowserStore {
         return try editOrganizer(.note(id, draft), at: organizerRevision)
     }
 }
+
+// MARK: - EA-DND Pure Drag-and-Drop Planner (no UIKit, no store mutations)
+
+enum OrganizerDragDestination: Equatable {
+    case root(UUID)
+    case detach
+}
+
+struct OrganizerFilterContext: Equatable {
+    let query: String
+    let tag: UUID?
+    let domain: String
+}
+
+struct OrganizerDragSession: Equatable {
+    let token: UUID
+    let targets: Set<UUID>
+    let revision: UInt64
+    let filterContext: OrganizerFilterContext
+    let isSourceEligible: Bool
+    /// .some(nil) = all targets are standalone; .some(root) = all share `root`; nil = mixed parents or ineligible.
+    let commonParentID: UUID??
+    var committed: Bool = false
+
+    static let dropTypeIdentifier = "local.minibrowser.cc.organizer-drag-token"
+
+    var tokenData: Data { Data(token.uuidString.utf8) }
+
+    /// O(1) hover eligibility check using immutable precomputed session facts (zero loops over targets).
+    func canAcceptHover(
+        destination: OrganizerDragDestination,
+        currentRevision: UInt64,
+        currentFilterContext: OrganizerFilterContext,
+        recoveryRequired: Bool,
+        hasPendingClose: Bool,
+        isRootTab: (UUID) -> Bool
+    ) -> Bool {
+        guard !committed, isSourceEligible, !recoveryRequired, !hasPendingClose,
+              currentRevision == revision,
+              currentFilterContext == filterContext else { return false }
+        switch destination {
+        case .root(let rootID):
+            guard !targets.contains(rootID), isRootTab(rootID) else { return false }
+            if case .some(.some(let existingParent)) = commonParentID, existingParent == rootID {
+                return false
+            }
+            return true
+        case .detach:
+            if case .some(.none) = commonParentID { return false }
+            return true
+        }
+    }
+}
+
+enum OrganizerDragDecision: Equatable {
+    case valid(targets: Set<UUID>, destination: OrganizerDragDestination)
+    case noOp
+    case blocked(String)
+}
+
+enum OrganizerDragPlanner {
+    static func startTargets(
+        draggedID: UUID,
+        selected: Set<UUID>,
+        visibleIDs: Set<UUID>
+    ) -> Set<UUID> {
+        let visibleSelection = selected.intersection(visibleIDs)
+        if visibleSelection.contains(draggedID) {
+            return visibleSelection
+        }
+        return [draggedID]
+    }
+
+    /// Exact check requiring an actual existing, non-pending-deleted root tab (never `nil == nil`).
+    static func isExistingRoot(_ id: UUID, in store: BrowserStore) -> Bool {
+        guard let tab = store.tab(withID: id), !store.pendingDeletedIDs.contains(id) else { return false }
+        return tab.groupRootID == nil
+    }
+
+    static func makeSession(
+        token: UUID = UUID(),
+        draggedID: UUID,
+        selected: Set<UUID>,
+        visibleIDs: Set<UUID>,
+        filterContext: OrganizerFilterContext,
+        store: BrowserStore
+    ) -> OrganizerDragSession {
+        let sourceVisible = visibleIDs.contains(draggedID)
+        let targets = sourceVisible ? startTargets(draggedID: draggedID, selected: selected, visibleIDs: visibleIDs) : []
+        var eligible = sourceVisible && !targets.isEmpty && !store.recoveryRequired && store.pendingDeletedIDs.isEmpty
+        var firstParent: UUID?? = nil
+        var mixed = false
+        if eligible {
+            for id in targets {
+                guard let tab = store.tab(withID: id), !store.pendingDeletedIDs.contains(id),
+                      !store.hasChildren(id) else {
+                    eligible = false
+                    break
+                }
+                if firstParent == nil {
+                    firstParent = .some(tab.groupRootID)
+                } else if case .some(let p) = firstParent, p != tab.groupRootID {
+                    mixed = true
+                }
+            }
+        }
+        return OrganizerDragSession(
+            token: token,
+            targets: targets,
+            revision: store.organizerRevision,
+            filterContext: filterContext,
+            isSourceEligible: eligible,
+            commonParentID: (eligible && !mixed) ? firstParent : nil
+        )
+    }
+
+    /// Exact byte-for-byte UTF-8 token binding against both the captured drop session and current live session.
+    static func verifyDropToken(
+        payloadData: Data?,
+        capturedSession: OrganizerDragSession,
+        currentSession: OrganizerDragSession?
+    ) -> Bool {
+        guard let payloadData,
+              let current = currentSession,
+              !current.committed,
+              !capturedSession.committed,
+              current.token == capturedSession.token,
+              payloadData == capturedSession.tokenData else {
+            return false
+        }
+        return true
+    }
+
+    /// Decides whether a UIKit session-end callback should clear `currentSession` without wiping a newer session
+    /// or prematurely clearing a session whose async token verification is currently in flight.
+    static func shouldClearOnSessionEnd(
+        endedToken: UUID,
+        isCanceledOrForbidden: Bool,
+        currentSession: OrganizerDragSession?,
+        inFlightDropToken: UUID?
+    ) -> Bool {
+        guard let current = currentSession, current.token == endedToken else { return false }
+        if !isCanceledOrForbidden && inFlightDropToken == endedToken {
+            return false
+        }
+        return true
+    }
+
+    static func evaluate(
+        session: OrganizerDragSession,
+        destination: OrganizerDragDestination,
+        store: BrowserStore,
+        currentVisibleIDs: Set<UUID>,
+        currentFilterContext: OrganizerFilterContext
+    ) -> OrganizerDragDecision {
+        guard !session.committed else {
+            return .blocked("Thao tác kéo thả này đã được xử lý.")
+        }
+        guard !store.recoveryRequired else {
+            return .blocked("Cần khôi phục dữ liệu trước khi chỉnh sửa.")
+        }
+        guard store.pendingDeletedIDs.isEmpty else {
+            return .blocked("Đang chờ hoàn tất đóng tab. Hãy thử lại sau.")
+        }
+        guard session.revision == store.organizerRevision else {
+            return .blocked("Danh sách tab đã thay đổi. Vui lòng kéo lại.")
+        }
+        guard session.filterContext == currentFilterContext else {
+            return .blocked("Bộ lọc đã thay đổi. Vui lòng kéo lại.")
+        }
+        guard !session.targets.isEmpty else {
+            return .blocked("Không có tab nào được chọn.")
+        }
+        guard session.targets.isSubset(of: currentVisibleIDs) else {
+            return .blocked("Bộ lọc hoặc danh sách hiển thị đã thay đổi. Vui lòng kéo lại.")
+        }
+
+        var targetTabs: [BrowserTab] = []
+        targetTabs.reserveCapacity(session.targets.count)
+        for id in session.targets {
+            guard let tab = store.tab(withID: id), !store.pendingDeletedIDs.contains(id) else {
+                return .blocked("Một hoặc nhiều tab đã đóng hoặc không còn khả dụng.")
+            }
+            if store.hasChildren(id) {
+                return .blocked("Hãy tách nhóm của tab chính trước khi di chuyển.")
+            }
+            targetTabs.append(tab)
+        }
+
+        switch destination {
+        case .root(let rootID):
+            guard currentVisibleIDs.contains(rootID) else {
+                return .blocked("Tab chính đích không còn hiển thị trong bộ lọc hiện tại.")
+            }
+            guard let rootTab = store.tab(withID: rootID), !store.pendingDeletedIDs.contains(rootID) else {
+                return .blocked("Tab chính đích không còn khả dụng.")
+            }
+            guard rootTab.groupRootID == nil else {
+                return .blocked("Không thể gắn tab phụ vào một tab phụ khác (không tạo tầng ba).")
+            }
+            guard !session.targets.contains(rootID) else {
+                return .blocked("Không thể gắn tab vào chính nó hoặc vào tập đang kéo.")
+            }
+            if targetTabs.allSatisfy({ $0.groupRootID == rootID }) {
+                return .noOp
+            }
+            return .valid(targets: session.targets, destination: .root(rootID))
+
+        case .detach:
+            if targetTabs.allSatisfy({ $0.groupRootID == nil }) {
+                return .noOp
+            }
+            return .valid(targets: session.targets, destination: .detach)
+        }
+    }
+}

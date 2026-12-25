@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct TabFilterOptionsSheet: View {
     let title: String
@@ -198,6 +199,177 @@ struct TabMembershipSheet: View {
     }
 }
 
+
+private struct OrganizerDragHandle: UIViewRepresentable {
+    let tabID: UUID
+    let onBeginDrag: (UUID) -> OrganizerDragSession
+    let onSessionEnd: (UUID, UIDropOperation) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(tabID: tabID, onBeginDrag: onBeginDrag, onSessionEnd: onSessionEnd)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: CGRect(x: 0, y: 0, width: 44, height: 44))
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = true
+        view.isAccessibilityElement = true
+        view.accessibilityLabel = "Kéo thả tab"
+        view.accessibilityHint = "Kéo để gắn vào tab chính hoặc vùng tách khỏi tab chính"
+
+        let iconView = UIImageView(image: UIImage(systemName: "line.3.horizontal"))
+        iconView.tintColor = .secondaryLabel
+        iconView.contentMode = .scaleAspectFit
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(iconView)
+        NSLayoutConstraint.activate([
+            iconView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 20),
+            iconView.heightAnchor.constraint(equalToConstant: 20),
+        ])
+
+        let interaction = UIDragInteraction(delegate: context.coordinator)
+        interaction.isEnabled = true
+        view.addInteraction(interaction)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.tabID = tabID
+        context.coordinator.onBeginDrag = onBeginDrag
+        context.coordinator.onSessionEnd = onSessionEnd
+    }
+
+    final class Coordinator: NSObject, UIDragInteractionDelegate {
+        var tabID: UUID
+        var onBeginDrag: (UUID) -> OrganizerDragSession
+        var onSessionEnd: (UUID, UIDropOperation) -> Void
+        private var lastSession: OrganizerDragSession?
+
+        init(
+            tabID: UUID,
+            onBeginDrag: @escaping (UUID) -> OrganizerDragSession,
+            onSessionEnd: @escaping (UUID, UIDropOperation) -> Void
+        ) {
+            self.tabID = tabID
+            self.onBeginDrag = onBeginDrag
+            self.onSessionEnd = onSessionEnd
+        }
+
+        func dragInteraction(_ interaction: UIDragInteraction, itemsForBeginning session: UIDragSession) -> [UIDragItem] {
+            let dragSession = onBeginDrag(tabID)
+            lastSession = dragSession
+            session.localContext = dragSession.token
+
+            let provider = NSItemProvider()
+            let tokenData = dragSession.tokenData
+            provider.registerDataRepresentation(
+                forTypeIdentifier: OrganizerDragSession.dropTypeIdentifier,
+                visibility: .ownProcess
+            ) { completion in
+                completion(tokenData, nil)
+                return nil
+            }
+            let item = UIDragItem(itemProvider: provider)
+            item.localObject = dragSession
+            return [item]
+        }
+
+        func dragInteraction(_ interaction: UIDragInteraction, previewForLifting item: UIDragItem, session: UIDragSession) -> UITargetedDragPreview? {
+            guard let view = interaction.view else { return nil }
+            let count = (item.localObject as? OrganizerDragSession)?.targets.count ?? lastSession?.targets.count ?? 1
+
+            let pill = UIView()
+            pill.backgroundColor = .secondarySystemBackground
+            pill.layer.cornerRadius = 16
+            pill.layer.masksToBounds = true
+            pill.layer.borderWidth = 1
+            pill.layer.borderColor = UIColor.separator.cgColor
+
+            let stack = UIStackView()
+            stack.axis = .horizontal
+            stack.spacing = 6
+            stack.alignment = .center
+            stack.translatesAutoresizingMaskIntoConstraints = false
+
+            let icon = UIImageView(image: UIImage(systemName: "square.stack"))
+            icon.tintColor = .label
+            icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+
+            let label = UILabel()
+            label.font = .systemFont(ofSize: 14, weight: .semibold)
+            label.textColor = .label
+            label.text = count == 1 ? "Di chuyển 1 tab" : "Di chuyển \(count) tab"
+
+            stack.addArrangedSubview(icon)
+            stack.addArrangedSubview(label)
+            pill.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 12),
+                stack.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -12),
+                stack.topAnchor.constraint(equalTo: pill.topAnchor, constant: 8),
+                stack.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -8),
+            ])
+            let size = pill.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+            pill.frame = CGRect(origin: .zero, size: size)
+
+            let params = UIPreviewParameters()
+            params.backgroundColor = .clear
+            let center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+            let target = UIPreviewTarget(container: view, center: center)
+            return UITargetedDragPreview(view: pill, parameters: params, target: target)
+        }
+
+        func dragInteraction(_ interaction: UIDragInteraction, session: UIDragSession, didEndWith operation: UIDropOperation) {
+            guard let endedToken = (session.localContext as? UUID) ?? lastSession?.token else { return }
+            lastSession = nil
+            onSessionEnd(endedToken, operation)
+        }
+    }
+}
+
+private struct OrganizerDropDelegate: DropDelegate {
+    let destination: OrganizerDragDestination
+    let isActiveDrag: () -> Bool
+    let canAcceptHover: () -> Bool
+    let onHoverChange: (OrganizerDragDestination?) -> Void
+    let onPerformDrop: (OrganizerDragDestination, DropInfo) -> Bool
+
+    func validateDrop(info: DropInfo) -> Bool {
+        isActiveDrag() && info.hasItemsConforming(to: [OrganizerDragSession.dropTypeIdentifier])
+    }
+
+    func dropEntered(info: DropInfo) {
+        if validateDrop(info: info), canAcceptHover() {
+            onHoverChange(destination)
+        } else {
+            onHoverChange(nil)
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard validateDrop(info: info), canAcceptHover() else {
+            onHoverChange(nil)
+            return DropProposal(operation: .forbidden)
+        }
+        onHoverChange(destination)
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        onHoverChange(nil)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        guard validateDrop(info: info) else {
+            onHoverChange(nil)
+            return false
+        }
+        return onPerformDrop(destination, info)
+    }
+}
+
 struct TabOrganizer: View {
     let store: BrowserStore
     @ObservedObject private var changes: TabListChanges
@@ -211,6 +383,11 @@ struct TabOrganizer: View {
     @State private var undo: BrowserStore.OrganizerUndo?
     @State private var undoExpiry: Task<Void, Never>?
     @State private var projection = Projection()
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var dragSession: OrganizerDragSession?
+    @State private var inFlightDropToken: UUID?
+    @State private var hoveredDropTarget: OrganizerDragDestination?
+    @State private var pendingDragConfirmation: PendingDragConfirmation?
 
     private final class Projection {
         weak var snapshot: TabListSnapshot?
@@ -270,6 +447,12 @@ struct TabOrganizer: View {
         let action: () -> Void
     }
 
+    private struct PendingDragConfirmation: Equatable {
+        let session: OrganizerDragSession
+        let destination: OrganizerDragDestination
+        let title: String
+    }
+
     var body: some View {
         let snapshot = store.tabListSnapshot()
         projection.update(snapshot, query: query, tag: tag, domain: domain)
@@ -312,34 +495,91 @@ struct TabOrganizer: View {
             }
             Section {
                 ForEach(visible) { tab in
-                    Button {
-                        if selected.remove(tab.id) == nil { selected.insert(tab.id) }
-                    } label: {
-                        HStack {
-                            Image(systemName: selected.contains(tab.id) ? "checkmark.circle.fill" : "circle")
-                                .foregroundColor(.accentColor)
-                            if tab.groupRootID != nil {
-                                Image(systemName: "arrow.turn.down.right").foregroundColor(.secondary)
+                    let isHovered = hoveredDropTarget == .root(tab.id)
+                    HStack(spacing: 4) {
+                        Button {
+                            if selected.remove(tab.id) == nil { selected.insert(tab.id) }
+                        } label: {
+                            HStack {
+                                Image(systemName: selected.contains(tab.id) ? "checkmark.circle.fill" : "circle")
+                                    .foregroundColor(.accentColor)
+                                if tab.groupRootID != nil {
+                                    Image(systemName: "arrow.turn.down.right").foregroundColor(.secondary)
+                                }
+                                VStack(alignment: .leading) {
+                                    Text(tab.title.isEmpty ? snapshot.domain(for: tab) : tab.title).lineLimit(1)
+                                    Text(relationshipLabel(tab, snapshot: snapshot))
+                                        .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                                }
+                                Spacer()
+                                if tab.hasNote { Image(systemName: "note.text").foregroundColor(.secondary) }
+                                if tab.hasTags { Image(systemName: "tag").foregroundColor(.secondary) }
                             }
-                            VStack(alignment: .leading) {
-                                Text(tab.title.isEmpty ? snapshot.domain(for: tab) : tab.title).lineLimit(1)
-                                Text(relationshipLabel(tab, snapshot: snapshot))
-                                    .font(.caption).foregroundColor(.secondary).lineLimit(1)
-                            }
-                            Spacer()
-                            if tab.hasNote { Image(systemName: "note.text").foregroundColor(.secondary) }
-                            if tab.hasTags { Image(systemName: "tag").foregroundColor(.secondary) }
+                            .contentShape(Rectangle())
                         }
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected.contains(tab.id) ? .isSelected : [])
+
+                        OrganizerDragHandle(
+                            tabID: tab.id,
+                            onBeginDrag: { draggedID in
+                                beginDrag(from: draggedID, visibleIDs: visibleIDs)
+                            },
+                            onSessionEnd: { endedToken, operation in
+                                handleSessionEnd(endedToken: endedToken, operation: operation)
+                            }
+                        )
+                        .frame(width: 44, height: 44)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selected.contains(tab.id) ? .isSelected : [])
+                    .padding(.vertical, 2)
+                    .padding(.horizontal, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(isHovered ? Color.accentColor.opacity(0.12) : Color.clear)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(isHovered ? Color.accentColor : Color.clear, lineWidth: 1.5)
+                    )
+                    .onDrop(
+                        of: [OrganizerDragSession.dropTypeIdentifier],
+                        delegate: OrganizerDropDelegate(
+                            destination: .root(tab.id),
+                            isActiveDrag: { dragSession != nil },
+                            canAcceptHover: {
+                                guard let session = dragSession else { return false }
+                                return session.canAcceptHover(
+                                    destination: .root(tab.id),
+                                    currentRevision: store.organizerRevision,
+                                    currentFilterContext: currentFilterContext(),
+                                    recoveryRequired: store.recoveryRequired,
+                                    hasPendingClose: !store.pendingDeletedIDs.isEmpty,
+                                    isRootTab: { id in OrganizerDragPlanner.isExistingRoot(id, in: store) }
+                                )
+                            },
+                            onHoverChange: { next in
+                                if next == nil {
+                                    if hoveredDropTarget == .root(tab.id) { hoveredDropTarget = nil }
+                                } else if hoveredDropTarget != next {
+                                    hoveredDropTarget = next
+                                }
+                            },
+                            onPerformDrop: { dest, info in
+                                handleDrop(destination: dest, info: info)
+                            }
+                        )
+                    )
                 }
             }
         }
         .listStyle(.plain)
         .navigationTitle("Tổ chức tab")
         .searchable(text: $query, prompt: "Tìm tab")
+        .safeAreaInset(edge: .top) {
+            if dragSession != nil {
+                detachDropZone()
+            }
+        }
         .safeAreaInset(edge: .bottom) {
             if let undo {
                 FeedbackBanner(
@@ -393,19 +633,294 @@ struct TabOrganizer: View {
                 Button("Hủy", role: .cancel) {}
             }
         }
+        .confirmationDialog(pendingDragConfirmation?.title ?? "", isPresented: Binding(
+            get: { pendingDragConfirmation != nil },
+            set: { if !$0 { pendingDragConfirmation = nil } }
+        ), titleVisibility: .visible) {
+            if let pending = pendingDragConfirmation {
+                Button("Xác nhận") {
+                    confirmPendingDrag(pending)
+                }
+                Button("Hủy", role: .cancel) {
+                    if pendingDragConfirmation?.session.token == pending.session.token {
+                        Diagnostics.shared.usage(.organizerReparent, surface: .organizer, outcome: .cancel)
+                        pendingDragConfirmation = nil
+                    }
+                }
+            }
+        }
         .alert("Không thể cập nhật tab", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(error ?? "") }
         .onAppear { Diagnostics.shared.count(.organizerOpen) }
         .onDisappear {
+            clearDragState(cancelConfirmation: true)
             clearUndo()
             projection.clear()
             Diagnostics.shared.count(.organizerClose)
         }
+        .onChange(of: scenePhase) { phase in
+            if phase != .active {
+                clearDragState(cancelConfirmation: true)
+            }
+        }
+        .onChange(of: query) { _ in clearDragState(cancelConfirmation: true) }
+        .onChange(of: tag) { _ in clearDragState(cancelConfirmation: true) }
+        .onChange(of: domain) { _ in clearDragState(cancelConfirmation: true) }
         .onChange(of: changes.revision) { _ in
             if let tag, !store.tagCatalog.contains(where: { $0.id == tag }) { self.tag = nil }
+            if let session = dragSession, session.revision != store.organizerRevision {
+                hoveredDropTarget = nil
+            }
         }
         .onChange(of: selected) { Diagnostics.shared.quantity(.organizerSelection, UInt64($0.count)) }
+    }
+
+    private func currentFilterContext() -> OrganizerFilterContext {
+        OrganizerFilterContext(query: query, tag: tag, domain: domain)
+    }
+
+    private func liveVisibleIDs() -> Set<UUID> {
+        projection.update(store.tabListSnapshot(), query: query, tag: tag, domain: domain)
+        return projection.ids
+    }
+
+    private func detachDropZone() -> some View {
+        let isHovered = hoveredDropTarget == .detach
+        let count = dragSession?.targets.count ?? 0
+        return HStack(spacing: 10) {
+            Image(systemName: "arrow.uturn.left.circle.fill")
+                .foregroundColor(isHovered ? .accentColor : .secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(count > 1 ? "Tách \(count) tab khỏi tab chính" : "Tách khỏi tab chính")
+                    .font(.subheadline.weight(.semibold))
+                Text("Giữ nguyên nhóm thẻ và ghi chú")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(isHovered ? Color.accentColor.opacity(0.16) : Color(.secondarySystemBackground))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(isHovered ? Color.accentColor : Color.secondary.opacity(0.35), lineWidth: isHovered ? 2 : 1)
+        )
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial)
+        .onDrop(
+            of: [OrganizerDragSession.dropTypeIdentifier],
+            delegate: OrganizerDropDelegate(
+                destination: .detach,
+                isActiveDrag: { dragSession != nil },
+                canAcceptHover: {
+                    guard let session = dragSession else { return false }
+                    return session.canAcceptHover(
+                        destination: .detach,
+                        currentRevision: store.organizerRevision,
+                        currentFilterContext: currentFilterContext(),
+                        recoveryRequired: store.recoveryRequired,
+                        hasPendingClose: !store.pendingDeletedIDs.isEmpty,
+                        isRootTab: { id in OrganizerDragPlanner.isExistingRoot(id, in: store) }
+                    )
+                },
+                onHoverChange: { next in
+                    if next == nil {
+                        if hoveredDropTarget == .detach { hoveredDropTarget = nil }
+                    } else if hoveredDropTarget != next {
+                        hoveredDropTarget = next
+                    }
+                },
+                onPerformDrop: { dest, info in
+                    handleDrop(destination: dest, info: info)
+                }
+            )
+        )
+    }
+
+    private func beginDrag(from draggedID: UUID, visibleIDs: Set<UUID>) -> OrganizerDragSession {
+        let session = OrganizerDragPlanner.makeSession(
+            token: UUID(),
+            draggedID: draggedID,
+            selected: selected,
+            visibleIDs: liveVisibleIDs(),
+            filterContext: currentFilterContext(),
+            store: store
+        )
+        inFlightDropToken = nil
+        hoveredDropTarget = nil
+        pendingDragConfirmation = nil
+        dragSession = session
+        return session
+    }
+
+    private func handleSessionEnd(endedToken: UUID, operation: UIDropOperation) {
+        let isCanceledOrForbidden = (operation == .cancel || operation == .forbidden)
+        if OrganizerDragPlanner.shouldClearOnSessionEnd(
+            endedToken: endedToken,
+            isCanceledOrForbidden: isCanceledOrForbidden,
+            currentSession: dragSession,
+            inFlightDropToken: inFlightDropToken
+        ) {
+            clearDragState(cancelConfirmation: false)
+        }
+    }
+
+    private func handleDrop(destination: OrganizerDragDestination, info: DropInfo) -> Bool {
+        guard let capturedSession = dragSession, !capturedSession.committed else {
+            return false
+        }
+        let providers = info.itemProviders(for: [OrganizerDragSession.dropTypeIdentifier])
+        guard providers.count == 1, let provider = providers.first else {
+            Diagnostics.shared.usage(.organizerReparent, surface: .organizer, outcome: .blocked)
+            clearDragSessionIfMatching(capturedSession.token)
+            return false
+        }
+        // Prevent session-end(.move) from clearing dragSession before async token verification finishes.
+        guard inFlightDropToken == nil else { return false }
+        inFlightDropToken = capturedSession.token
+        hoveredDropTarget = nil
+
+        provider.loadDataRepresentation(forTypeIdentifier: OrganizerDragSession.dropTypeIdentifier) { data, _ in
+            DispatchQueue.main.async {
+                finishVerifiedDrop(
+                    payloadData: data,
+                    capturedSession: capturedSession,
+                    destination: destination
+                )
+            }
+        }
+        return true
+    }
+
+    private func finishVerifiedDrop(
+        payloadData: Data?,
+        capturedSession: OrganizerDragSession,
+        destination: OrganizerDragDestination
+    ) {
+        if inFlightDropToken == capturedSession.token {
+            inFlightDropToken = nil
+        }
+        // Bind exact UTF-8 token bytes to both the captured drop session and current live session.
+        guard OrganizerDragPlanner.verifyDropToken(
+            payloadData: payloadData,
+            capturedSession: capturedSession,
+            currentSession: dragSession
+        ) else {
+            // Do NOT clear an unrelated newer session if a late/mismatched callback arrives.
+            if dragSession?.token == capturedSession.token {
+                clearDragState(cancelConfirmation: false)
+            }
+            return
+        }
+        var session = capturedSession
+        clearDragState(cancelConfirmation: false)
+
+        let currentVisibleIDs = liveVisibleIDs()
+        let decision = OrganizerDragPlanner.evaluate(
+            session: session,
+            destination: destination,
+            store: store,
+            currentVisibleIDs: currentVisibleIDs,
+            currentFilterContext: currentFilterContext()
+        )
+        switch decision {
+        case .noOp:
+            Diagnostics.shared.usage(.organizerReparent, surface: .organizer, outcome: .cancel)
+        case .blocked(let message):
+            let outcome: Diagnostics.UsageOutcome = session.revision != store.organizerRevision ? .stale : .blocked
+            Diagnostics.shared.usage(.organizerReparent, surface: .organizer, outcome: outcome)
+            error = message
+        case .valid(let targets, let dest):
+            if targets.count == 1 {
+                session.committed = true
+                commitDrag(targets: targets, destination: dest, revision: session.revision)
+            } else {
+                let title: String
+                switch dest {
+                case .detach:
+                    title = "Tách \(targets.count) tab khỏi tab chính?"
+                case .root(let rootID):
+                    let parent = store.tab(withID: rootID)
+                    let snapshot = store.tabListSnapshot()
+                    let parentName = parent.map { $0.title.isEmpty ? snapshot.domain(for: $0) : $0.title } ?? "tab chính"
+                    title = "Chuyển \(targets.count) tab vào “\(parentName)”?"
+                }
+                pendingDragConfirmation = PendingDragConfirmation(
+                    session: session,
+                    destination: dest,
+                    title: title
+                )
+            }
+        }
+    }
+
+    private func confirmPendingDrag(_ pending: PendingDragConfirmation) {
+        // Guard exact current pending confirmation & token before clearing or committing.
+        guard let current = pendingDragConfirmation,
+              current == pending,
+              current.session.token == pending.session.token,
+              !current.session.committed else {
+            return
+        }
+        pendingDragConfirmation = nil
+        var session = current.session
+        let currentVisibleIDs = liveVisibleIDs()
+        let decision = OrganizerDragPlanner.evaluate(
+            session: session,
+            destination: current.destination,
+            store: store,
+            currentVisibleIDs: currentVisibleIDs,
+            currentFilterContext: currentFilterContext()
+        )
+        switch decision {
+        case .noOp:
+            Diagnostics.shared.usage(.organizerReparent, surface: .organizer, outcome: .cancel)
+        case .blocked(let message):
+            let outcome: Diagnostics.UsageOutcome = session.revision != store.organizerRevision ? .stale : .blocked
+            Diagnostics.shared.usage(.organizerReparent, surface: .organizer, outcome: outcome)
+            error = message
+        case .valid(let targets, let dest):
+            session.committed = true
+            commitDrag(targets: targets, destination: dest, revision: session.revision)
+        }
+    }
+
+    private func commitDrag(targets: Set<UUID>, destination: OrganizerDragDestination, revision: UInt64) {
+        let rootID: UUID? = {
+            if case .root(let id) = destination { return id }
+            return nil
+        }()
+        do {
+            let undo = try store.editOrganizer(.reparent(targets, to: rootID), at: revision)
+            Diagnostics.shared.usage(.organizerReparent, surface: .organizer, outcome: undo != nil ? .done : .cancel)
+            showUndo(undo)
+        } catch let orgError as BrowserStore.OrganizerError {
+            Diagnostics.shared.usage(.organizerReparent, surface: .organizer, outcome: orgError == .stale ? .stale : .blocked)
+            self.error = orgError.localizedDescription
+        } catch {
+            Diagnostics.shared.usage(.organizerReparent, surface: .organizer, outcome: .blocked)
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func clearDragSessionIfMatching(_ token: UUID) {
+        guard dragSession?.token == token else { return }
+        clearDragState(cancelConfirmation: false)
+    }
+
+    private func clearDragState(cancelConfirmation: Bool) {
+        dragSession = nil
+        inFlightDropToken = nil
+        hoveredDropTarget = nil
+        if cancelConfirmation {
+            pendingDragConfirmation = nil
+        }
     }
 
     private func relationshipLabel(_ tab: BrowserTab, snapshot: TabListSnapshot) -> String {
