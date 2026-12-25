@@ -67,7 +67,7 @@ struct SettingsSheet: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    Text("LIGHT ghi thống kê tổng hợp. TRACE ghi chi tiết đến khi tắt. Sau khi khởi động lại ứng dụng, mode trở về LIGHT. Các tệp TXT chỉ lưu trong Documents/Diagnostics trên thiết bị.")
+                    Text("OFF tắt ghi log. LIGHT ghi thống kê tổng hợp. TRACE ghi chi tiết. Lựa chọn được nhớ sau khi khởi động lại ứng dụng. Các tệp TXT chỉ lưu trong Documents/Diagnostics trên thiết bị.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }

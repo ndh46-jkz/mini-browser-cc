@@ -1591,6 +1591,45 @@ extension StateRegression {
             isPresented: true, isLoading: false, isBlank: false, rulesReady: true, hasRestoredPage: false
         ) == .skip)
 
+        // EA-DIAG-PREF (1.4.4.6 / 1040409): Diagnostics mode preference persistence (default TRACE,
+        // exact TRACE/LIGHT/OFF persistence across relaunch, invalid fallback to TRACE, no overwrite of legacy LIGHT/OFF).
+        precondition(BrowserStore.resolveDiagnosticsMode(storedRawValue: nil) == .trace)
+        precondition(BrowserStore.resolveDiagnosticsMode(storedRawValue: "") == .trace)
+        precondition(BrowserStore.resolveDiagnosticsMode(storedRawValue: "INVALID") == .trace)
+        precondition(BrowserStore.resolveDiagnosticsMode(storedRawValue: "TRACE") == .trace)
+        precondition(BrowserStore.resolveDiagnosticsMode(storedRawValue: "LIGHT") == .light)
+        precondition(BrowserStore.resolveDiagnosticsMode(storedRawValue: "OFF") == .off)
+
+        do {
+            let diagPrefKey = BrowserStore.diagnosticsModeDefaultsKey
+            let prevDiagPref = UserDefaults.standard.object(forKey: diagPrefKey)
+            defer {
+                if let prevDiagPref {
+                    UserDefaults.standard.set(prevDiagPref, forKey: diagPrefKey)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: diagPrefKey)
+                }
+            }
+            let diagPrefDir = try organizerDirectory(base, "ea-diag-pref")
+            // Fresh/no-key defaults to TRACE and does not rewrite UserDefaults on bootstrap
+            UserDefaults.standard.removeObject(forKey: diagPrefKey)
+            let diagFreshStore = BrowserStore(documents: diagPrefDir)
+            precondition(diagFreshStore.diagnosticsMode == .trace)
+            precondition(UserDefaults.standard.object(forKey: diagPrefKey) == nil)
+            // Invalid persisted raw value falls back to TRACE
+            UserDefaults.standard.set("BOGUS", forKey: diagPrefKey)
+            precondition(BrowserStore(documents: diagPrefDir).diagnosticsMode == .trace)
+            // Persist & relaunch all 3 modes exactly (TRACE must NOT downgrade to LIGHT)
+            for mode in [DiagnosticsMode.trace, .light, .off] {
+                diagFreshStore.setDiagnosticsMode(mode)
+                precondition(diagFreshStore.diagnosticsMode == mode)
+                precondition(UserDefaults.standard.string(forKey: diagPrefKey) == mode.rawValue)
+                let relaunched = BrowserStore(documents: diagPrefDir)
+                precondition(relaunched.diagnosticsMode == mode)
+                precondition(UserDefaults.standard.string(forKey: diagPrefKey) == mode.rawValue)
+            }
+        }
+
         // EA-DND v2 (1.4.4.6 / 1040408): Pure OrganizerDragPlanner + session/token/lifecycle decisions
         // AND BrowserStore.editOrganizer(.reparent) contract (non-throwing preconditions, staged pending close).
         let dndDir = try organizerDirectory(base, "ea-dnd-v2")

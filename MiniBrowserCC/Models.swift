@@ -1039,12 +1039,22 @@ final class BrowserStore: ObservableObject {
         tabListChanges.publish()
     }
 
-    @Published private(set) var diagnosticsMode = DiagnosticsMode(rawValue:
-        UserDefaults.standard.string(forKey: "minicc_diagnostics_mode") ?? "") == .light ? .light : DiagnosticsMode.off
+    static let diagnosticsModeDefaultsKey = "minicc_diagnostics_mode"
+
+    static func resolveDiagnosticsMode(storedRawValue: String?) -> DiagnosticsMode {
+        guard let raw = storedRawValue,
+              let parsed = DiagnosticsMode(rawValue: raw) else {
+            return .trace
+        }
+        return parsed
+    }
+
+    @Published private(set) var diagnosticsMode = BrowserStore.resolveDiagnosticsMode(
+        storedRawValue: UserDefaults.standard.string(forKey: BrowserStore.diagnosticsModeDefaultsKey)
+    )
     func setDiagnosticsMode(_ mode: DiagnosticsMode) {
         diagnosticsMode = mode
-        UserDefaults.standard.set(mode == .trace ? DiagnosticsMode.light.rawValue : mode.rawValue,
-                                  forKey: "minicc_diagnostics_mode")
+        UserDefaults.standard.set(mode.rawValue, forKey: BrowserStore.diagnosticsModeDefaultsKey)
     }
 
     func captureDiagnosticsConfig() {
