@@ -15,6 +15,7 @@ enum DiagnosticsMode: String, CaseIterable {
 final class Diagnostics {
     enum Event: String, CaseIterable {
         case tabSelect, tabOpen, tabClose, tabCommit, tabUndo, tabDedup, tabsSheet
+        case indexPrepend, indexURLDelta, indexRelationship, flatRowsBuild, flatRowsHit
         case closePlan, listHit, listMiss, listBuild, searchHit, searchMiss, searchBuild
         case saveMutation, saveEncode, saveWrite, saveFlush, saveBackground, saveRetry
         case saveFailure, saveQueueWait, saveBacklog, saveCoalesced, saveSnapshot
@@ -499,7 +500,7 @@ final class Diagnostics {
 
     private func priority(for event: Event, measured: UInt64?, unit: String) -> Priority? {
         switch event {
-        case .listHit, .searchHit, .webViewHit, .adBlockCacheHit, .bridgePending, .saveMutation, .tabsBody, .listPublication, .mainProbeSkipped,
+        case .indexPrepend, .indexURLDelta, .indexRelationship, .flatRowsHit, .listHit, .searchHit, .webViewHit, .adBlockCacheHit, .bridgePending, .saveMutation, .tabsBody, .listPublication, .mainProbeSkipped,
              .listLookup, .searchLookup, .frameInterval:
             if let measured, unit == "us", measured >= 50_000 { return .slow }
             return nil

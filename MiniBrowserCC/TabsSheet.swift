@@ -142,8 +142,7 @@ struct TabsSheet: View {
         let options = chipOptions(for: filterSection, in: snapshot)
         let chip = options.contains(selectedChip) ? selectedChip : options.first ?? ""
         let ids = searchText.isEmpty
-            ? TabListSnapshot.flatRows(in: snapshot.clusters(filter: filterSection, chip: chip, activeRootID: nil),
-                                       collapsed: collapsed).map(\.id)
+            ? snapshot.rows(filter: filterSection, chip: chip, collapsed: collapsed).map(\.id)
             : snapshot.search(searchText).map(\.id)
         clearOrganizerUndo()
         savePosition(snapshot: snapshot, rows: ids, chip: chip)
@@ -255,10 +254,7 @@ struct TabsSheet: View {
         let chip = options.contains(selectedChip) ? selectedChip : options.first ?? ""
         let matched = searchText.isEmpty ? [] : snapshot.search(searchText)
         let flatRows = searchText.isEmpty
-            ? TabListSnapshot.flatRows(
-                in: snapshot.clusters(filter: filterSection, chip: chip, activeRootID: nil),
-                collapsed: collapsed
-            )
+            ? snapshot.rows(filter: filterSection, chip: chip, collapsed: collapsed)
             : []
         return NavigationView {
             ScrollViewReader { proxy in
@@ -284,7 +280,7 @@ struct TabsSheet: View {
                     }
 
                     if searchText.isEmpty {
-                        filterHeaderSection(snapshot, chip: chip)
+                        filterHeaderSection(snapshot, chip: chip, chipOptions: options)
                     }
 
                     if !searchText.isEmpty {
@@ -432,8 +428,7 @@ struct TabsSheet: View {
         }
     }
 
-    private func filterHeaderSection(_ snapshot: TabListSnapshot, chip: String) -> some View {
-        let chipOptions = chipOptions(for: filterSection, in: snapshot)
+    private func filterHeaderSection(_ snapshot: TabListSnapshot, chip: String, chipOptions: [String]) -> some View {
         return Section {
             Picker("Bộ lọc", selection: $filterSection) {
                 ForEach(TabFilterSection.allCases) { sec in

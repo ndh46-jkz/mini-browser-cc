@@ -749,6 +749,52 @@ final class TabListSnapshot {
         self.tagNames = Dictionary(uniqueKeysWithValues: tags.map { ($0.id, $0.name) })
     }
 
+    // One flat projection per immutable snapshot. Selection is painted by
+    // the row and never changes ordering. Filter/collapse replace the entry.
+    private var lastRows: (filter: TabFilterSection, chip: String, collapsed: Set<UUID>, rows: [RowItem])?
+
+    func rows(filter: TabFilterSection, chip: String, collapsed: Set<UUID>) -> [RowItem] {
+        if let lastRows, lastRows.filter == filter, lastRows.chip == chip, lastRows.collapsed == collapsed {
+            diagnostics.count(.flatRowsHit)
+            return lastRows.rows
+        }
+        let timing = diagnostics.begin()
+        defer { diagnostics.end(.flatRowsBuild, timing) }
+        let result = Self.flatRows(in: clusters(filter: filter, chip: chip, activeRootID: nil), collapsed: collapsed)
+        lastRows = (filter, chip, collapsed, result)
+        return result
+    }
+
+    fileprivate func trimProjections() {
+        lastRows = nil
+        lastFilter = nil
+        recentSearches.removeAll()
+    }
+
+    // Preserve branch order without materializing a second flattened list
+    // or allocating a temporary array for each branch.
+    func organizerRows(query: String, tag: UUID?, domain: String) -> ([BrowserTab], Set<UUID>) {
+        let matches = query.isEmpty ? nil : Set(search(query).map(\.id))
+        var result: [BrowserTab] = []
+        var ids: Set<UUID> = []
+        if tag == nil && domain.isEmpty {
+            result.reserveCapacity(matches?.count ?? count)
+            ids.reserveCapacity(matches?.count ?? count)
+        }
+        func include(_ tab: BrowserTab) {
+            guard matches?.contains(tab.id) ?? true,
+                  tag.map({ tab.tagIDs?.contains($0) == true }) ?? true,
+                  domain.isEmpty || self.domain(for: tab) == domain else { return }
+            result.append(tab)
+            ids.insert(tab.id)
+        }
+        for cluster in clusters {
+            include(cluster.root)
+            for child in cluster.children { include(child) }
+        }
+        return (result, ids)
+    }
+
     func childCount(for id: UUID) -> Int { layout.childrenByRoot[id]?.count ?? 0 }
     func domain(for tab: BrowserTab) -> String { domainByID[tab.id] ?? tab.domain }
     func rootID(for id: UUID) -> UUID? { layout.rootsByID[id] }
@@ -816,6 +862,32 @@ final class TabListSnapshot {
         recentSearches.append((query, matches))
         if recentSearches.count > 4 { recentSearches.removeFirst() }
         return matches
+    }
+}
+
+// Storage is newest-first. Distance from the tail stays constant across
+// prepends. Rebuild for any arbitrary reorder, removal or interior insertion.
+fileprivate struct TabPositions {
+    private var distance: [UUID: Int]
+    private var length: Int
+    var count: Int { distance.count }
+
+    init(count: Int = 0) {
+        length = count
+        distance = Dictionary(minimumCapacity: count)
+    }
+
+    subscript(id: UUID) -> Int? {
+        distance[id].map { length - 1 - $0 }
+    }
+
+    mutating func record(_ id: UUID, at index: Int) {
+        distance[id] = length - 1 - index
+    }
+
+    mutating func prepend(_ id: UUID) {
+        length += 1
+        record(id, at: 0)
     }
 }
 
@@ -888,8 +960,19 @@ final class BrowserStore: ObservableObject {
     private var listChanged = false
     private var pendingTabCloses: [PendingTabClose] = [] { didSet { markStateDirty(urgent: true) } }
 
-    @Published private(set) var tabs: [BrowserTab] = [] { didSet { markStateDirty() } }
-    private var positions: [UUID: Int] = [:]
+    // Keep SwiftUI's pre-change notification, but avoid the property wrapper's
+    // get/copy/set cycle on every element edit. Snapshots and Undo retain
+    // value semantics: Swift copies on the first write to shared storage.
+    private var tabStorage: [BrowserTab] = []
+    var tabs: [BrowserTab] { tabStorage }
+
+    private func mutateTabs(_ change: (inout [BrowserTab]) -> Void) {
+        objectWillChange.send()
+        change(&tabStorage)
+        markStateDirty()
+    }
+
+    private var positions = TabPositions()
     private var childrenByRoot: [UUID: [UUID]] = [:]
     private var urlIndex = TabURLIndex()
     private var cachedTabList: TabListSnapshot?
@@ -905,9 +988,10 @@ final class BrowserStore: ObservableObject {
             defer { didChangeTabList() }
             guard !isLoadingState, !isReplacingSelection else { return }
             if let id = activeTabID, let index = positions[id] {
-                tabs[index].lastAccessedAt = Date()
+                mutateTabs { $0[index].lastAccessedAt = Date() }
+            } else {
+                markStateDirty()
             }
-            markStateDirty()
         }
     }
 
@@ -931,34 +1015,74 @@ final class BrowserStore: ObservableObject {
         positions[id].map { tabs[$0] }
     }
 
+    // Only close and its inverse can prove all surviving URLs unchanged.
+    private struct URLDelta {
+        let removed: Set<UUID>
+        let added: [BrowserTab]
+    }
+
     func replaceTabs(_ updated: [BrowserTab]) {
+        replaceTabs(updated, urlDelta: nil)
+    }
+
+    private func replaceTabs(_ updated: [BrowserTab], urlDelta: URLDelta?) {
         listMutationDepth += 1
         defer { finishTabListUpdate() }
         let timing = diagnostics.begin()
         defer { diagnostics.end(.indexBuild, timing) }
-        var positions: [UUID: Int] = [:]
+        var positions = TabPositions(count: updated.count)
         var children: [UUID: [UUID]] = [:]
         var urls = TabURLIndex()
         for (index, tab) in updated.enumerated() {
-            positions[tab.id] = index
+            positions.record(tab.id, at: index)
             if let root = tab.groupRootID { children[root, default: []].append(tab.id) }
-            let cached = urlIndex.entries[tab.id]
-            urls.insert(cached.flatMap { $0.url == tab.urlString ? $0 : nil } ?? TabURLIndex.Entry(tab), id: tab.id)
+            if urlDelta == nil {
+                let cached = urlIndex.entries[tab.id]
+                urls.insert(cached.flatMap { $0.url == tab.urlString ? $0 : nil } ?? TabURLIndex.Entry(tab), id: tab.id)
+            }
         }
-        tabs = updated
+        mutateTabs { $0 = updated }
         self.positions = positions
         childrenByRoot = children
-        urlIndex = urls
+        if let urlDelta {
+            diagnostics.count(.indexURLDelta)
+            for id in urlDelta.removed { urlIndex.remove(id) }
+            for tab in urlDelta.added { urlIndex.insert(TabURLIndex.Entry(tab), id: tab.id) }
+        } else {
+            urlIndex = urls
+        }
         cachedTabRecency = nil
         cachedTabDomains = nil
         refreshPendingCloseProjection()
         if !isReplacingSelection, !isLoadingState, activeTabID.flatMap(tab(withID:)) == nil {
             activeTabID = updated.first?.id
         }
-        discardUnavailableToasts()
     }
 
-    private func replaceTabs(_ updated: [BrowserTab], selecting selected: UUID?, touchSelection: Bool = true) {
+    private func prependTab(_ tab: BrowserTab, activate: Bool) {
+        listMutationDepth += 1
+        defer { finishTabListUpdate() }
+        diagnostics.count(.indexPrepend)
+        var inserted = tab
+        if activate { inserted.lastAccessedAt = Date() }
+        // Preserve the public array order, UUID and one list publication.
+        mutateTabs { $0.insert(inserted, at: 0) }
+        positions.prepend(tab.id)
+        if let root = tab.groupRootID { childrenByRoot[root, default: []].insert(tab.id, at: 0) }
+        urlIndex.insert(TabURLIndex.Entry(tab), id: tab.id)
+        cachedTabRecency = nil
+        cachedTabDomains = nil
+        refreshPendingCloseProjection()
+        if activate {
+            leaveTransient()
+            isReplacingSelection = true
+            activeTabID = tab.id
+            isReplacingSelection = false
+        }
+    }
+
+    private func replaceTabs(_ updated: [BrowserTab], selecting selected: UUID?,
+                             touchSelection: Bool = true, urlDelta: URLDelta? = nil) {
         listMutationDepth += 1
         defer { finishTabListUpdate() }
         var updated = updated
@@ -966,7 +1090,7 @@ final class BrowserStore: ObservableObject {
             updated[index].lastAccessedAt = Date()
         }
         isReplacingSelection = true
-        replaceTabs(updated)
+        replaceTabs(updated, urlDelta: urlDelta)
         if selected != activeTabID {
             if touchSelection { leaveTransient() }
             activeTabID = selected
@@ -978,26 +1102,36 @@ final class BrowserStore: ObservableObject {
         let previous = tabs[index]
         guard previous != tab else { return }
         if restoredPage?.tabID == tab.id, previous.urlString != tab.urlString { restoredPage = nil }
+        mutateTabs { $0[index] = tab }
         if previous.groupRootID != tab.groupRootID {
-            var updated = tabs
-            updated[index] = tab
-            replaceTabs(updated)
-        } else {
-            tabs[index] = tab
-            let oldDuplicateCount = duplicateTabCount
-            if previous.urlString != tab.urlString {
-                let entry = TabURLIndex.Entry(tab)
-                if entry.domain != urlIndex.entries[tab.id]?.domain { cachedTabDomains = nil }
-                urlIndex.remove(tab.id)
-                urlIndex.insert(entry, id: tab.id)
+            // Adoption/detach preserves storage order. Keep the affected
+            // siblings in that order, including when the child predates them.
+            if let old = previous.groupRootID {
+                childrenByRoot[old]?.removeAll { $0 == tab.id }
+                if childrenByRoot[old]?.isEmpty == true { childrenByRoot[old] = nil }
             }
-            let reordered = previous.createdAt != tab.createdAt
-            if reordered { cachedTabRecency = nil }
-            if reordered || !pendingDeletedIDs.contains(tab.id) {
-                invalidateTabList(closePlan: reordered)
-            } else if oldDuplicateCount != duplicateTabCount {
-                didChangeTabList()
+            if let root = tab.groupRootID {
+                let siblings = childrenByRoot[root, default: []]
+                let offset = siblings.firstIndex { (positions[$0] ?? tabs.count) > index } ?? siblings.count
+                childrenByRoot[root, default: []].insert(tab.id, at: offset)
             }
+            diagnostics.count(.indexRelationship)
+        }
+        let oldDuplicateCount = duplicateTabCount
+        if previous.urlString != tab.urlString {
+            let entry = TabURLIndex.Entry(tab)
+            if entry.domain != urlIndex.entries[tab.id]?.domain { cachedTabDomains = nil }
+            urlIndex.remove(tab.id)
+            urlIndex.insert(entry, id: tab.id)
+        }
+        let reordered = previous.createdAt != tab.createdAt
+        if reordered { cachedTabRecency = nil }
+        if previous.groupRootID != tab.groupRootID {
+            refreshPendingCloseProjection()
+        } else if reordered || !pendingDeletedIDs.contains(tab.id) {
+            invalidateTabList(closePlan: reordered)
+        } else if oldDuplicateCount != duplicateTabCount {
+            didChangeTabList()
         }
     }
 
@@ -1320,7 +1454,7 @@ final class BrowserStore: ObservableObject {
         tab.title = title
         listMutationDepth += 1
         defer { finishTabListUpdate() }
-        replaceTabs([tab] + tabs, selecting: tab.id)
+        prependTab(tab, activate: true)
         transientSession = nil
         return true
     }
@@ -1448,7 +1582,7 @@ final class BrowserStore: ObservableObject {
     }
 
     func dismissDuplicateToast(id: UUID? = nil) {
-        guard id == nil || activeDuplicateToast?.id == id else { return }
+        guard let toast = activeDuplicateToast, id == nil || toast.id == id else { return }
         dupToastDismissWorkItem?.cancel()
         activeDuplicateToast = nil
     }
@@ -1506,7 +1640,7 @@ final class BrowserStore: ObservableObject {
             prevTabID: prevTabID
         )
         if targetRootID != nil { newChildIDs.insert(tab.id) }
-        replaceTabs([tab] + tabs, selecting: activate ? tab.id : activeTabID)
+        prependTab(tab, activate: activate)
         let hasStatus = showSeenToastIfNeeded(for: resolved)
         if !activate && !hasStatus {
             showOpenedToast(tabID: tab.id, label: targetRootID == nil ? "Đã mở tab ngoài" : "Đã mở tab trong nhóm")
@@ -1816,7 +1950,8 @@ final class BrowserStore: ObservableObject {
         }
         newChildIDs.subtract(plan.closing)
         if let intent = restoredPage, plan.closing.contains(intent.tabID) { restoredPage = nil }
-        replaceTabs(survivors, selecting: selection)
+        replaceTabs(survivors, selecting: selection,
+                    urlDelta: URLDelta(removed: plan.closing, added: placeholder.map { [$0] } ?? []))
         recordClosedTabs(closing)
         for tab in closing { onTabClosed?(tab.id) }
 
@@ -1857,9 +1992,11 @@ final class BrowserStore: ObservableObject {
                     restored.wasAdopted = before.wasAdopted
                     return restored
                 }
+                var droppedPlaceholder = Set<UUID>()
                 if let expectedPlaceholder,
                    store.tab(withID: expectedPlaceholder.id) == expectedPlaceholder,
                    !store.hasChildren(expectedPlaceholder.id) {
+                    droppedPlaceholder.insert(expectedPlaceholder.id)
                     restored.removeAll { $0.id == expectedPlaceholder.id }
                 }
                 let liveTagIDs = Set(store.tagCatalog.map(\.id))
@@ -1887,7 +2024,8 @@ final class BrowserStore: ObservableObject {
                    !restoredActive.isHome {
                     store.restoredPage = RestoredPageIntent(tabID: restoredActive.id, url: restoredActive.urlString)
                 }
-                store.replaceTabs(restored, selecting: restoredSelection, touchSelection: false)
+                store.replaceTabs(restored, selecting: restoredSelection, touchSelection: false,
+                                  urlDelta: URLDelta(removed: droppedPlaceholder, added: removed.map(\.tab)))
                 return true
             }
         }
@@ -2062,6 +2200,10 @@ final class BrowserStore: ObservableObject {
         return snapshot.rootID(for: id)
     }
 
+    func trimTabProjections() {
+        cachedTabList?.trimProjections()
+    }
+
     func tabListSnapshot() -> TabListSnapshot {
         let lookup = diagnostics.beginSampledLookup()
         let existing = cachedTabList
@@ -2159,7 +2301,7 @@ final class BrowserStore: ObservableObject {
     }
 
     func dismissCheckedToast(id: UUID? = nil) {
-        guard id == nil || activeCheckedToast?.id == id else { return }
+        guard let toast = activeCheckedToast, id == nil || toast.id == id else { return }
         toastDismissWorkItem?.cancel()
         activeCheckedToast = nil
     }
@@ -2178,13 +2320,13 @@ final class BrowserStore: ObservableObject {
     }
 
     func dismissOpenedToast(id: UUID? = nil) {
-        guard id == nil || activeOpenedToast?.id == id else { return }
+        guard let toast = activeOpenedToast, id == nil || toast.id == id else { return }
         openToastDismissWorkItem?.cancel()
         activeOpenedToast = nil
     }
 
     func checkedEntry(for urlString: String) -> CheckedEntry? {
-        guard urlString.lowercased() != URLNormalizer.homeURL else { return nil }
+        guard !checkedEntries.isEmpty, urlString.lowercased() != URLNormalizer.homeURL else { return nil }
         let key = URLNormalizer.normalize(urlString)
         return checkedEntries.first(where: { $0.normalizedURL == key })
     }
@@ -3691,7 +3833,7 @@ extension BrowserStore {
         fileprivate let owner: ObjectIdentifier
         fileprivate let serial: UInt64
         fileprivate let tabs: [BrowserTab]
-        fileprivate let positions: [UUID: Int]
+        fileprivate let positions: TabPositions
         fileprivate let children: [UUID: [UUID]]
         fileprivate let fresh: Set<UUID>
         let catalog: [TabTag]
@@ -4014,7 +4156,7 @@ extension BrowserStore {
             }
             childrenByRoot = children
         }
-        if let updated { tabs = updated } else { markStateDirty() }
+        if let updated { mutateTabs { $0 = updated } } else { markStateDirty() }
         if invalidate { invalidateTabList(closePlan: graph) }
     }
 

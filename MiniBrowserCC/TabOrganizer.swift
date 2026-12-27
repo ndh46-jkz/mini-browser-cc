@@ -118,7 +118,8 @@ struct TabNoteSheet: View {
 }
 
 struct TabMembershipSheet: View {
-    @ObservedObject var store: BrowserStore
+    // The picker displays the frozen intent. Commit checks live state.
+    let store: BrowserStore
     let targets: Set<UUID>
     let revision: BrowserStore.OrganizerRevision
     var removing = false
@@ -406,16 +407,9 @@ struct TabOrganizer: View {
             guard snapshot !== source || self.query != query || self.tag != tag || self.domain != domain else { return }
             let timing = Diagnostics.shared.begin()
             defer { Diagnostics.shared.end(.organizerProjection, timing) }
-            let candidates = source.clusters.flatMap { [$0.root] + $0.children }
             let filter = Diagnostics.shared.begin()
             defer { Diagnostics.shared.end(.organizerFilter, filter) }
-            let matches = query.isEmpty ? nil : Set(source.search(query).map(\.id))
-            rows = candidates.filter { tab in
-                (matches?.contains(tab.id) ?? true) &&
-                    (tag.map { tab.tagIDs?.contains($0) == true } ?? true) &&
-                    (domain.isEmpty || source.domain(for: tab) == domain)
-            }
-            ids = Set(rows.map(\.id))
+            (rows, ids) = source.organizerRows(query: query, tag: tag, domain: domain)
             snapshot = source
             self.query = query
             self.tag = tag

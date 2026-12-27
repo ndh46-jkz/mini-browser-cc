@@ -45,6 +45,7 @@ struct MiniBrowserCCApp: App {
                 if scenePhase == .active { startDiagnostics(store.diagnosticsMode) }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                store.trimTabProjections()
                 diagnostics.memoryWarning()
             }
         }
