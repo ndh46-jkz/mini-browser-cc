@@ -1,0 +1,129 @@
+import Foundation
+#if canImport(Combine)
+import Combine
+#endif
+
+@main
+struct PersonalToolsRegression {
+    static func main() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let store = BrowserStore(documents: directory)
+        let parent = BrowserTab(urlString: "https://example.test/parent", title: "Parent")
+        let source = BrowserTab(urlString: "https://example.test/Watch?sig=%2f#A", title: "Video",
+                                groupRootID: parent.id, groupTag: "Series")
+        store.replaceTabs([parent, source])
+        store.selectTab(source.id)
+        store.flushSaveState()
+        let snapshotFile = directory.appendingPathComponent("minibrowser_state.json")
+        let before = try Data(contentsOf: snapshotFile)
+        let tabs = store.tabs
+        let projection = store.tabListSnapshot()
+        let epoch = UUID()
+        let pageURL = source.urlString
+        let mediaURL = "https://cdn.example.test/asset.mp4"
+
+        func currentSource(url: String? = nil, epoch: UUID? = nil) -> PersonalToolsWorkspace.Source? {
+            store.personalToolsSource(tabID: source.id, livePageURL: url, documentEpoch: epoch)
+        }
+
+        #if canImport(Combine)
+        var browserNotifications = 0
+        let observation = store.objectWillChange.sink { _ in browserNotifications += 1 }
+        #endif
+        let presentation = PersonalToolsPresentation()
+        presentation.open(source: nil)
+        let home = presentation.workspace!
+        precondition(home.source == nil && store.presentedTabID == source.id)
+        precondition(presentation.validatedSource(for: home.id, against: currentSource(url: pageURL, epoch: epoch)) == nil)
+        presentation.workspace = nil
+
+        for _ in 0..<40 {
+            let captured = currentSource(url: pageURL, epoch: epoch)!
+            presentation.open(source: captured)
+            let workspace = presentation.workspace!
+            precondition(captured.tabID == source.id && captured.pageURL == ExactResourceURL(pageURL))
+            precondition(captured.pageURL != ExactResourceURL(mediaURL) && captured.document?.webPageEpoch == epoch)
+            precondition(presentation.validatedSource(for: workspace.id, against: captured) == captured)
+            presentation.open(source: nil)
+            precondition(presentation.workspace?.id == workspace.id)
+            presentation.workspace = nil
+            precondition(presentation.validatedSource(for: workspace.id, against: captured) == nil)
+        }
+        #if canImport(Combine)
+        precondition(browserNotifications == 0)
+        observation.cancel()
+        #endif
+        store.flushSaveState()
+        let after = try Data(contentsOf: snapshotFile)
+        precondition(before == after)
+        precondition(store.tabs == tabs && store.activeTabID == source.id)
+        precondition(store.tabListSnapshot() === projection)
+        precondition(store.smartBackParent(for: source) == parent.id)
+        precondition(store.resourceReference(for: source.exactResourceURL) == nil)
+
+        let captured = currentSource(url: pageURL, epoch: epoch)!
+        presentation.open(source: captured)
+        let id = presentation.workspace!.id
+        precondition(id != home.id)
+        precondition(currentSource()?.document == nil) // No mounted document
+        precondition(presentation.validatedSource(for: id, against: currentSource()) == nil)
+        precondition(presentation.validatedSource(for: id, against: currentSource(url: pageURL, epoch: UUID())) == nil)
+        let redirected = currentSource(url: "https://example.test/Other", epoch: epoch)!
+        precondition(redirected.pageURL == ExactResourceURL("https://example.test/Other") && redirected.document == nil)
+        precondition(presentation.validatedSource(for: id, against: redirected) == nil)
+
+        // Same-document A → B → A can leave the WebKit page epoch unchanged.
+        let changedURL = "https://example.test/Watch?sig=%2f#B"
+        store.updateMetadata(tabID: source.id, url: changedURL, title: source.title)
+        precondition(presentation.validatedSource(for: id, against: currentSource(url: changedURL, epoch: epoch)) == nil)
+        store.updateMetadata(tabID: source.id, url: pageURL, title: source.title)
+        precondition(presentation.validatedSource(for: id, against: currentSource(url: pageURL, epoch: epoch)) == nil)
+
+        presentation.workspace = nil
+        presentation.open(source: currentSource(url: pageURL, epoch: epoch))
+        let beforeClose = presentation.workspace!
+        precondition(presentation.validatedSource(for: beforeClose.id, against: currentSource(url: pageURL, epoch: epoch)) != nil)
+        precondition(presentation.validatedSource(for: id, against: currentSource(url: pageURL, epoch: epoch)) == nil)
+        _ = store.requestTabClose(source.id)
+        precondition(store.tab(withID: source.id) == nil && store.activeTabID == parent.id)
+        precondition(presentation.validatedSource(for: beforeClose.id, against: currentSource(url: pageURL, epoch: epoch)) == nil)
+        let survivingSource = store.personalToolsSource(tabID: parent.id, livePageURL: parent.urlString,
+                                                        documentEpoch: UUID())
+        precondition(presentation.validatedSource(for: beforeClose.id, against: survivingSource) == nil)
+        presentation.workspace = nil
+        precondition(store.activeTabID == parent.id && store.tabs == [store.tab(withID: parent.id)!])
+
+        let temporaryURL = "https://example.test/checked"
+        store.checkedEntries = [CheckedEntry(normalizedURL: URLNormalizer.normalize(temporaryURL),
+                                             displayURL: temporaryURL, note: "")]
+        store.blockCheckedContent = true
+        precondition(store.interceptCheckedOpen(temporaryURL))
+        precondition(store.openTransient(store.checkedOpenPrompt!))
+        let temporaryID = store.presentedTabID!
+        precondition(temporaryID != parent.id && store.activeTabID == parent.id)
+        func temporarySource() -> PersonalToolsWorkspace.Source? {
+            store.personalToolsSource(tabID: temporaryID, livePageURL: temporaryURL, documentEpoch: epoch)
+        }
+        presentation.open(source: temporarySource())
+        let temporaryWorkspace = presentation.workspace!
+        precondition(presentation.validatedSource(for: temporaryWorkspace.id, against: temporarySource()) != nil)
+        store.updateMetadata(tabID: temporaryID, url: temporaryURL + "#B", title: "Temporary")
+        store.updateMetadata(tabID: temporaryID, url: temporaryURL, title: "Temporary")
+        precondition(presentation.validatedSource(for: temporaryWorkspace.id, against: temporarySource()) == nil)
+        presentation.workspace = nil
+        precondition(store.presentedTabID == temporaryID && store.activeTabID == parent.id && store.tabs.count == 1)
+
+        weak var released: PersonalToolsPresentation?
+        do {
+            let local = PersonalToolsPresentation()
+            released = local
+            local.open(source: captured)
+            local.workspace = nil
+        }
+        precondition(released == nil)
+        print("Personal Tools model: exact source, stale rejection, repeated presentation and browser return passed")
+    }
+}

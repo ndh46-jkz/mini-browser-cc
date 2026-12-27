@@ -352,6 +352,7 @@ struct TransientSession: Equatable {
     let initialKey: String
     var tab: BrowserTab
     var isPresented = true
+    var exactLocationRevision = UUID()
 }
 
 struct TransientNavigationIntent {
@@ -1288,6 +1289,14 @@ final class BrowserStore: ObservableObject {
         positions[id].map { tabs[$0] }
     }
 
+    // Read the existing exact-URL revision without creating a metadata intent or lease.
+    func exactLocationRevision(for id: TabID) -> UUID? {
+        if let session = transientSession, session.tab.id == id {
+            return session.exactLocationRevision
+        }
+        return metadataEpochs[id]
+    }
+
     // Only close and its inverse can prove all surviving URLs unchanged.
     private struct URLDelta {
         let removed: Set<UUID>
@@ -1445,6 +1454,7 @@ final class BrowserStore: ObservableObject {
                 }
                 session.tab.urlString = url
                 session.tab.title = title
+                session.exactLocationRevision = UUID()
                 transientSession = session
             } else if session.tab.title != title {
                 session.tab.title = title
