@@ -15,10 +15,16 @@ struct StateRegression {
             try benchmarkDiagnostics(in: dir)
             return
         }
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--resource-fixtures" {
+            try verifyResourceIdentity(in: dir, exportTo: URL(fileURLWithPath: CommandLine.arguments[2]))
+            return
+        }
         if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--ea-fixture" {
             try verifyOrganizer(in: dir, fixture: URL(fileURLWithPath: CommandLine.arguments[2]))
             return
         }
+        try verifyResourceIdentity(in: dir)
+        if CommandLine.arguments.contains("--resource-identity") { return }
         try verifyOrganizer(in: dir)
         try verifyIncrementalIndexes(in: dir)
         try benchmarkOrganizer(in: dir)
@@ -869,7 +875,7 @@ struct StateRegression {
         precondition(writerEntered.wait(timeout: .now() + 5) == .success)
         store.updateMetadata(tabID: tabs[0].id, url: tabs[0].urlString, title: "Newest")
         _ = try store.editOrganizer(.createTag("During write", assigningTo: tabs[1].id), at: store.organizerRevision)
-        _ = try store.saveTabNote("Persist after busy writer", on: tabs[1].id, url: tabs[1].urlString, replacing: nil)
+        _ = try store.saveTabNote("Persist after busy writer", on: tabs[1].id, at: store.organizerRevision)
         releaseWriter.signal()
         awaitCondition { firstFinished }
         let afterFlight = BrowserStore(documents: directory)
@@ -1081,6 +1087,161 @@ struct StateRegression {
         precondition(saved.activeTabID == popup.id && saved.tab(withID: popup.id)?.groupRootID == first.id)
     }
 
+    private static func verifyResourceIdentity(in base: URL, exportTo output: URL? = nil) throws {
+        let directory = try organizerDirectory(base, "resource-identity")
+        let store = BrowserStore(documents: directory)
+        let source = "https://example.test/Page?a=1&b=2#Post"
+        let redirect = "https://other.example.test/Page"
+        let a = store.openNewTab(urlString: source, bypassDedup: true)
+        let alias = store.openNewTab(urlString: source, bypassDedup: true)
+
+        @discardableResult
+        func edit(_ edit: BrowserStore.OrganizerEdit) throws -> BrowserStore.OrganizerUndo? {
+            try store.editOrganizer(edit, at: store.organizerRevision)
+        }
+        func rejectsStale(_ action: () throws -> Void) throws {
+            do {
+                try action()
+                preconditionFailure("Accepted a stale resource metadata intent")
+            } catch BrowserStore.OrganizerError.stale {}
+        }
+
+        try edit(.createTag("Resource", assigningTo: a.id))
+        let tag = store.tagCatalog.last!.id
+        try edit(.note(a.id, "Source"))
+        precondition(store.tab(withID: alias.id)?.note == "Source")
+        precondition(store.tab(withID: alias.id)?.tagIDs == [tag])
+        let original = store.organizerRevision
+        try edit(.note(alias.id, "Shared edit"))
+        try rejectsStale { _ = try store.saveTabNote("From stale alias", on: a.id, at: original) }
+
+        let variants = [
+            "https://example.test/Page?a=2&b=2#Post",
+            "https://example.test/Page?b=2&a=1#Post",
+            "https://example.test/Page?a=1&b=2#Other",
+            "https://example.test/page?a=1&b=2#Post",
+            "http://example.test/Page?a=1&b=2#Post",
+            "https://www.example.test/Page?a=1&b=2#Post",
+            "https://example.test/café",
+            "https://example.test/cafe\u{301}"
+        ]
+        precondition(ExactResourceURL(variants[6]) != ExactResourceURL(variants[7]))
+        let variantsTabs = variants.map { store.openNewTab(urlString: $0, bypassDedup: true) }
+        for tab in variantsTabs {
+            precondition(!tab.hasNote && !tab.hasTags)
+        }
+        let differentIdentity = variantsTabs[2]
+        precondition(differentIdentity.navigationKey == a.navigationKey)
+        try edit(.note(differentIdentity.id, "Different fragment"))
+        precondition(store.removeDuplicateTabs(activePiPTabID: a.id) > 0)
+        precondition(store.tab(withID: a.id)?.note == "Shared edit")
+        precondition(store.tab(withID: differentIdentity.id)?.note == "Different fragment")
+
+        let beforeNavigation = store.organizerRevision
+        let b = store.openNewTab(urlString: redirect, bypassDedup: true)
+        try edit(.note(b.id, "Destination"))
+        store.flushSaveState()
+        let stateURL = directory.appendingPathComponent("minibrowser_state.json")
+        let beforeV2 = try Data(contentsOf: stateURL)
+        store.updateMetadata(tabID: a.id, url: redirect, title: "Redirected")
+        precondition(store.tab(withID: a.id)?.note == "Destination")
+        precondition(store.tab(withID: a.id)?.tagIDs == nil)
+        try rejectsStale { _ = try store.saveTabNote("Wrong page", on: a.id, at: beforeNavigation) }
+        try rejectsStale { _ = try store.editOrganizer(.membership([a.id], add: [], remove: [tag]), at: beforeNavigation) }
+        store.flushSaveState()
+        let afterV2 = try Data(contentsOf: stateURL)
+        let extended = try JSONSerialization.jsonObject(with: afterV2) as! [String: Any]
+        precondition(extended["tabMetadataVersion"] as? Int == 2)
+        let archived = directory.appendingPathComponent("MiniCC-before-resource-metadata/minibrowser_state.json")
+        let archivedData = try Data(contentsOf: archived)
+        precondition(archivedData == beforeV2)
+        let restored = BrowserStore(documents: directory)
+        precondition(!restored.recoveryRequired && restored.tab(withID: a.id)?.note == "Destination")
+        restored.updateMetadata(tabID: a.id, url: source, title: "Returned")
+        precondition(restored.tab(withID: a.id)?.note == "Shared edit" && restored.tab(withID: a.id)?.tagIDs == [tag])
+        let rollbackDir = try organizerDirectory(base, "resource-rollback")
+        try archivedData.write(to: rollbackDir.appendingPathComponent("minibrowser_state.json"))
+        let rollback = BrowserStore(documents: rollbackDir)
+        precondition(rollback.tab(withID: a.id)?.note == "Shared edit" && rollback.tab(withID: b.id)?.note == "Destination")
+        var damaged = extended
+        damaged["sessionResourceMetadata"] = []
+        let invalid = try JSONSerialization.data(withJSONObject: damaged)
+        try invalid.write(to: stateURL)
+        let blocked = BrowserStore(documents: directory)
+        precondition(blocked.recoveryRequired)
+        blocked.flushSaveState()
+        let preserved = try Data(contentsOf: stateURL)
+        precondition(preserved == invalid)
+
+        // Exercise the original store without flushing over the intentionally damaged fixture.
+        store.updateMetadata(tabID: a.id, url: source, title: "Back")
+        precondition(store.tab(withID: a.id)?.note == "Shared edit")
+        try rejectsStale { _ = try store.saveTabNote("Old A draft", on: a.id, at: beforeNavigation) }
+        let twin = store.openNewTab(urlString: source, bypassDedup: true)
+        _ = store.requestTabClose(twin.id)
+        precondition(store.tab(withID: a.id)?.note == "Shared edit")
+        _ = store.requestTabClose(a.id, staged: true, undoable: true)
+        store.undoPendingTabClose()
+        precondition(store.tab(withID: a.id)?.note == "Shared edit")
+        _ = store.requestTabClose(a.id, undoable: true)
+        precondition(store.tab(withID: a.id) == nil)
+        precondition(store.undoLastAction())
+        precondition(store.tab(withID: a.id)?.note == "Shared edit")
+        let adopted = store.openChildTab(urlString: source, from: b, activate: true)
+        precondition(adopted.id == a.id && adopted.groupRootID == b.id && adopted.note == "Shared edit")
+        _ = store.requestTabClose(a.id, undoable: true)
+        store.dismissUndoFeedback(store.contentFeedback.actionID, on: .browser)
+        let reopened = store.openNewTab(urlString: source, bypassDedup: true)
+        precondition(!reopened.hasNote && !reopened.hasTags)
+
+        try edit(.note(reopened.id, "Draft source"))
+        store.beginMetadataDraft(for: reopened.exactResourceURL)
+        _ = store.requestTabClose(reopened.id)
+        let duringDraft = store.openNewTab(urlString: source, bypassDedup: true)
+        precondition(duringDraft.note == "Draft source")
+        _ = store.requestTabClose(duringDraft.id)
+        store.endMetadataDraft(for: reopened.exactResourceURL)
+        precondition(!store.openNewTab(urlString: source, bypassDedup: true).hasNote)
+
+        let collisionDir = try organizerDirectory(base, "resource-legacy-collision")
+        let collisionState = collisionDir.appendingPathComponent("minibrowser_state.json")
+        let otherTag = UUID()
+        let first = BrowserTab(urlString: source, title: "First", tagIDs: [tag], note: "First legacy note")
+        let second = BrowserTab(urlString: source, title: "Second", tagIDs: [otherTag], note: "Second legacy note")
+        let encoder = JSONEncoder()
+        let legacy: [String: Any] = [
+            "tabs": try JSONSerialization.jsonObject(with: encoder.encode([first, second])),
+            "activeTabID": second.id.uuidString, "checkedEntries": [], "adBlockMode": AdBlockMode.off.rawValue,
+            "tabMetadataVersion": 1, "tagCatalog": [
+                ["id": tag.uuidString, "name": "First"], ["id": otherTag.uuidString, "name": "Second"]
+            ]
+        ]
+        let legacyData = try JSONSerialization.data(withJSONObject: legacy)
+        try legacyData.write(to: collisionState)
+        let collision = BrowserStore(documents: collisionDir)
+        precondition(!collision.recoveryRequired)
+        for id in [first.id, second.id] {
+            precondition(collision.tab(withID: id)?.note == "First legacy note")
+            precondition(collision.tab(withID: id)?.tagIDs == [tag, otherTag])
+            precondition(collision.organizerRevision.alternateNotes(for: id) == ["Second legacy note"])
+        }
+        precondition(collision.removeDuplicateTabs() == 1)
+        collision.flushSaveState()
+        let savedCollision = BrowserStore(documents: collisionDir)
+        let winningID = savedCollision.tabs[0].id
+        precondition(savedCollision.tab(withID: winningID)?.note == "First legacy note")
+        precondition(savedCollision.organizerRevision.alternateNotes(for: winningID) == ["Second legacy note"])
+        let collisionArchive = collisionDir.appendingPathComponent("MiniCC-before-resource-metadata/minibrowser_state.json")
+        let rollbackCollision = try Data(contentsOf: collisionArchive)
+        precondition(rollbackCollision == legacyData)
+        if let output {
+            try archivedData.write(to: output.appendingPathComponent("rollback-v1.json"))
+            try afterV2.write(to: output.appendingPathComponent("resource-v2.json"))
+            try rollbackCollision.write(to: output.appendingPathComponent("collision-v1.json"))
+        }
+        print("Exact resource identity, ownership, lifecycle and rollback passed")
+    }
+
     private static func verifyIncrementalIndexes(in base: URL) throws {
         let directory = try organizerDirectory(base, "incremental")
         let oracleDir = try organizerDirectory(base, "rebuild")
@@ -1223,9 +1384,12 @@ struct StateRegression {
         let tag = store.tagCatalog.last!.id
         let snapshot = store.tabListSnapshot()
         let tagged = snapshot.organizerRows(query: "NHÃN", tag: tag, domain: "")
-        precondition(tagged.1 == [store.tabs[0].id])
+        let expectedTagged = snapshot.clusters.flatMap { [$0.root] + $0.children }
+            .filter { $0.exactResourceURL == store.tabs[0].exactResourceURL }.map(\.id)
+        precondition(tagged.1 == Set(expectedTagged))
+        precondition(tagged.0.map(\.id) == expectedTagged)
         let fresh = snapshot.rows(filter: .group, chip: tag.uuidString, collapsed: [])
-        precondition(fresh.map(\.id) == [store.tabs[0].id])
+        precondition(fresh.map(\.id) == expectedTagged)
         store.trimTabProjections()
         precondition(snapshot.rows(filter: .group, chip: tag.uuidString, collapsed: []).map(\.id) == fresh.map(\.id))
         print("Incremental/full index and projection oracle passed (seed 0xC0FFEE)")
@@ -1392,7 +1556,7 @@ extension StateRegression {
         let intent = store.organizerRevision
         let add = BrowserStore.OrganizerEdit.membership([a.id], add: [tag], remove: [])
         store.updateMetadata(tabID: a.id, url: "https://example.test/path#B", title: "Changed")
-        try stale { _ = try store.saveTabNote("draft", on: a.id, url: a.urlString, replacing: nil) }
+        try stale { _ = try store.saveTabNote("draft", on: a.id, at: intent) }
         try stale { _ = try store.editOrganizer(add, at: intent) }
         let editor = store.organizerRevision
         let rename = try edit(.renameTag(tag, "Renamed"))
@@ -1436,7 +1600,7 @@ extension StateRegression {
         precondition(store.tab(withID: b.id) == nil)
         if case .blocked = drop() {} else { preconditionFailure("Closed destination") }
         try stale { _ = try store.editOrganizer(.reparent([a.id], to: b.id), at: old) }
-        try stale { _ = try store.saveTabNote("closed", on: b.id, url: b.urlString, replacing: nil) }
+        try stale { _ = try store.saveTabNote("closed", on: b.id, at: old) }
 
         try edit(.reparent([a.id], to: c.id))
         let folder = BookmarkFolder(name: "Root")
@@ -1571,11 +1735,12 @@ extension StateRegression {
 
         try apply(.note(leaf.id, "Tab note"))
         let withNote = store.tabListSnapshot()
-        let noteUndo = try store.saveTabNote("Edited", on: leaf.id, url: leaf.urlString, replacing: "Tab note")!
+        let noteIntent = store.organizerRevision
+        let noteUndo = try store.saveTabNote("Edited", on: leaf.id, at: noteIntent)!
         precondition(store.tabListSnapshot() === withNote)
         precondition(store.checkedEntries == [checked])
         do {
-            _ = try store.saveTabNote("Stale", on: leaf.id, url: leaf.urlString, replacing: "Tab note")
+            _ = try store.saveTabNote("Stale", on: leaf.id, at: noteIntent)
             preconditionFailure("Stale note was accepted")
         } catch {}
         try store.undoOrganizer(noteUndo)
@@ -1633,12 +1798,14 @@ extension StateRegression {
         precondition(store.tab(withID: leaf.id) == beforeClose)
 
         let duplicate = store.openNewTab(urlString: leaf.urlString, title: "Duplicate", activate: false, bypassDedup: true)
+        precondition(store.tab(withID: duplicate.id)?.note == "Keep this")
         try apply(.note(duplicate.id, "Second source"))
+        precondition(store.tab(withID: leaf.id)?.note == "Second source")
         try apply(.membership([duplicate.id], add: [store.tagCatalog[0].id], remove: []))
         let removed = store.removeDuplicateTabs()
         precondition(removed == 1)
         let merged = store.tabs.first { $0.urlString == leaf.urlString }!
-        precondition(merged.note?.contains("Keep this") == true && merged.note?.contains("Second source") == true)
+        precondition(merged.note == "Second source")
         precondition(Set(merged.tagIDs ?? []).count == 3)
         let catalog = store.tagCatalog
         let imported = store.importURLsFromText("https://example.invalid/new")
@@ -1756,20 +1923,21 @@ extension StateRegression {
         let noteChild = BrowserTab(urlString: "https://example.test/p11-child", title: "P11 Child", groupRootID: noteParent.id)
         noteStore.replaceTabs([noteParent, noteChild])
         noteStore.selectTab(noteChild.id)
-        let createdChildNote = try noteStore.saveTabNote("Ghi chu con", on: noteChild.id, url: noteChild.urlString, replacing: nil)
+        let beforeChildNote = noteStore.organizerRevision
+        let createdChildNote = try noteStore.saveTabNote("Ghi chu con", on: noteChild.id, at: beforeChildNote)
         precondition(createdChildNote != nil && noteStore.tab(withID: noteChild.id)?.note == "Ghi chu con")
         precondition(noteStore.tab(withID: noteParent.id)?.note == nil)
-        let createdParentNote = try noteStore.saveTabNote("Ghi chu me", on: noteParent.id, url: noteParent.urlString, replacing: nil)
+        let createdParentNote = try noteStore.saveTabNote("Ghi chu me", on: noteParent.id, at: noteStore.organizerRevision)
         precondition(createdParentNote != nil && noteStore.tab(withID: noteParent.id)?.note == "Ghi chu me")
         do {
-            _ = try noteStore.saveTabNote("Xung dot", on: noteChild.id, url: noteChild.urlString, replacing: nil)
+            _ = try noteStore.saveTabNote("Xung dot", on: noteChild.id, at: beforeChildNote)
             preconditionFailure("Expected stale note save rejection")
         } catch {
             precondition(noteStore.tab(withID: noteChild.id)?.note == "Ghi chu con")
         }
-        _ = try noteStore.saveTabNote("Ghi chu con sua", on: noteChild.id, url: noteChild.urlString, replacing: "Ghi chu con")
+        _ = try noteStore.saveTabNote("Ghi chu con sua", on: noteChild.id, at: noteStore.organizerRevision)
         precondition(noteStore.tab(withID: noteChild.id)?.note == "Ghi chu con sua")
-        _ = try noteStore.saveTabNote("   ", on: noteChild.id, url: noteChild.urlString, replacing: "Ghi chu con sua")
+        _ = try noteStore.saveTabNote("   ", on: noteChild.id, at: noteStore.organizerRevision)
         precondition(noteStore.tab(withID: noteChild.id)?.note == nil && noteStore.tab(withID: noteParent.id)?.note == "Ghi chu me")
 
         // EA-P1.1 v2: UN-01 close-with-Undo restore intent (active checked, active child in branch, background lazy, rapid switch)
@@ -2517,7 +2685,7 @@ extension StateRegression {
         let sbGroup = BrowserTab(urlString: "https://example.test/grp", title: "Grp", groupRootID: sbM4.id, groupTag: "reading")
         let sbAdopted = BrowserTab(urlString: "https://example.test/ad", title: "Ad", groupRootID: sbM4.id, wasAdopted: true)
         sbStore4.replaceTabs([sbM4, sbNote, sbTag, sbGroup, sbAdopted])
-        _ = try sbStore4.saveTabNote("Keep me", on: sbNote.id, url: sbNote.urlString, replacing: nil)
+        _ = try sbStore4.saveTabNote("Keep me", on: sbNote.id, at: sbStore4.organizerRevision)
         precondition(sbStore4.selectTab(sbM4.id))
         precondition(!sbStore4.closeSmartBackChild(sbNote.id))
         precondition(sbStore4.tab(withID: sbNote.id)?.note == "Keep me")
