@@ -75,11 +75,8 @@ final class WebViewPool: ObservableObject {
                                        store: BrowserStore,
                                        searchEngine: SearchEngine,
                                        rulesReady: Bool) {
-        guard entries[tabID] === wv else {
-            pendingInitialLoads.removeValue(forKey: tabID)
-            initialLoads.removeValue(forKey: tabID)
-            return
-        }
+        // An obsolete callback must not clear a replacement view's pending load.
+        guard entries[tabID] === wv else { return }
         guard let current = store.tabForRendering(tabID) else {
             pendingInitialLoads.removeValue(forKey: tabID)
             initialLoads.removeValue(forKey: tabID)
@@ -269,7 +266,7 @@ final class WebViewPool: ObservableObject {
         }
         bridge.onOpenExternal = { [weak self, weak store] url, newTab in
             guard let self, let store, store.activeTabID == tabID, store.presentedTabID == tabID,
-                  let source = store.tabs.first(where: { $0.id == tabID && !$0.isHome }),
+                  let source = store.tab(withID: tabID), !source.isHome,
                   let sourceWebView = self.entries[tabID] else { return }
             guard !store.interceptCheckedOpen(url.absoluteString) else { return }
             if newTab {
@@ -480,11 +477,14 @@ final class WebViewPool: ObservableObject {
             bridge.invalidateDocument()
             bridge.webView = nil
         }
-        // Pool eviction can run while SwiftUI is updating a UIViewRepresentable.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.bridges[tabID] == nil,
-                  self.extensionTrustRequests[tabID] != nil else { return }
-            self.extensionTrustRequests.removeValue(forKey: tabID)
+        // Most batch closes never mounted a WebView. Avoid queuing an empty
+        // main-thread callback for each tab. Keep deferred publication on eviction.
+        if extensionTrustRequests[tabID] != nil {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.bridges[tabID] == nil,
+                      self.extensionTrustRequests[tabID] != nil else { return }
+                self.extensionTrustRequests.removeValue(forKey: tabID)
+            }
         }
         if let wv = entries.removeValue(forKey: tabID) {
             Diagnostics.shared.count(.webViewRemove)

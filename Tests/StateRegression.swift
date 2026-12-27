@@ -20,6 +20,7 @@ struct StateRegression {
             return
         }
         try verifyOrganizer(in: dir)
+        try verifyIncrementalIndexes(in: dir)
         try benchmarkOrganizer(in: dir)
         let main = dir.appendingPathComponent("minibrowser_state.json")
         let backup = main.appendingPathExtension("bak")
@@ -1078,6 +1079,156 @@ struct StateRegression {
         reopened.flushSaveState()
         let saved = BrowserStore(documents: directory)
         precondition(saved.activeTabID == popup.id && saved.tab(withID: popup.id)?.groupRootID == first.id)
+    }
+
+    private static func verifyIncrementalIndexes(in base: URL) throws {
+        let directory = try organizerDirectory(base, "incremental")
+        let oracleDir = try organizerDirectory(base, "rebuild")
+        var store = BrowserStore(documents: directory)
+        let oracle = BrowserStore(documents: oracleDir)
+        var seed: UInt64 = 0xC0FFEE
+        func pick<T>(_ values: [T]) -> T {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return values[Int(seed >> 32) % values.count]
+        }
+        var known = Set<UUID>()
+        func check(_ step: Int) {
+            let current = store.tabs
+            let ids = Set(current.map(\.id))
+            let roots = Set(current.filter { $0.groupRootID == nil }.map(\.id))
+            precondition(!ids.isEmpty && ids.count == current.count)
+            precondition(current.allSatisfy { $0.groupRootID.map(roots.contains) ?? true })
+            precondition(store.activeTabID.map(ids.contains) == true)
+            // First replacement may select a new first tab and stamp its MRU.
+            // Reapply the exact input once selection is valid for this set.
+            oracle.replaceTabs(current)
+            oracle.replaceTabs(current)
+            precondition(oracle.tabs == current)
+            known.formUnion(ids)
+            precondition(store.duplicateTabCount == oracle.duplicateTabCount)
+            for id in known {
+                precondition(store.tab(withID: id) == current.first { $0.id == id })
+                precondition(store.tab(withID: id) == oracle.tab(withID: id))
+                precondition(store.childTabs(of: id) == oracle.childTabs(of: id))
+                precondition(store.hasChildren(id) == oracle.hasChildren(id))
+            }
+            for tab in current {
+                let url = tab.urlString
+                precondition(store.bestExistingTab(matching: url) == oracle.bestExistingTab(matching: url))
+                precondition(store.bestExistingTab(matching: url, excluding: tab.id) ==
+                             oracle.bestExistingTab(matching: url, excluding: tab.id))
+            }
+            let a = store.tabListSnapshot(), b = oracle.tabListSnapshot()
+            let collapsed = Set(current.prefix(3).map(\.id))
+            let query = ["", "Việt", "VIỆT", "tiếng", "example", "🔎"][step % 6]
+            let domain = step.isMultiple(of: 2) ? "" : "a.example"
+            let matches = query.isEmpty ? nil : Set(b.search(query).map(\.id))
+            let expected = b.clusters.flatMap { [$0.root] + $0.children }.filter {
+                (matches?.contains($0.id) ?? true) && (domain.isEmpty || b.domain(for: $0) == domain)
+            }
+            let (rows, visible) = a.organizerRows(query: query, tag: nil, domain: domain)
+            precondition(rows.map(\.id) == expected.map(\.id) && visible == Set(expected.map(\.id)))
+            precondition(a.domains == b.domains)
+            for hidden in [collapsed, collapsed, [], collapsed] {
+                let actual = a.rows(filter: .domain, chip: domain, collapsed: hidden)
+                let full = TabListSnapshot.flatRows(in: b.clusters(filter: .domain, chip: domain, activeRootID: nil),
+                                                    collapsed: hidden)
+                precondition(actual.count == full.count)
+                for (row, reference) in zip(actual, full) {
+                    // Selection timestamps are deliberately outside the display snapshot.
+                    var display = row.tab
+                    display.lastAccessedAt = reference.tab.lastAccessedAt
+                    precondition(display == reference.tab && row.isChild == reference.isChild &&
+                                 row.isExpanded == reference.isExpanded && row.childCount == reference.childCount)
+                }
+            }
+            if step.isMultiple(of: 13) { store.trimTabProjections() }
+        }
+
+        let root = BrowserTab(urlString: "https://a.example/root", title: "Tiếng Việt")
+        store.replaceTabs([root])
+        _ = store.requestTabClose(root.id, undoable: true)
+        check(0)
+        precondition(store.undoLastAction())
+        check(1)
+        #if canImport(Combine)
+        var publications = 0
+        let subscription = store.objectWillChange.sink { _ in publications += 1 }
+        defer { subscription.cancel() }
+        store.updateMetadata(tabID: root.id, url: root.urlString, title: "Updated")
+        precondition(publications == 1)
+        store.updateMetadata(tabID: root.id, url: root.urlString, title: "Updated")
+        precondition(publications == 1)
+        #endif
+        let adopted = store.openNewTab(urlString: "https://a.example/adopt", activate: false)
+        let frozen = store.organizerRevision
+        let child = store.openChildTab(urlString: adopted.urlString, from: root, activate: false)
+        precondition(child.id == adopted.id && child.groupRootID == root.id)
+        check(2)
+        do {
+            _ = try store.editOrganizer(.reparent([child.id], to: nil), at: frozen)
+            preconditionFailure("Stale adoption intent")
+        } catch BrowserStore.OrganizerError.stale {}
+        precondition(store.undoLastAction())
+        check(3)
+        for step in 4..<164 {
+            let all = store.tabs
+            let roots = all.filter { $0.groupRootID == nil }
+            let parent = pick(roots)
+            let leaves = all.filter { !store.hasChildren($0.id) }
+            let leaf = pick(leaves)
+            let url = "https://a.example/\(step % 11)"
+            switch pick(Array(0..<12)) {
+            case 0, 1:
+                _ = store.openNewTab(urlString: url, title: "Việt 🔎", activate: false, bypassDedup: true)
+            case 2, 3:
+                _ = store.openChildTab(urlString: url, from: parent, activate: true, bypassDedup: true)
+            case 4:
+                store.updateMetadata(tabID: leaf.id, url: url, title: "Tiếng Việt \(step)")
+            case 5:
+                if leaf.id != parent.id {
+                    _ = try store.editOrganizer(.reparent([leaf.id], to: parent.id), at: store.organizerRevision)
+                }
+            case 6:
+                if let child = all.first(where: { $0.groupRootID != nil }) {
+                    _ = try store.editOrganizer(.promote(child.id), at: store.organizerRevision)
+                }
+            case 7:
+                if let branch = roots.first(where: { store.hasChildren($0.id) }) {
+                    _ = try store.editOrganizer(.dissolve(branch.id), at: store.organizerRevision)
+                }
+            case 8:
+                store.detachChildTab(leaf.id)
+            case 9:
+                let close = store.requestTabClose(parent.id, undoable: true)
+                if let close { precondition(store.confirmTabClose(close, choice: pick([.branch, .promote, .dissolve]))) }
+                check(step)
+                precondition(store.undoLastAction())
+            case 10:
+                _ = store.requestTabClose(leaf.id, staged: true)
+                if step.isMultiple(of: 2) { store.undoPendingTabClose() } else { store.commitPendingTabCloses() }
+            default:
+                store.selectTab(leaf.id)
+            }
+            check(step)
+            if step.isMultiple(of: 41) {
+                store.flushSaveState()
+                let restored = BrowserStore(documents: directory)
+                precondition(restored.tabs == store.tabs && restored.activeTabID == store.activeTabID)
+                store = restored
+                check(step)
+            }
+        }
+        _ = try store.editOrganizer(.createTag("Nhãn", assigningTo: store.tabs[0].id), at: store.organizerRevision)
+        let tag = store.tagCatalog.last!.id
+        let snapshot = store.tabListSnapshot()
+        let tagged = snapshot.organizerRows(query: "NHÃN", tag: tag, domain: "")
+        precondition(tagged.1 == [store.tabs[0].id])
+        let fresh = snapshot.rows(filter: .group, chip: tag.uuidString, collapsed: [])
+        precondition(fresh.map(\.id) == [store.tabs[0].id])
+        store.trimTabProjections()
+        precondition(snapshot.rows(filter: .group, chip: tag.uuidString, collapsed: []).map(\.id) == fresh.map(\.id))
+        print("Incremental/full index and projection oracle passed (seed 0xC0FFEE)")
     }
 
     private static func verifyTabIndex(in directory: URL) {
