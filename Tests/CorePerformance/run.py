@@ -8,7 +8,9 @@ import tempfile
 here = pathlib.Path(__file__).resolve().parent
 linux = platform.system() == 'Linux'
 subprocess.run(['swiftc', '--version'], check=True)
-for ref in sys.argv[1:] or ['WORKTREE']:
+catalog = '--catalog' in sys.argv[1:]
+refs = [arg for arg in sys.argv[1:] if arg != '--catalog']
+for ref in refs or ['WORKTREE']:
     def source(file):
         path = 'MiniBrowserCC/' + file + '.swift'
         if ref == 'WORKTREE':
@@ -47,9 +49,15 @@ for ref in sys.argv[1:] or ['WORKTREE']:
             cmd += ['-D', 'PRE_ORGANIZER']
         if 'func rows(filter:' in model:
             cmd += ['-D', 'CACHED_ROWS']
+        if catalog:
+            cmd += ['-D', 'CATALOG_BENCHMARK']
+            if 'func saveResource(' in model:
+                cmd += ['-D', 'SPARSE_CATALOG']
         print('source', ref, flush=True)
         subprocess.run(cmd, check=True)
         binary = [str(root/'bench')]
+        if catalog:
+            binary.append('--catalog')
         if linux and pathlib.Path('/usr/bin/time').exists():
             binary = ['/usr/bin/time', '-f', 'Peak RSS (process KiB): %M'] + binary
         subprocess.run(binary, check=True)
