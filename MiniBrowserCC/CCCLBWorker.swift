@@ -114,10 +114,11 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         view.callAsyncJavaScript("void window.ccclbCapture.start(url, count, budgetMs); return true;",
                                  arguments: ["url": url, "count": preset.rawValue,
                                              "budgetMs": Int(remaining * 1000)],
-                                 in: nil, contentWorld: Self.world) { [weak self, weak view] result in
+                                 in: nil, in: Self.world,
+                                 completionHandler: { [weak self, weak view] (result: Result<Any, Error>) in
             guard let self, let view, self.webView === view, case .failure = result else { return }
             self.send(.failure(.worker))
-        }
+        })
     }
 
     func webView(_ view: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {

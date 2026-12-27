@@ -103,7 +103,8 @@ final class CCCLBSourceReader {
         }
         if selection == -1 { inspectedView = view }
         view.callAsyncJavaScript(script, arguments: ["token": ticket.job.uuidString, "selection": selection],
-                                 in: nil, contentWorld: Self.world) { [weak self, weak view] result in
+                                 in: nil, in: Self.world,
+                                 completionHandler: { [weak self, weak view] (result: Result<Any, Error>) in
             guard let self, authority() else { return }
             guard let view, self.mountedView(source.tabID) === view,
                   self.presentation.validatedSource(for: self.workspace.id, against: self.currentSource()) == source,
@@ -118,6 +119,6 @@ final class CCCLBSourceReader {
             }
             if selection != -1 { self.inspectedView = nil }
             completion(.success((response, source)))
-        }
+        })
     }
 }
