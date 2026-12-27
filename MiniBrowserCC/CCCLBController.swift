@@ -10,6 +10,17 @@ final class CCCLBController: ObservableObject {
     @Published private(set) var preview: CCCLBPreview?
     private(set) var sourceReleased = false
 
+    enum SaveState: Equatable {
+        case ready, saving, saved, failed(VaultError)
+    }
+
+    @Published private(set) var saveState: SaveState = .ready
+    private let store: BrowserStore
+    private let workspaceIsCurrent: () -> Bool
+    private var vaultIntent: BrowserStore.VaultIntent?
+
+    var canSavePreview: Bool { vaultIntent != nil }
+
     private static var owner: CCCLBController?
     private let workspace: PersonalToolsWorkspace
     private let source: CCCLBSourceReader
@@ -26,10 +37,13 @@ final class CCCLBController: ObservableObject {
     private var initializationTiming: Diagnostics.Timing?
     private var finalizeBegan: TimeInterval?
 
-    init(workspace: PersonalToolsWorkspace, source: CCCLBSourceReader, isPiPActive: @escaping () -> Bool) {
+    init(workspace: PersonalToolsWorkspace, source: CCCLBSourceReader, isPiPActive: @escaping () -> Bool,
+         store: BrowserStore, workspaceIsCurrent: @escaping () -> Bool) {
         self.workspace = workspace
         self.source = source
         self.isPiPActive = isPiPActive
+        self.store = store
+        self.workspaceIsCurrent = workspaceIsCurrent
     }
 
     func appear() { visible = true }
@@ -37,7 +51,25 @@ final class CCCLBController: ObservableObject {
     func disappeared() {
         visible = false
         preview = nil
+        vaultIntent = nil
         cancel(.dismissed)
+    }
+
+    func savePreview(jobID: UUID) {
+        guard visible, workspaceIsCurrent(), phase == .previewReady,
+              saveState != .saving, saveState != .saved,
+              let preview, preview.jobID == jobID,
+              let vaultIntent, vaultIntent.id == jobID, vaultIntent.source == preview.sourcePage else { return }
+        saveState = .saving
+        let background = VaultBackgroundActivity()
+        store.saveVault(vaultIntent, capture: preview.capture, jpeg: preview.jpeg) { [weak self] result in
+            background.end()
+            guard let self, self.preview?.jobID == jobID else { return }
+            switch result {
+            case .success: self.saveState = .saved
+            case .failure(let error): self.saveState = .failed(error)
+            }
+        }
     }
 
     func start() {
@@ -99,6 +131,7 @@ final class CCCLBController: ObservableObject {
         guard !isPiPActive() else { finish(ticket, reason: .pip); return }
         let id = UUID()
         guard lifecycle.load(ticket, worker: id) else { return }
+        vaultIntent = store.vaultIntent(job: ticket.job, tab: input.sourceTab, source: input.sourcePage)
         source.releaseAuthority()
         sourceReleased = true
         self.input = input
@@ -166,7 +199,8 @@ final class CCCLBController: ObservableObject {
             lifecycle.discardPendingPreview(reason: reason)
         }
         if let ticket = lifecycle.ticket { finish(ticket, reason: reason) }
-        if reason == .memory || reason == .background, preview != nil {
+        if (reason == .memory || (reason == .background && saveState != .saving)), preview != nil {
+            vaultIntent = nil
             preview = nil
             phase = .stopped(reason)
         }
@@ -229,6 +263,7 @@ final class CCCLBController: ObservableObject {
             }
             self.totalTiming = nil
             self.worker = nil
+            if self.lifecycle.phase != .previewReady { self.vaultIntent = nil }
             Self.owner = nil
             if self.visible, UIApplication.shared.applicationState != .background {
                 self.preview = self.lifecycle.phase == .previewReady ? preview : nil

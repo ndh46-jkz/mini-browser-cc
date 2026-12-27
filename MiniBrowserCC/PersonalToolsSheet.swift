@@ -7,14 +7,22 @@ struct PersonalToolsSheetHost: View {
     let currentSource: () -> PersonalToolsWorkspace.Source?
     let mountedView: (TabID) -> WKWebView?
     let isPiPActive: () -> Bool
+    let store: BrowserStore
+    let openVaultSource: (ExactResourceURL) -> Void
+    @State private var pendingVaultSource: ExactResourceURL? = nil
 
     var body: some View {
         Color.clear
             .allowsHitTesting(false)
             .accessibilityHidden(true)
-            .sheet(item: $presentation.workspace) { workspace in
+            .sheet(item: $presentation.workspace, onDismiss: {
+                guard let source = pendingVaultSource else { return }
+                pendingVaultSource = nil
+                openVaultSource(source)
+            }) { workspace in
                 PersonalToolsSheet(workspace: workspace, presentation: presentation, currentSource: currentSource,
-                                   mountedView: mountedView, isPiPActive: isPiPActive)
+                                   mountedView: mountedView, isPiPActive: isPiPActive, store: store,
+                                   queueVaultSource: { pendingVaultSource = $0 })
             }
     }
 }
@@ -26,6 +34,8 @@ private struct PersonalToolsSheet: View {
     let currentSource: () -> PersonalToolsWorkspace.Source?
     let mountedView: (TabID) -> WKWebView?
     let isPiPActive: () -> Bool
+    let store: BrowserStore
+    let queueVaultSource: (ExactResourceURL) -> Void
 
     var body: some View {
         NavigationStack {
@@ -33,7 +43,7 @@ private struct PersonalToolsSheet: View {
                 Section {
                     NavigationLink {
                         CCCLBWorkspaceView(workspace: workspace, presentation: presentation, currentSource: currentSource,
-                                           mountedView: mountedView, isPiPActive: isPiPActive, done: { dismiss() })
+                                           mountedView: mountedView, isPiPActive: isPiPActive, store: store, done: { dismiss() })
                     } label: {
                         Label("CCCLB", systemImage: "film")
                     }
@@ -44,6 +54,14 @@ private struct PersonalToolsSheet: View {
                     } else if workspace.source?.document == nil {
                         Text("Trang nguồn chưa sẵn sàng. Hãy tải lại trang rồi thử lại.")
                     }
+                }
+                NavigationLink {
+                    VaultView(store: store, openSource: { source in
+                        queueVaultSource(source)
+                        dismiss()
+                    })
+                } label: {
+                    Label("Kho", systemImage: "archivebox")
                 }
             }
             .navigationTitle("Công cụ cá nhân")

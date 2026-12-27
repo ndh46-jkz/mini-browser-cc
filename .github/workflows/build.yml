@@ -94,12 +94,12 @@ jobs:
 
       - name: Test browser state
         run: |
-          swiftc -O MiniBrowserCC/Diagnostics.swift MiniBrowserCC/Models.swift Tests/StateRegression.swift -o "$RUNNER_TEMP/state-tests"
+          swiftc -O MiniBrowserCC/Diagnostics.swift MiniBrowserCC/Models.swift MiniBrowserCC/VaultStorage.swift MiniBrowserCC/CCCLBImage.swift Tests/StateRegression.swift -o "$RUNNER_TEMP/state-tests"
           "$RUNNER_TEMP/state-tests" "$RUNNER_TEMP/state.json"
 
       - name: Test Personal Tools workspace
         run: |
-          swiftc -O MiniBrowserCC/Diagnostics.swift MiniBrowserCC/Models.swift MiniBrowserCC/PersonalToolsWorkspace.swift Tests/PersonalToolsRegression.swift -o "$RUNNER_TEMP/personal-tools-tests"
+          swiftc -O MiniBrowserCC/Diagnostics.swift MiniBrowserCC/Models.swift MiniBrowserCC/VaultStorage.swift MiniBrowserCC/CCCLBImage.swift MiniBrowserCC/PersonalToolsWorkspace.swift Tests/PersonalToolsRegression.swift -o "$RUNNER_TEMP/personal-tools-tests"
           "$RUNNER_TEMP/personal-tools-tests"
           node Tests/PersonalToolsRoutingRegression.js
 
@@ -108,6 +108,24 @@ jobs:
           swiftc -O MiniBrowserCC/CCCLBJob.swift MiniBrowserCC/CCCLBImage.swift Tests/CCCLBLifecycleRegression.swift -o "$RUNNER_TEMP/ccclb-tests"
           "$RUNNER_TEMP/ccclb-tests"
           node Tests/CCCLBRegression.js
+
+      - name: Test Vault transaction and recovery
+        run: |
+          swiftc -O MiniBrowserCC/Diagnostics.swift MiniBrowserCC/Models.swift MiniBrowserCC/VaultStorage.swift MiniBrowserCC/CCCLBImage.swift Tests/VaultRegression.swift -o "$RUNNER_TEMP/vault-tests"
+          "$RUNNER_TEMP/vault-tests" "$RUNNER_TEMP/vault-fixtures"
+
+      - name: Check out exact Phase 06 Vault rollback reader
+        uses: actions/checkout@v5
+        with:
+          ref: 0edb701e639c6728947821ccc4b165752a0bd22c
+          path: phase06
+          persist-credentials: false
+          sparse-checkout: MiniBrowserCC
+
+      - name: Verify Phase 06 rejects Vault primary and fallback
+        run: |
+          swiftc -O phase06/MiniBrowserCC/Diagnostics.swift phase06/MiniBrowserCC/Models.swift Tests/VaultRollbackReader.swift -o "$RUNNER_TEMP/vault-rollback"
+          "$RUNNER_TEMP/vault-rollback" "$RUNNER_TEMP/vault-fixtures"
 
       - name: Test diagnostics bounds and WebView scripts
         run: |

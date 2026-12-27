@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import UIKit
 import WebKit
@@ -9,6 +10,7 @@ struct CCCLBPreview {
     let report: CCCLBReport
     let jpeg: Data
     let image: UIImage
+    let capture: VaultCapture
 
     init?(input: CCCLBInput, report: CCCLBReport, base64: String) {
         guard report.isUsable(for: input.preset), let decoded = CCCLBImage.decode(base64) else { return nil }
@@ -18,6 +20,10 @@ struct CCCLBPreview {
         self.report = report
         self.jpeg = decoded.jpeg
         self.image = UIImage(cgImage: decoded.frame)
+        self.capture = VaultCapture(id: input.ticket.job, source: input.sourcePage, created: Date(),
+                                    preset: input.preset.rawValue, validFrames: report.frames.filter { $0.status == .valid }.count,
+                                    width: decoded.frame.width, height: decoded.frame.height, bytes: decoded.jpeg.count,
+                                    checksum: Data(SHA256.hash(data: decoded.jpeg)))
     }
 }
 
