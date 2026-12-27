@@ -50,6 +50,35 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
     }
 
     private(set) var pageEpoch = CallbackEpoch()
+    private weak var committedNavigation: WKNavigation?
+    private var finishedPageEpoch: UUID?
+    private var toolSourceWatch: (id: UUID, location: UUID)?
+
+    func watchToolSource(in view: WKWebView) -> (() -> Void)? {
+        guard observes(view) else { return nil }
+        let id = UUID()
+        toolSourceWatch = (id, UUID())
+        // Observe byte-distinct events before the browser's coalesced model sync.
+        // Only the selected source is watched, while it can still be read.
+        let observer = view.observe(\.url, options: [.old, .new]) { [weak self] view, change in
+            guard let self, self.observes(view), self.toolSourceWatch?.id == id else { return }
+            let old = (change.oldValue ?? nil)?.absoluteString ?? ""
+            let new = (change.newValue ?? nil)?.absoluteString ?? ""
+            if !old.utf8.elementsEqual(new.utf8) { self.toolSourceWatch?.location = UUID() }
+        }
+        return { [weak self] in
+            observer.invalidate()
+            if self?.toolSourceWatch?.id == id { self?.toolSourceWatch = nil }
+        }
+    }
+
+    func readableToolDocument(in view: WKWebView) -> (epoch: UUID, location: UUID)? {
+        guard observes(view), finishedPageEpoch == pageEpoch.value,
+              currentNavigation == nil, provisionalNavigation == nil, !view.isLoading,
+              view.backForwardList.currentItem != nil, let toolSourceWatch else { return nil }
+        return (pageEpoch.value, toolSourceWatch.location)
+    }
+
     private var queuedSnapshot: (epoch: UUID, metadata: Bool)?
     private var observations: [NSKeyValueObservation] = []
 
@@ -281,6 +310,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         explicitTarget = nil
         restoredTarget = nil
         linkGesture = nil
+        committedNavigation = nil
         navigationTiming = Diagnostics.shared.begin(operation: true)
         Diagnostics.shared.point(.navigationStart, in: navigationTiming)
         commitTiming = nil
@@ -392,6 +422,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         provisionalNavigation = nil
         scheduleSnapshot(webView, metadata: true)
         Diagnostics.shared.end(.navigationCommit, navigationTiming)
+        committedNavigation = navigation
         commitTiming = Diagnostics.shared.begin(in: navigationTiming)
         bridge?.invalidateDocument()
         selectedController(for: webView)?.cancelStallTimer()
@@ -488,6 +519,12 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
                 store.showSeenToastIfNeeded(for: target)
             }
         }
+        // Require a matching commit and finish. A provisional failure does not
+        // grant tool access to the previous page under the new epoch.
+        if committedNavigation === navigation {
+            finishedPageEpoch = pageEpoch.value
+        }
+        committedNavigation = nil
         Diagnostics.shared.end(.navigationFinish, commitTiming)
         if initialChildNavigation === navigation {
             initialChildHistory.recordInitial(webView.backForwardList.currentItem)

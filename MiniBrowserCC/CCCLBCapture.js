@@ -1,0 +1,368 @@
+// Capture core adapted from CCCLB G.2.3D1.0 (see Phase 06 checkpoint).
+(() => {
+    'use strict';
+    const state = { stop: false, shots: [], box: null };
+    const now = () => performance.now();
+    const emit = (phase, fields = {}) => {
+        if (!state.stop) window.webkit.messageHandlers.ccclb.postMessage({ phase, ...fields });
+    };
+    const fail = code => { throw new Error(code); };
+    let video = document.getElementById('v');
+    let sleepTimer, rejectSleep, cancelFrame, grid;
+    let protectedMedia = false;
+    const sleep = ms => new Promise((resolve, reject) => {
+        rejectSleep = reject;
+        sleepTimer = setTimeout(() => {
+            rejectSleep = null;
+            resolve();
+        }, ms);
+    });
+    const clearCanvas = canvas => { canvas.width = canvas.height = 0; };
+    function releaseVideo() {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+    }
+    function cancel() {
+        if (state.stop) return true;
+        state.stop = true;
+        clearTimeout(sleepTimer);
+        rejectSleep?.(new Error('cancel'));
+        rejectSleep = null;
+        cancelFrame?.();
+        releaseVideo();
+        for (const shot of state.shots) if (shot?.canvas) clearCanvas(shot.canvas);
+        state.shots = [];
+        if (grid) clearCanvas(grid);
+        grid = null;
+        return true;
+    }
+
+    function check(end) {
+        if (state.stop) fail('cancel');
+        if (protectedMedia || video.error || video.mediaKeys) fail('access');
+        if (now() >= end) fail('deadline');
+    }
+
+    async function openPlayer(url, end) {
+        const next = video.cloneNode(false);
+        next.removeAttribute('src');
+        releaseVideo();
+        video.replaceWith(next);
+        video = next;
+        video.crossOrigin = 'anonymous';
+        video.muted = true;
+        video.disablePictureInPicture = true;
+        video.disableRemotePlayback = true;
+        video.addEventListener('encrypted', () => {
+            if (video !== next) return;
+            protectedMedia = true;
+            releaseVideo();
+        }, { once: true });
+        video.src = url;
+        video.load();
+        video.play().catch(() => {});
+        try {
+            while (video.readyState < 2 || !video.videoWidth) {
+                check(end);
+                await sleep(100);
+            }
+            check(end);
+        } finally {
+            video.pause();
+        }
+    }
+
+    function signature(canvas) {
+        const small = document.createElement('canvas');
+        small.width = 32;
+        small.height = 18;
+        try {
+            const ctx = small.getContext('2d', { willReadFrequently: true });
+            ctx.drawImage(canvas, 0, 0, 32, 18);
+            return ctx.getImageData(0, 0, 32, 18).data;
+        } finally {
+            clearCanvas(small);
+        }
+    }
+
+    function same(a, b) {
+        if (!a || !b || a.length !== b.length) return false;
+        let sum = 0;
+        for (let i = 0; i < a.length; i += 4)
+            sum += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
+        return sum / (a.length * 0.75) < 0.45;
+    }
+
+    async function drawFresh(ctx, canvas, target, end, prior) {
+        const player = video;
+        let rendered = null, frameID, active = true, error;
+        const draw = () => ctx.drawImage(player, 0, 0, canvas.width, canvas.height);
+        const begin = now(), start = player.currentTime;
+        const drawFrame = (_, meta) => {
+            if (!active || state.stop || player !== video || now() >= end) return;
+            try {
+                if (meta.mediaTime >= target - 0.5 && meta.mediaTime <= target + 2.5) {
+                    draw();
+                    rendered = meta.mediaTime;
+                } else {
+                    frameID = player.requestVideoFrameCallback(drawFrame);
+                }
+            } catch (exception) {
+                error = exception;
+            }
+        };
+        cancelFrame = () => {
+            active = false;
+            if (frameID !== undefined) player.cancelVideoFrameCallback?.(frameID);
+        };
+        try {
+            if (player.requestVideoFrameCallback) frameID = player.requestVideoFrameCallback(drawFrame);
+            player.play().catch(() => {});
+            let sig;
+            let flushEnd, lastConfirmed;
+            while (true) {
+                if (error) throw error;
+                check(end);
+                if (rendered !== null) {
+                    lastConfirmed = rendered;
+                    sig = signature(canvas);
+                    if (!same(prior, sig)) break;
+                    flushEnd ??= Math.min(end, now() + 1200);
+                    if (now() + 100 >= flushEnd) break;
+                    frameID = player.requestVideoFrameCallback(drawFrame);
+                    rendered = null;
+                } else if (flushEnd && now() >= flushEnd) {
+                    return { time: lastConfirmed, sure: true, sig };
+                } else if (!flushEnd && now() - begin > 2000 && player.currentTime > start + 0.4) {
+                    draw();
+                    return { time: target, sure: false, sig: signature(canvas) };
+                }
+                await sleep(80);
+            }
+            return { time: rendered, sure: true, sig };
+        } finally {
+            cancelFrame();
+            cancelFrame = null;
+            player.pause();
+        }
+    }
+
+    function bufJumpTarget(target) {
+        for (let i = 0; i < video.buffered.length; i++) {
+            const start = video.buffered.start(i), end = video.buffered.end(i);
+            if (start - 0.5 <= target && target <= end + 0.5)
+                return start > target ? Math.min(end, start + 0.05) : target;
+        }
+        return -1;
+    }
+
+    function bounds(ctx, width, height) {
+        const pixels = ctx.getImageData(0, 0, width, height).data;
+        const cols = new Uint16Array(width), rows = new Uint16Array(height);
+        for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+            const i = (y * width + x) * 4;
+            if (Math.max(pixels[i], pixels[i + 1], pixels[i + 2]) > 24) {
+                cols[x]++;
+                rows[y]++;
+            }
+        }
+        const first = (line, n) => line.findIndex(value => value > n * 0.005);
+        const last = (line, n) => line.length - 1 - first(line.slice().reverse(), n);
+        const left = first(cols, height), top = first(rows, width);
+        if (left === -1 || top === -1) return null;
+        // Union normalized bounds, so ABR resolution changes do not move the crop.
+        return [left / width, top / height, (last(cols, height) + 1) / width, (last(rows, width) + 1) / height];
+    }
+
+    async function capture(target, end, duration, recovered) {
+        let seek = target, nudged = false, jumps = 0;
+        if (Math.abs(video.currentTime - seek) > 0.01) video.currentTime = seek;
+        await sleep(100);
+        const started = now();
+        while (video.seeking || video.readyState < 2 || Math.abs(video.currentTime - seek) > 1.5) {
+            check(end);
+            const elapsed = now() - started;
+            if (!nudged && ((elapsed >= 2500 && !video.seeking) || (elapsed >= 4000 && video.readyState < 2))) {
+                nudged = true;
+                recovered();
+                video.currentTime = seek;
+            }
+            if (jumps < 2 && elapsed >= (jumps === 0 ? 6000 : 10000)) {
+                const jump = bufJumpTarget(seek);
+                if (jump >= 0) {
+                    jumps++;
+                    recovered();
+                    seek = Math.min(Math.max(target, duration - 0.2), Math.max(jump, seek + 0.15));
+                    video.currentTime = seek;
+                    video.play().catch(() => {});
+                    await sleep(150);
+                    video.pause();
+                }
+            }
+            await sleep(100);
+        }
+        check(end);
+        const scale = Math.min(1, 640 / Math.max(video.videoWidth, video.videoHeight));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+        canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+        let keep = false;
+        try {
+            const ctx = canvas.getContext('2d', { willReadFrequently: true });
+            const previous = state.shots.slice().reverse().find(shot => shot?.sig);
+            const shown = await drawFresh(ctx, canvas, seek, end, previous?.sig);
+            const box = bounds(ctx, canvas.width, canvas.height);
+            const time = Math.min(duration, Math.max(0, shown.time));
+            if (!box) return { time, status: 'black' };
+            if (!shown.sure) return { time, status: 'unconfirmed' };
+            if (state.shots.some(shot => shot?.sig && same(shot.sig, shown.sig)))
+                return { time, status: 'duplicate' };
+            const old = state.box;
+            state.box = old ? box.map((value, i) => i < 2 ? Math.min(value, old[i]) : Math.max(value, old[i])) : box;
+            keep = true;
+            return { time, status: 'valid', sig: shown.sig, canvas };
+        } finally {
+            if (!keep) clearCanvas(canvas);
+        }
+    }
+
+    function crop(canvas) {
+        const [x0, y0, x1, y1] = state.box;
+        const left = Math.max(0, Math.floor(x0 * canvas.width) - 2);
+        const top = Math.max(0, Math.floor(y0 * canvas.height) - 2);
+        const width = Math.min(canvas.width, Math.ceil(x1 * canvas.width) + 2) - left;
+        const height = Math.min(canvas.height, Math.ceil(y1 * canvas.height) + 2) - top;
+        if (width < canvas.width * 0.25 || height < canvas.height * 0.25)
+            return [0, 0, canvas.width, canvas.height];
+        return [left, top, width, height];
+    }
+
+    function compose(frames) {
+        const first = state.shots.find(shot => shot.canvas);
+        const [, , w, h] = crop(first.canvas);
+        const scale = Math.min(1, (w >= h ? 320 : 240) / w, 640 / h);
+        const width = Math.max(1, Math.round(w * scale)), height = Math.max(1, Math.round(h * scale));
+        const gap = 6, label = 18;
+        const count = frames.length;
+        let layout, best = Infinity;
+        for (let cols = 1; cols <= count; cols++) {
+            if (count % cols) continue;
+            const rows = count / cols;
+            const gw = cols * width + (cols + 1) * gap;
+            const gh = rows * (height + label) + (rows + 1) * gap;
+            if (gw > 4096 || gh > 4096 || gw * gh > 3_500_000) continue;
+            const error = Math.abs(Math.log((gw / gh) / 1.35));
+            if (error < best) {
+                best = error;
+                layout = { cols, gw, gh };
+            }
+        }
+        if (!layout) fail('invalidResult');
+        grid = document.createElement('canvas');
+        grid.width = layout.gw;
+        grid.height = layout.gh;
+        const ctx = grid.getContext('2d');
+        ctx.fillStyle = '#000';
+        ctx.fillRect(0, 0, grid.width, grid.height);
+        ctx.font = '12px sans-serif';
+        const names = { missing: 'THIẾU', black: 'ĐEN', duplicate: 'TRÙNG', unconfirmed: 'CHƯA XÁC MINH' };
+        frames.forEach(({ time, status }, i) => {
+            const x = gap + i % layout.cols * (width + gap);
+            const y = gap + Math.floor(i / layout.cols) * (height + label + gap);
+            ctx.fillStyle = '#fff';
+            const stamp = `${Math.floor(time / 60)}:${String(Math.floor(time % 60)).padStart(2, '0')}`;
+            ctx.fillText(`${i + 1} | ${stamp}`, x + 2, y + 13, width - 4);
+            const canvas = state.shots[i].canvas;
+            if (canvas) {
+                const [sx, sy, sw, sh] = crop(canvas);
+                const fit = Math.min(width / sw, height / sh);
+                const dw = sw * fit, dh = sh * fit;
+                ctx.drawImage(canvas, sx, sy, sw, sh, x + (width - dw) / 2, y + label + (height - dh) / 2, dw, dh);
+                clearCanvas(canvas);
+            } else {
+                ctx.fillStyle = '#333';
+                ctx.fillRect(x, y + label, width, height);
+                ctx.fillStyle = '#fff';
+                ctx.fillText(names[status], x + 2, y + label + Math.min(16, height), width - 4);
+            }
+        });
+        const encoded = grid.toDataURL('image/jpeg', 0.6);
+        if (!encoded.startsWith('data:image/jpeg;base64,') || encoded.length > 2_000_023) fail('invalidResult');
+        return encoded.slice(23);
+    }
+
+    let started = false;
+    async function start(url, count, budgetMs) {
+        if (started || state.stop) return false;
+        started = true;
+        const began = now();
+        const deadline = began + Math.min(240_000, budgetMs) - 2000;
+        let stage = 'loading';
+        try {
+            await openPlayer(url, Math.min(deadline, began + 15_000));
+            const duration = video.duration;
+            if (!Number.isFinite(duration) || duration <= 0 || !video.seekable.length) fail('access');
+            const loaded = now();
+            let recoveries = 0, failures = 0, playerReloaded = false;
+            const recovered = () => { recoveries++; };
+            stage = 'capture';
+            emit('capture');
+            const times = Array.from({ length: count }, (_, i) => (5 + 93 * i / (count - 1)) / 100 * duration);
+            for (const [i, target] of times.entries()) {
+                if (state.stop) return false;
+                if (now() >= deadline) break;
+                if (failures >= 2) {
+                    if (playerReloaded) break;
+                    playerReloaded = true;
+                    recovered();
+                    try {
+                        await openPlayer(url, Math.min(deadline, now() + 15_000));
+                    } catch (exception) {
+                        if (exception.message === 'access') throw exception;
+                        break;
+                    }
+                    if (Math.abs(video.duration - duration) > 0.5) fail('access');
+                    failures = 0;
+                }
+                try {
+                    state.shots[i] = await capture(target, Math.min(deadline, now() + 12_000), duration, recovered);
+                    failures = 0;
+                } catch (exception) {
+                    if (state.stop || exception.name === 'SecurityError' || exception.message === 'access') throw exception;
+                    state.shots[i] = { time: target, status: 'missing' };
+                    failures++;
+                }
+                emit('progress', { completed: i + 1 });
+            }
+            if (state.stop) return false;
+            const captured = now();
+            const frames = times.map((time, i) => {
+                const shot = state.shots[i] ??= { time, status: 'missing' };
+                return { time: shot.time, status: shot.status };
+            });
+            if (!frames.some(frame => frame.status === 'valid')) fail(now() >= deadline ? 'deadline' : 'noFrames');
+            stage = 'compose';
+            emit('finalize');
+            if (state.stop) return false;
+            releaseVideo();
+            const jpeg = compose(frames);
+            clearCanvas(grid);
+            grid = null;
+            state.shots = [];
+            emit('result', { jpeg, report: { duration, frames, loadMs: Math.round(loaded - began),
+                captureMs: Math.round(captured - loaded), composeMs: Math.round(now() - captured), recoveries } });
+        } catch (exception) {
+            const code = exception.name === 'SecurityError' || exception.message === 'access' ? 'access' :
+                exception.message === 'deadline' ? (stage === 'loading' ? 'loadTimeout' : 'timeout') :
+                exception.message === 'noFrames' ? 'noFrames' :
+                stage === 'compose' ? 'invalidResult' : 'worker';
+            emit('failure', { code });
+        } finally {
+            cancel();
+        }
+        return true;
+    }
+
+    window.ccclbCapture = { start, cancel };
+})();

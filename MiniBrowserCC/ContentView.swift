@@ -632,7 +632,12 @@ struct ContentView: View {
                 webController.go(to: entry.item)
             }
         }
-        .background { PersonalToolsSheetHost(presentation: personalTools) }
+        .background {
+            PersonalToolsSheetHost(presentation: personalTools,
+                                   currentSource: currentPersonalToolsSource,
+                                   mountedView: webPool.mountedWebView(for:),
+                                   isPiPActive: { webPool.activePiPTabID != nil })
+        }
         .sheet(isPresented: Binding(
             get: { shareFileURL != nil },
             set: { if !$0 { shareFileURL = nil } }
@@ -866,9 +871,10 @@ struct ContentView: View {
 
     private func openPersonalTools(fromHome: Bool) {
         guard settingsFeedbackID == nil, tabsFeedbackID == nil, !personalTools.isPresented else { return }
+        let stopWatch = fromHome || activeTabIsHome ? nil : store.presentedTabID.flatMap(webPool.watchToolSource(for:))
         let source = fromHome ? nil : currentPersonalToolsSource()
         Diagnostics.shared.usage(.personalToolsOpen, surface: fromHome ? .home : .toolbar)
-        personalTools.open(source: source)
+        personalTools.open(source: source, stopSourceWatch: stopWatch)
     }
 
     private func currentPersonalToolsSource() -> PersonalToolsWorkspace.Source? {
@@ -876,15 +882,17 @@ struct ContentView: View {
         let view = webPool.mountedWebView(for: tab.id)
         let presentedView = view.flatMap { webController.presents($0, tabID: tab.id) ? $0 : nil }
         let liveURL = presentedView?.url
-        var documentEpoch: UUID?
+        var documentIdentity: (epoch: UUID, location: UUID)?
         if let view = presentedView, !view.isLoading, view.backForwardList.currentItem != nil,
+           (webController.lastHTTPStatus ?? 200) < 400,
            let scheme = liveURL?.scheme?.lowercased(), scheme == "http" || scheme == "https" {
-            documentEpoch = webPool.navigationEpoch(for: tab.id)
+            documentIdentity = webPool.readableToolDocument(for: tab.id, in: view)
         }
         let location = liveURL?.absoluteString
         return store.personalToolsSource(tabID: tab.id,
                                          livePageURL: location == "about:blank" ? nil : location,
-                                         documentEpoch: documentEpoch)
+                                         documentEpoch: documentIdentity?.epoch,
+                                         webLocationRevision: documentIdentity?.location)
     }
 
     private func openSettings() {

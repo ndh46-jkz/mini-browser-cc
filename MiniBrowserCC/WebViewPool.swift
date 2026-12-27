@@ -416,6 +416,16 @@ final class WebViewPool: ObservableObject {
         publishPiPOwner()
     }
 
+    func watchToolSource(for tabID: UUID) -> (() -> Void)? {
+        guard let view = entries[tabID] else { return nil }
+        return coordinators[tabID]?.watchToolSource(in: view)
+    }
+
+    func readableToolDocument(for tabID: UUID, in view: WKWebView) -> (epoch: UUID, location: UUID)? {
+        guard entries[tabID] === view else { return nil }
+        return coordinators[tabID]?.readableToolDocument(in: view)
+    }
+
     func navigationEpoch(for tabID: UUID) -> UUID? { coordinators[tabID]?.pageEpoch.value }
 
     func beginPiPVerification() -> UInt64 { pipOwnership.beginVerification() }

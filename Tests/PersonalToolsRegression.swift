@@ -64,6 +64,29 @@ struct PersonalToolsRegression {
         precondition(store.smartBackParent(for: source) == parent.id)
         precondition(store.resourceReference(for: source.exactResourceURL) == nil)
 
+        // The raw WebKit observation can catch A → B → A before coalesced model updates.
+        let observed = UUID()
+        let beforeCoalescing = store.personalToolsSource(tabID: source.id, livePageURL: pageURL,
+                                                        documentEpoch: epoch, webLocationRevision: observed)
+        presentation.open(source: beforeCoalescing)
+        let observedID = presentation.workspace!.id
+        let afterCoalescing = store.personalToolsSource(tabID: source.id, livePageURL: pageURL,
+                                                       documentEpoch: epoch, webLocationRevision: UUID())
+        precondition(presentation.validatedSource(for: observedID, against: afterCoalescing) == nil)
+        presentation.workspace = nil
+
+        var releasedWatches = 0
+        presentation.open(source: beforeCoalescing, stopSourceWatch: { releasedWatches += 1 })
+        let watchedID = presentation.workspace!.id
+        presentation.releaseSourceWatch(for: observedID)
+        precondition(releasedWatches == 0)
+        presentation.releaseSourceWatch(for: watchedID)
+        presentation.workspace = nil
+        precondition(releasedWatches == 1)
+        presentation.open(source: beforeCoalescing, stopSourceWatch: { releasedWatches += 1 })
+        presentation.workspace = nil
+        precondition(releasedWatches == 2)
+
         let captured = currentSource(url: pageURL, epoch: epoch)!
         presentation.open(source: captured)
         let id = presentation.workspace!.id
