@@ -51,7 +51,7 @@ struct TabNoteSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft = ""
     @State private var original = ""
-    @State private var originalNote: String?
+    @State private var draftURL: ExactResourceURL?
     @State private var loaded = false
     @State private var error: String?
     @State private var confirmsDiscard = false
@@ -60,9 +60,25 @@ struct TabNoteSheet: View {
         NavigationStack {
             Group {
                 if loaded {
-                    TextEditor(text: $draft)
-                        .accessibilityLabel("Ghi chú")
-                        .padding()
+                    VStack {
+                        TextEditor(text: $draft)
+                            .accessibilityLabel("Ghi chú")
+                            .padding()
+                        let alternatives = intent.revision.alternateNotes(for: intent.id)
+                        if !alternatives.isEmpty {
+                            DisclosureGroup("Ghi chú cũ được giữ lại (\(alternatives.count))") {
+                                ScrollView {
+                                    VStack(alignment: .leading, spacing: 12) {
+                                        ForEach(alternatives.indices, id: \.self) { index in
+                                            Text(alternatives[index]).textSelection(.enabled)
+                                        }
+                                    }
+                                }
+                                .frame(maxHeight: 180)
+                            }
+                            .padding(.horizontal)
+                        }
+                    }
                 } else {
                     Text("Tab không còn khả dụng.")
                 }
@@ -77,9 +93,9 @@ struct TabNoteSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Lưu") {
-                        guard loaded, let tab = intent.revision.tab(intent.id) else { return }
+                        guard loaded else { return }
                         do {
-                            let undo = try store.saveTabNote(draft, on: intent.id, url: tab.urlString, replacing: originalNote)
+                            let undo = try store.saveTabNote(draft, on: intent.id, at: intent.revision)
                             let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
                             Diagnostics.shared.usage(trimmed.isEmpty ? .noteDelete : .noteSave, surface: .noteSheet)
                             onCommit?(undo)
@@ -107,12 +123,23 @@ struct TabNoteSheet: View {
         }
         .interactiveDismissDisabled(draft != original)
         .onAppear {
-            guard !loaded, let tab = intent.revision.tab(intent.id),
+            guard let tab = intent.revision.tab(intent.id),
                   !store.pendingDeletedIDs.contains(intent.id) else { return }
-            draft = tab.note ?? ""
-            original = draft
-            originalNote = tab.note
-            loaded = true
+            if draftURL == nil {
+                draftURL = tab.exactResourceURL
+                store.beginMetadataDraft(for: tab.exactResourceURL)
+            }
+            if !loaded {
+                draft = tab.note ?? ""
+                original = draft
+                loaded = true
+            }
+        }
+        .onDisappear {
+            if let draftURL {
+                store.endMetadataDraft(for: draftURL)
+                self.draftURL = nil
+            }
         }
     }
 }
@@ -129,6 +156,7 @@ struct TabMembershipSheet: View {
     @State private var picked: Set<UUID> = []
     @State private var initial: Set<UUID> = []
     @State private var didLoad = false
+    @State private var draftURLs: Set<ExactResourceURL> = []
     @State private var query = ""
     @State private var newName = ""
     @State private var error: String?
@@ -194,6 +222,10 @@ struct TabMembershipSheet: View {
             } message: { Text(error ?? "") }
         }
         .onAppear {
+            if draftURLs.isEmpty {
+                draftURLs = Set(targets.compactMap { revision.tab($0)?.exactResourceURL })
+                for url in draftURLs { store.beginMetadataDraft(for: url) }
+            }
             guard !didLoad else { return }
             didLoad = true
             if canCreate, targets.count == 1, let id = targets.first {
@@ -201,6 +233,10 @@ struct TabMembershipSheet: View {
                 initial = assigned
                 picked = assigned
             }
+        }
+        .onDisappear {
+            for url in draftURLs { store.endMetadataDraft(for: url) }
+            draftURLs.removeAll()
         }
     }
 }

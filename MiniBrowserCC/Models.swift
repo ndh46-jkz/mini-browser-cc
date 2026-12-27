@@ -208,8 +208,67 @@ struct TabTag: Identifiable, Codable, Equatable {
     var name: String
 }
 
+typealias TabID = UUID
+
+struct ExactResourceURL: Codable, Hashable {
+    let rawValue: String
+
+    init(_ rawValue: String) { self.rawValue = rawValue }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.rawValue.utf8.elementsEqual(rhs.rawValue.utf8)
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(rawValue)
+    }
+}
+
+struct NavigationKey: Hashable {
+    let value: String
+
+    init(_ url: String) { value = URLNormalizer.normalize(url) }
+}
+
+private struct ResourceMetadata: Codable, Equatable {
+    var tagIDs: [UUID]? = nil
+    var note: String? = nil
+    // Legacy conflicting notes are recoverable verbatim in the note sheet.
+    var alternateNotes: [String] = []
+
+    var isEmpty: Bool { tagIDs == nil && note == nil && alternateNotes.isEmpty }
+}
+
+private struct SessionResourceMetadata: Codable {
+    let url: ExactResourceURL
+    var value: ResourceMetadata
+    // Tabs that left this URL or are held by the existing close Undo journal.
+    var retainedBy: Set<TabID> = []
+
+    private enum CodingKeys: String, CodingKey { case url, value, retainedBy }
+
+    init(url: ExactResourceURL, value: ResourceMetadata) {
+        self.url = url
+        self.value = value
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        url = try fields.decode(ExactResourceURL.self, forKey: .url)
+        value = try fields.decode(ResourceMetadata.self, forKey: .value)
+        retainedBy = Set(try fields.decode([TabID].self, forKey: .retainedBy))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(url, forKey: .url)
+        try fields.encode(value, forKey: .value)
+        try fields.encode(retainedBy.sorted { $0.uuidString < $1.uuidString }, forKey: .retainedBy)
+    }
+}
+
 struct BrowserTab: Identifiable, Codable, Equatable {
-    var id: UUID = UUID()
+    var id: TabID = UUID()
     var urlString: String
     var title: String
     var createdAt: Date = Date()
@@ -245,9 +304,10 @@ struct BrowserTab: Identifiable, Codable, Equatable {
         return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
     }
 
-    var normalizedKey: String {
-        URLNormalizer.normalize(urlString)
-    }
+    var liveURL: String { urlString }
+    var exactResourceURL: ExactResourceURL { ExactResourceURL(liveURL) }
+    var navigationKey: NavigationKey { NavigationKey(urlString) }
+    var normalizedKey: String { navigationKey.value }
 
     var isXamVN: Bool {
         guard let host = URL(string: urlString)?.host?.lowercased() else { return false }
@@ -894,25 +954,29 @@ fileprivate struct TabPositions {
 private struct TabURLIndex {
     struct Entry {
         let url: String
-        let key: String?
+        let exact: ExactResourceURL
+        let key: NavigationKey?
         let eligible: Bool
         let domain: String
 
         init(_ tab: BrowserTab) {
             url = tab.urlString
-            key = tab.isHome ? nil : tab.normalizedKey
+            exact = tab.exactResourceURL
+            key = tab.isHome ? nil : tab.navigationKey
             eligible = key != nil && !URLNormalizer.isDedupExempt(url)
             domain = tab.domain
         }
     }
 
     var entries: [UUID: Entry] = [:]
-    var byKey: [String: Set<UUID>] = [:]
-    var eligibleByKey: [String: Set<UUID>] = [:]
+    var byExact: [ExactResourceURL: Set<TabID>] = [:]
+    var byKey: [NavigationKey: Set<TabID>] = [:]
+    var eligibleByKey: [NavigationKey: Set<TabID>] = [:]
     var duplicateCount = 0
 
     mutating func insert(_ entry: Entry, id: UUID) {
         entries[id] = entry
+        byExact[entry.exact, default: []].insert(id)
         guard let key = entry.key else { return }
         byKey[key, default: []].insert(id)
         if entry.eligible {
@@ -922,7 +986,10 @@ private struct TabURLIndex {
     }
 
     mutating func remove(_ id: UUID) {
-        guard let entry = entries.removeValue(forKey: id), let key = entry.key else { return }
+        guard let entry = entries.removeValue(forKey: id) else { return }
+        byExact[entry.exact]?.remove(id)
+        if byExact[entry.exact]?.isEmpty == true { byExact[entry.exact] = nil }
+        guard let key = entry.key else { return }
         byKey[key]?.remove(id)
         if byKey[key]?.isEmpty == true { byKey[key] = nil }
         if entry.eligible {
@@ -965,6 +1032,70 @@ final class BrowserStore: ObservableObject {
     // value semantics: Swift copies on the first write to shared storage.
     private var tabStorage: [BrowserTab] = []
     var tabs: [BrowserTab] { tabStorage }
+
+    // Sole writable owner. The note and tag fields in tabStorage are read
+    // projections for existing views and v1 snapshot compatibility.
+    private var resourceMetadata: [ExactResourceURL: SessionResourceMetadata] = [:]
+    private var metadataEpochs: [TabID: UUID] = [:]
+    private var metadataDrafts: [ExactResourceURL: Int] = [:]
+
+    private func projectMetadata(_ tab: BrowserTab, for url: ExactResourceURL) -> BrowserTab {
+        var projected = tab
+        let value = resourceMetadata[url]?.value
+        projected.tagIDs = value?.tagIDs
+        projected.note = value?.note
+        return projected
+    }
+
+    private static func legacyResourceMetadata(_ tabs: [BrowserTab]) -> [ExactResourceURL: SessionResourceMetadata] {
+        var records: [ExactResourceURL: SessionResourceMetadata] = [:]
+        for tab in tabs where tab.hasTags || tab.note != nil {
+            let url = tab.exactResourceURL
+            var record = records[url] ?? SessionResourceMetadata(url: url, value: ResourceMetadata())
+            if let tags = tab.tagIDs, !tags.isEmpty {
+                var seen = Set(record.value.tagIDs ?? [])
+                record.value.tagIDs = (record.value.tagIDs ?? []) + tags.filter { seen.insert($0).inserted }
+            }
+            if let note = tab.note {
+                if let primary = record.value.note {
+                    let bytes = note.utf8
+                    if !bytes.elementsEqual(primary.utf8),
+                       !record.value.alternateNotes.contains(where: { bytes.elementsEqual($0.utf8) }) {
+                        record.value.alternateNotes.append(note)
+                    }
+                } else {
+                    record.value.note = note
+                }
+            }
+            records[url] = record
+        }
+        return records
+    }
+
+    func beginMetadataDraft(for url: ExactResourceURL) {
+        metadataDrafts[url, default: 0] += 1
+    }
+
+    func endMetadataDraft(for url: ExactResourceURL) {
+        guard let count = metadataDrafts[url] else { return }
+        metadataDrafts[url] = count > 1 ? count - 1 : nil
+        pruneSessionMetadata(at: url)
+    }
+
+    private func pruneSessionMetadata(at url: ExactResourceURL) {
+        guard let record = resourceMetadata[url], record.retainedBy.isEmpty,
+              urlIndex.byExact[url] == nil, metadataDrafts[url] == nil,
+              transientSession?.tab.exactResourceURL != url else { return }
+        resourceMetadata[url] = nil
+    }
+
+    private func releaseClosedMetadata(_ ids: Set<TabID>) {
+        guard !ids.isEmpty, !resourceMetadata.isEmpty else { return }
+        for url in Array(resourceMetadata.keys) {
+            resourceMetadata[url]?.retainedBy.subtract(ids)
+            pruneSessionMetadata(at: url)
+        }
+    }
 
     private func mutateTabs(_ change: (inout [BrowserTab]) -> Void) {
         objectWillChange.send()
@@ -1021,8 +1152,19 @@ final class BrowserStore: ObservableObject {
         let added: [BrowserTab]
     }
 
+    // Full replacement for fixtures and cold initialization. Production graph,
+    // import and close transactions use the private replacement path.
     func replaceTabs(_ updated: [BrowserTab]) {
-        replaceTabs(updated, urlDelta: nil)
+        resourceMetadata = Self.legacyResourceMetadata(updated)
+        metadataEpochs = metadataEpochs.filter { positions[$0.key] != nil }
+        for tab in updated where self.tab(withID: tab.id)?.exactResourceURL != tab.exactResourceURL {
+            metadataEpochs[tab.id] = UUID()
+        }
+        replaceTabs(projectedMetadata(in: updated), urlDelta: nil)
+    }
+
+    private func projectedMetadata(in tabs: [BrowserTab]) -> [BrowserTab] {
+        resourceMetadata.isEmpty ? tabs : tabs.map { projectMetadata($0, for: $0.exactResourceURL) }
     }
 
     private func replaceTabs(_ updated: [BrowserTab], urlDelta: URLDelta?) {
@@ -1038,7 +1180,7 @@ final class BrowserStore: ObservableObject {
             if let root = tab.groupRootID { children[root, default: []].append(tab.id) }
             if urlDelta == nil {
                 let cached = urlIndex.entries[tab.id]
-                urls.insert(cached.flatMap { $0.url == tab.urlString ? $0 : nil } ?? TabURLIndex.Entry(tab), id: tab.id)
+                urls.insert(cached.flatMap { $0.exact == tab.exactResourceURL ? $0 : nil } ?? TabURLIndex.Entry(tab), id: tab.id)
             }
         }
         mutateTabs { $0 = updated }
@@ -1063,7 +1205,7 @@ final class BrowserStore: ObservableObject {
         listMutationDepth += 1
         defer { finishTabListUpdate() }
         diagnostics.count(.indexPrepend)
-        var inserted = tab
+        var inserted = projectMetadata(tab, for: tab.exactResourceURL)
         if activate { inserted.lastAccessedAt = Date() }
         // Preserve the public array order, UUID and one list publication.
         mutateTabs { $0.insert(inserted, at: 0) }
@@ -1098,10 +1240,25 @@ final class BrowserStore: ObservableObject {
         isReplacingSelection = false
     }
 
-    private func replaceTab(_ tab: BrowserTab, at index: Int) {
+    private func replaceTab(_ proposed: BrowserTab, at index: Int) {
         let previous = tabs[index]
-        guard previous != tab else { return }
-        if restoredPage?.tabID == tab.id, previous.urlString != tab.urlString { restoredPage = nil }
+        let urlChanged = !previous.urlString.utf8.elementsEqual(proposed.urlString.utf8)
+        var tab = proposed
+        if urlChanged {
+            tab = projectMetadata(proposed, for: proposed.exactResourceURL)
+        } else {
+            tab.tagIDs = previous.tagIDs
+            tab.note = previous.note
+        }
+        guard urlChanged || previous != tab else { return }
+        if urlChanged {
+            if restoredPage?.tabID == tab.id { restoredPage = nil }
+            metadataEpochs[tab.id] = UUID()
+            resourceMetadata[previous.exactResourceURL]?.retainedBy.insert(tab.id)
+            if resourceMetadata[tab.exactResourceURL]?.retainedBy.contains(tab.id) == true {
+                resourceMetadata[tab.exactResourceURL]?.retainedBy.remove(tab.id)
+            }
+        }
         mutateTabs { $0[index] = tab }
         if previous.groupRootID != tab.groupRootID {
             // Adoption/detach preserves storage order. Keep the affected
@@ -1118,7 +1275,7 @@ final class BrowserStore: ObservableObject {
             diagnostics.count(.indexRelationship)
         }
         let oldDuplicateCount = duplicateTabCount
-        if previous.urlString != tab.urlString {
+        if urlChanged {
             let entry = TabURLIndex.Entry(tab)
             if entry.domain != urlIndex.entries[tab.id]?.domain { cachedTabDomains = nil }
             urlIndex.remove(tab.id)
@@ -1138,8 +1295,16 @@ final class BrowserStore: ObservableObject {
     @discardableResult
     func updateMetadata(tabID: UUID, url: String, title: String) -> Bool {
         if var session = transientSession, session.tab.id == tabID {
-            if session.tab.urlString != url || session.tab.title != title {
+            let exact = ExactResourceURL(url)
+            if session.tab.exactResourceURL != exact {
+                resourceMetadata[session.tab.exactResourceURL]?.retainedBy.insert(tabID)
+                if resourceMetadata[exact]?.retainedBy.contains(tabID) == true {
+                    resourceMetadata[exact]?.retainedBy.remove(tabID)
+                }
                 session.tab.urlString = url
+                session.tab.title = title
+                transientSession = session
+            } else if session.tab.title != title {
                 session.tab.title = title
                 transientSession = session
             }
@@ -1297,6 +1462,7 @@ final class BrowserStore: ObservableObject {
         let animatesSingleRowInsertion: Bool
         let isValid: (BrowserStore) -> Bool
         let undo: (BrowserStore) -> Bool
+        let closedMetadataOwners: Set<TabID>
         var expiresAt: TimeInterval?
     }
     private var undoActions: [UndoAction] = []
@@ -1356,6 +1522,7 @@ final class BrowserStore: ObservableObject {
     private let documents: URL
     // Only accessed during startup/recovery and on the serial save queue.
     private var lastValidData: Data?
+    private var lastValidMetadataVersion: Int?
     private var recoveryBackup: Data?
     @Published private(set) var clearBackupFailed = false
     private var backupURL: URL { stateURL.appendingPathExtension("bak") }
@@ -1378,7 +1545,9 @@ final class BrowserStore: ObservableObject {
     }
     @Published private(set) var checkedOpenPrompt: CheckedOpenPrompt?
     var presentedTab: BrowserTab? {
-        if let session = transientSession, session.isPresented { return session.tab }
+        if let session = transientSession, session.isPresented {
+            return projectMetadata(session.tab, for: session.tab.exactResourceURL)
+        }
         return activeTab
     }
     var presentedTabID: UUID? {
@@ -1387,7 +1556,9 @@ final class BrowserStore: ObservableObject {
     }
 
     func tabForRendering(_ id: UUID) -> BrowserTab? {
-        if let session = transientSession, session.tab.id == id { return session.tab }
+        if let session = transientSession, session.tab.id == id {
+            return projectMetadata(session.tab, for: session.tab.exactResourceURL)
+        }
         return tab(withID: id)
     }
 
@@ -1437,6 +1608,7 @@ final class BrowserStore: ObservableObject {
         guard let session = transientSession, session.id == id, !session.isPresented,
               session.tab.id != pipTabID, session.tab.id != authTabID else { return false }
         transientSession = nil
+        releaseClosedMetadata([session.tab.id])
         onTabClosed?(session.tab.id)
         return true
     }
@@ -1450,10 +1622,14 @@ final class BrowserStore: ObservableObject {
               !blockCheckedContent || checkedEntry(for: url) == nil,
               positions[tabID] == nil else { return false }
         var tab = session.tab
+        if tab.exactResourceURL != ExactResourceURL(url) {
+            resourceMetadata[tab.exactResourceURL]?.retainedBy.insert(tabID)
+        }
         tab.urlString = url
         tab.title = title
         listMutationDepth += 1
         defer { finishTabListUpdate() }
+        resourceMetadata[tab.exactResourceURL]?.retainedBy.remove(tabID)
         prependTab(tab, activate: true)
         transientSession = nil
         return true
@@ -1556,7 +1732,7 @@ final class BrowserStore: ObservableObject {
         let resolved = URLNormalizer.coerceInputToURL(urlString, engine: searchEngine)
         guard resolved.lowercased() != URLNormalizer.homeURL,
               !URLNormalizer.isDedupExempt(resolved) else { return nil }
-        let key = URLNormalizer.normalize(resolved)
+        let key = NavigationKey(resolved)
         let candidates = urlIndex.byKey[key, default: []].compactMap(tab(withID:))
         return candidates.lazy.filter { $0.id != excludedID && !self.pendingDeletedIDs.contains($0.id) }.min {
             isHigherPriority($0, than: $1, liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID)
@@ -1645,7 +1821,7 @@ final class BrowserStore: ObservableObject {
         if !activate && !hasStatus {
             showOpenedToast(tabID: tab.id, label: targetRootID == nil ? "Đã mở tab ngoài" : "Đã mở tab trong nhóm")
         }
-        return tab
+        return self.tab(withID: tab.id) ?? tab
     }
 
     /// Gom 1 tab đang đứng lẻ (chưa thuộc hệ thống, chưa có con) vào nhánh `targetRootID`.
@@ -1732,7 +1908,8 @@ final class BrowserStore: ObservableObject {
         let tab = tabs[index]
         guard tab.wasAdopted != true,
               (tab.note?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
-              !tab.hasTags,
+              !tab.hasTags, resourceMetadata[tab.exactResourceURL]?.value.alternateNotes.isEmpty != false,
+              !resourceMetadata.values.contains(where: { $0.retainedBy.contains(tab.id) }),
               (tab.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) else { return false }
         applyClosePlan(TabClosePlan(closing: [id], childrenByRoot: [:]))
         return true
@@ -1903,6 +2080,10 @@ final class BrowserStore: ObservableObject {
     private func applyClosePlan(_ plan: TabClosePlan, undoable: Bool = false) {
         guard !plan.closing.isEmpty else { return }
         let closing = tabs.filter { plan.closing.contains($0.id) }
+        for tab in closing {
+            metadataEpochs[tab.id] = nil
+            if undoable { resourceMetadata[tab.exactResourceURL]?.retainedBy.insert(tab.id) }
+        }
         let beforeActive = activeTabID
         let beforeNewChildren = undoable ? newChildIDs.intersection(plan.closing) : []
         let beforeVisited = undoable && trackClosedHistory ? closedHistory : [:]
@@ -1952,6 +2133,7 @@ final class BrowserStore: ObservableObject {
         if let intent = restoredPage, plan.closing.contains(intent.tabID) { restoredPage = nil }
         replaceTabs(survivors, selecting: selection,
                     urlDelta: URLDelta(removed: plan.closing, added: placeholder.map { [$0] } ?? []))
+        if !undoable { releaseClosedMetadata(plan.closing) }
         recordClosedTabs(closing)
         for tab in closing { onTabClosed?(tab.id) }
 
@@ -1964,7 +2146,7 @@ final class BrowserStore: ObservableObject {
             let restoreVisited = before.filter { changedKeys.contains($0.key) }
             let expectedPlaceholder = placeholder.flatMap { tab(withID: $0.id) }
             let restoredKeys = Set(removed.lazy.map(\.tab).filter { !$0.isHome && !URLNormalizer.isDedupExempt($0.urlString) }
-                .map(\.normalizedKey))
+                .map(\.navigationKey))
             let expectedDuplicates = Dictionary(uniqueKeysWithValues: restoredKeys.map { ($0, urlIndex.byKey[$0] ?? []) })
             let valid: (BrowserStore) -> Bool = { store in
                 removed.allSatisfy({ store.tab(withID: $0.tab.id) == nil }) &&
@@ -1982,7 +2164,8 @@ final class BrowserStore: ObservableObject {
                 changedKeys.allSatisfy({ store.closedHistory[$0] == expectedVisited[$0] })
             }
             registerUndo(entries.isEmpty ? "Đã đóng tab" : "Đã đóng & Đã kiểm tra",
-                         animatesSingleRowInsertion: removed.count == 1 && graph.isEmpty, valid: valid) { store in
+                         animatesSingleRowInsertion: removed.count == 1 && graph.isEmpty,
+                         closedMetadataOwners: plan.closing, valid: valid) { store in
                 let metric = store.diagnostics.begin()
                 defer { store.diagnostics.end(.tabUndo, metric) }
                 var restored = store.tabs.map { tab in
@@ -1999,14 +2182,11 @@ final class BrowserStore: ObservableObject {
                     droppedPlaceholder.insert(expectedPlaceholder.id)
                     restored.removeAll { $0.id == expectedPlaceholder.id }
                 }
-                let liveTagIDs = Set(store.tagCatalog.map(\.id))
                 for item in removed.reversed() {
                     let index = item.nextSurvivor.map { next in
                         restored.firstIndex { $0.id == next } ?? min(item.index, restored.count)
                     } ?? restored.count
-                    var tab = item.tab
-                    // Explicit catalog deletion applies even to temporarily closed records.
-                    tab.tagIDs = tab.tagIDs?.filter(liveTagIDs.contains)
+                    let tab = store.projectMetadata(item.tab, for: item.tab.exactResourceURL)
                     restored.insert(tab, at: index)
                 }
                 guard Self.validTabGraph(restored) else { return false }
@@ -2023,6 +2203,10 @@ final class BrowserStore: ObservableObject {
                    let restoredActive = removed.first(where: { $0.tab.id == restoredSelection })?.tab,
                    !restoredActive.isHome {
                     store.restoredPage = RestoredPageIntent(tabID: restoredActive.id, url: restoredActive.urlString)
+                }
+                for item in removed {
+                    store.metadataEpochs[item.tab.id] = UUID()
+                    store.resourceMetadata[item.tab.exactResourceURL]?.retainedBy.remove(item.tab.id)
                 }
                 store.replaceTabs(restored, selecting: restoredSelection, touchSelection: false,
                                   urlDelta: URLDelta(removed: droppedPlaceholder, added: removed.map(\.tab)))
@@ -2068,7 +2252,9 @@ final class BrowserStore: ObservableObject {
         undoExpiry?.cancel()
         undoExpiry = nil
         undoExpiryID = nil
+        let closed = Set(undoActions.flatMap(\.closedMetadataOwners))
         undoActions.removeAll()
+        releaseClosedMetadata(closed)
         contentFeedback.undoWasStale = false
         publishUndoFeedback()
     }
@@ -2089,9 +2275,11 @@ final class BrowserStore: ObservableObject {
     }
 
     private func removeExpiredUndo(at now: TimeInterval) {
-        let oldCount = undoActions.count
+        let expired = undoActions.filter { $0.expiresAt.map { $0 <= now } ?? false }
+        guard !expired.isEmpty else { return }
         undoActions.removeAll { $0.expiresAt.map { $0 <= now } ?? false }
-        if oldCount != undoActions.count { publishUndoFeedback() }
+        releaseClosedMetadata(Set(expired.flatMap(\.closedMetadataOwners)))
+        publishUndoFeedback()
     }
 
     func expireUndoFeedback(_ id: UUID, at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
@@ -2131,10 +2319,11 @@ final class BrowserStore: ObservableObject {
     }
 
     private func registerUndo(_ title: String, animatesSingleRowInsertion: Bool = false,
+                              closedMetadataOwners: Set<TabID> = [],
                               valid: @escaping (BrowserStore) -> Bool = { _ in true },
                               _ action: @escaping (BrowserStore) -> Bool) {
         undoActions.append(UndoAction(title: title, animatesSingleRowInsertion: animatesSingleRowInsertion,
-                                      isValid: valid, undo: action))
+                                      isValid: valid, undo: action, closedMetadataOwners: closedMetadataOwners))
         contentFeedback.undoWasStale = false
         publishUndoFeedback()
     }
@@ -2152,7 +2341,7 @@ final class BrowserStore: ObservableObject {
     private func discardInvalidUndo() {
         var discarded = false
         while let action = undoActions.last, !action.isValid(self) {
-            undoActions.removeLast()
+            releaseClosedMetadata(undoActions.removeLast().closedMetadataOwners)
             discarded = true
         }
         if discarded {
@@ -2170,6 +2359,7 @@ final class BrowserStore: ObservableObject {
         guard let action = undoActions.last, id == nil || action.id == id else { return false }
         undoActions.removeLast()
         let restored = action.isValid(self) && action.undo(self)
+        if !restored { releaseClosedMetadata(action.closedMetadataOwners) }
         discardInvalidUndo()
         contentFeedback.undoWasStale = !restored && undoActions.isEmpty
         publishUndoFeedback()
@@ -2804,27 +2994,22 @@ final class BrowserStore: ObservableObject {
                 isHigherPriority($0, than: $1, liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID)
             }
             guard let winner = sorted.first else { continue }
-            var merged = winner
-            var notes = Set(winner.note.map { [Data($0.utf8)] } ?? [])
-            var memberships = Set(winner.tagIDs ?? [])
+            var winnerByExact = [winner.exactResourceURL: winner]
             for loser in sorted.dropFirst() {
-                loserToWinner[loser.id] = winner.id
-                for id in loser.tagIDs ?? [] where memberships.insert(id).inserted {
-                    if merged.tagIDs == nil { merged.tagIDs = [] }
-                    merged.tagIDs?.append(id)
+                let url = loser.exactResourceURL
+                if winnerByExact[url] == nil, resourceMetadata[url] != nil {
+                    // Preserve an annotated exact identity even if its navigation key collides.
+                    winnerByExact[url] = loser
+                    continue
                 }
-                if let note = loser.note, !note.isEmpty, notes.insert(Data(note.utf8)).inserted {
-                    if let existing = merged.note, !existing.isEmpty {
-                        merged.note = existing + "\n\n────────\n\n" + note
-                    } else {
-                        merged.note = note
-                    }
-                }
-                if merged.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
-                    merged.groupTag = loser.groupTag
+                let survivor = winnerByExact[url] ?? winner
+                loserToWinner[loser.id] = survivor.id
+                var kept = winnerMetadata[survivor.id] ?? survivor
+                if kept.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                    kept.groupTag = loser.groupTag
+                    winnerMetadata[survivor.id] = kept
                 }
             }
-            winnerMetadata[winner.id] = merged
         }
 
         guard !loserToWinner.isEmpty else { return 0 }
@@ -2886,6 +3071,19 @@ final class BrowserStore: ObservableObject {
         let closed = tabs.map(\.id).filter { loserToWinner[$0] != nil }
         newChildIDs.subtract(loserToWinner.keys)
         let selection = nextActive.flatMap { survivorIDs.contains($0) ? $0 : kept.first?.id }
+        // Dedup transfers the session lease for a departed page, without
+        // copying that page's metadata to the surviving tab's current URL.
+        for url in Array(resourceMetadata.keys) {
+            guard let owners = resourceMetadata[url]?.retainedBy else { continue }
+            for id in owners {
+                guard let winner = loserToWinner[id] else { continue }
+                resourceMetadata[url]?.retainedBy.remove(id)
+                if urlIndex.entries[winner]?.exact != url {
+                    resourceMetadata[url]?.retainedBy.insert(winner)
+                }
+            }
+        }
+        for id in closed { metadataEpochs[id] = nil }
         replaceTabs(kept, selecting: selection)
         for id in closed { onTabClosed?(id) }
         return closed.count
@@ -2906,15 +3104,17 @@ final class BrowserStore: ObservableObject {
         var seenBatch = Set<String>()
 
         for line in Self.importCandidateLines(in: text) {
-            let key = URLNormalizer.normalize(line)
+            let key = NavigationKey(line)
             // Chế độ dọn khi nhập: luôn giữ nguyên bản cũ nhất đã có (bất kể trong hệ thống hay tab lẻ)
-            if !URLNormalizer.isDedupExempt(line) && (urlIndex.byKey[key] != nil || checkedKeys.contains(key) || seenBatch.contains(key)) { continue }
-            seenBatch.insert(key)
+            if !URLNormalizer.isDedupExempt(line) &&
+                (urlIndex.byKey[key] != nil || checkedKeys.contains(key.value) || seenBatch.contains(key.value)) { continue }
+            seenBatch.insert(key.value)
             let coerced = URLNormalizer.coerceInputToURL(line, engine: searchEngine)
             added.append(BrowserTab(urlString: coerced, title: coerced))
         }
         guard !added.isEmpty else { return 0 }
-        replaceTabs(tabs + added, selecting: activeTabID ?? tabs.first?.id ?? added.first?.id)
+        let projected = added.map { projectMetadata($0, for: $0.exactResourceURL) }
+        replaceTabs(tabs + projected, selecting: activeTabID ?? tabs.first?.id ?? added.first?.id)
         return added.count
     }
 
@@ -2953,6 +3153,8 @@ final class BrowserStore: ObservableObject {
         clearClosedHistory()
         pendingMediaURLs.removeAll()
         let fresh = BrowserTab(urlString: URLNormalizer.homeURL, title: "Trang chủ")
+        resourceMetadata.removeAll()
+        metadataEpochs.removeAll()
         replaceTabs([fresh], selecting: fresh.id)
     }
 
@@ -2999,6 +3201,7 @@ final class BrowserStore: ObservableObject {
         var customGroups: [String]?
         var tagCatalog: [TabTag]?
         var tabMetadataVersion: Int?
+        var sessionResourceMetadata: [SessionResourceMetadata]? = nil
         var showTabMetadataIndicators: Bool?
         var trackClosedHistory: Bool?
         var closeTabJumpMode: CloseTabJumpMode?
@@ -3014,8 +3217,24 @@ final class BrowserStore: ObservableObject {
     }
 
     private func snapshot() -> Snapshot {
-        Snapshot(
-            tabs: tabs,
+        let needsExtendedMetadata = resourceMetadata.values.contains { record in
+            record.retainedBy.contains { positions[$0] != nil } ||
+                (!record.value.alternateNotes.isEmpty && urlIndex.byExact[record.url] != nil)
+        }
+        let records: [SessionResourceMetadata]? = needsExtendedMetadata
+            ? resourceMetadata.values.compactMap { record in
+                var record = record
+                record.retainedBy = record.retainedBy.filter { positions[$0] != nil }
+                return !record.retainedBy.isEmpty || urlIndex.byExact[record.url] != nil ? record : nil
+            }.sorted { $0.url.rawValue.utf8.lexicographicallyPrecedes($1.url.rawValue.utf8) }
+            : nil
+        return Snapshot(
+            tabs: needsExtendedMetadata ? tabs.map { tab in
+                var stripped = tab
+                stripped.tagIDs = nil
+                stripped.note = nil
+                return stripped
+            } : tabs,
             activeTabID: activeTabID,
             checkedEntries: checkedEntries,
             adBlockMode: adBlockMode,
@@ -3025,7 +3244,8 @@ final class BrowserStore: ObservableObject {
             showMediaFloatingButton: showMediaFloatingButton,
             customGroups: nil,
             tagCatalog: tagCatalog,
-            tabMetadataVersion: 1,
+            tabMetadataVersion: needsExtendedMetadata ? 2 : 1,
+            sessionResourceMetadata: records,
             showTabMetadataIndicators: showTabMetadataIndicators,
             trackClosedHistory: trackClosedHistory,
             closeTabJumpMode: closeTabJumpMode,
@@ -3070,15 +3290,36 @@ final class BrowserStore: ObservableObject {
             throw StateError.invalid
         }
         if let version = snap.tabMetadataVersion {
-            guard version == 1, let catalog = snap.tagCatalog else { throw StateError.unsupportedMetadata }
+            guard (version == 1 || version == 2), let catalog = snap.tagCatalog,
+                  (version == 2) == (snap.sessionResourceMetadata != nil) else {
+                throw StateError.unsupportedMetadata
+            }
             let ids = Set(catalog.map(\.id))
             guard ids.count == catalog.count, snap.customGroups == nil else { throw StateError.invalidCatalog }
-            for tab in snap.tabs {
-                guard let membership = tab.tagIDs, !membership.isEmpty else { continue }
+            func validateMembership(_ membership: [UUID]?) throws {
+                guard let membership else { return }
                 guard Set(membership).count == membership.count else { throw StateError.duplicateMembership }
                 guard membership.allSatisfy(ids.contains) else { throw StateError.missingTag }
             }
-        } else if snap.tagCatalog != nil || snap.tabs.contains(where: { $0.hasTags }) {
+            if let records = snap.sessionResourceMetadata {
+                let tabIDs = Set(snap.tabs.map(\.id))
+                let liveURLs = Set(snap.tabs.map(\.exactResourceURL))
+                var seen: Set<ExactResourceURL> = []
+                guard !records.isEmpty, snap.tabs.allSatisfy({ $0.tagIDs == nil && $0.note == nil }) else {
+                    throw StateError.invalid
+                }
+                for record in records {
+                    guard seen.insert(record.url).inserted, !record.value.isEmpty,
+                          record.retainedBy.isSubset(of: tabIDs),
+                          !record.retainedBy.isEmpty || liveURLs.contains(record.url) else {
+                        throw StateError.invalid
+                    }
+                    try validateMembership(record.value.tagIDs)
+                }
+            } else {
+                for tab in snap.tabs { try validateMembership(tab.tagIDs) }
+            }
+        } else if snap.tagCatalog != nil || snap.sessionResourceMetadata != nil || snap.tabs.contains(where: { $0.hasTags }) {
             throw StateError.unsupportedMetadata
         }
         if let bookmarks = snap.bookmarks, Set(bookmarks.map(\.id)).count != bookmarks.count {
@@ -3237,9 +3478,9 @@ final class BrowserStore: ObservableObject {
         diagnostics.point(.metadataMigrationValidated, in: timing)
     }
 
-    private func archiveBeforeTabMetadata(_ original: Data) throws {
+    private func archiveBeforeTabMetadata(_ original: Data, name: String = "MiniCC-before-tab-metadata") throws {
         let fm = FileManager.default
-        let archive = documents.appendingPathComponent("MiniCC-before-tab-metadata", isDirectory: true)
+        let archive = documents.appendingPathComponent(name, isDirectory: true)
         let files = [(stateURL, Optional(original)), (closedHistoryURL, try readIfPresent(closedHistoryURL)),
                      (backupURL, try readIfPresent(backupURL))]
         func matches(_ directory: URL) throws -> Bool {
@@ -3438,6 +3679,9 @@ final class BrowserStore: ObservableObject {
             // Refuse to rotate a file changed outside this writer, including after launch.
             guard try readIfPresent(stateURL) == lastValidData else { throw StateError.changed }
             if data != lastValidData {
+                if snap.tabMetadataVersion == 2, lastValidMetadataVersion != 2, let previous = lastValidData {
+                    try archiveBeforeTabMetadata(previous, name: "MiniCC-before-resource-metadata")
+                }
                 if rotateBackup {
                     if let previous = lastValidData {
                         try previous.write(to: backupURL, options: .atomic)
@@ -3446,6 +3690,7 @@ final class BrowserStore: ObservableObject {
                     }
                 }
                 try data.write(to: stateURL, options: .atomic)
+                lastValidMetadataVersion = snap.tabMetadataVersion
                 lastValidData = data
             }
             persistedRevision = revision
@@ -3481,6 +3726,7 @@ final class BrowserStore: ObservableObject {
             var legacySource: Data?
             if let data = try readIfPresent(stateURL) {
                 var (loaded, decodedWithRepair) = try Self.decodeWithBookmarkRepair(data)
+                lastValidMetadataVersion = loaded.tabMetadataVersion
                 let rawFoldersCount = loaded.bookmarkFolders?.count ?? 0
                 let (cleanFolders, cleanBookmarks) = Self.sanitizeBookmarkTree(
                     folders: loaded.bookmarkFolders ?? [],
@@ -3538,7 +3784,10 @@ final class BrowserStore: ObservableObject {
             recoveryRequired = false
             backupTabCount = nil
             recoveryBackup = nil
-            if lastValidData == nil || migratedHistory { markStateDirty() }
+            if lastValidData == nil || migratedHistory ||
+                (lastValidMetadataVersion != 2 && resourceMetadata.values.contains { !$0.value.alternateNotes.isEmpty }) {
+                markStateDirty()
+            }
             if !pendingTabCloses.isEmpty { finishTabClosesAndFlush() }
         } catch {
             if let integrity = (error as? StateError)?.diagnostic {
@@ -3580,7 +3829,13 @@ final class BrowserStore: ObservableObject {
 
     private func apply(_ snap: Snapshot) {
         tagCatalog = snap.tagCatalog ?? []
-        replaceTabs(snap.tabs)
+        if let records = snap.sessionResourceMetadata {
+            resourceMetadata = Dictionary(uniqueKeysWithValues: records.map { ($0.url, $0) })
+        } else {
+            resourceMetadata = Self.legacyResourceMetadata(snap.tabs)
+        }
+        metadataEpochs.removeAll()
+        replaceTabs(projectedMetadata(in: snap.tabs), urlDelta: nil)
         pendingTabCloses = snap.pendingTabCloses ?? []
         refreshPendingCloseProjection()
         activeTabID = snap.activeTabID ?? snap.tabs.first?.id
@@ -3806,8 +4061,6 @@ extension BrowserStore {
 
     fileprivate struct OrganizerDelta {
         enum Value {
-            case membership([UUID]?)
-            case note(String?)
             case relationship(root: UUID?, adopted: Bool?, heldHome: Bool?, previous: UUID?)
         }
 
@@ -3816,8 +4069,6 @@ extension BrowserStore {
 
         func restore(_ tab: inout BrowserTab) {
             switch value {
-            case let .membership(ids): tab.tagIDs = ids
-            case let .note(text): tab.note = text
             case let .relationship(root, adopted, heldHome, previous):
                 tab.groupRootID = root
                 tab.wasAdopted = adopted
@@ -3836,6 +4087,8 @@ extension BrowserStore {
         fileprivate let positions: TabPositions
         fileprivate let children: [UUID: [UUID]]
         fileprivate let fresh: Set<UUID>
+        fileprivate let metadataEpochs: [TabID: UUID]
+        fileprivate let resourceMetadata: [ExactResourceURL: SessionResourceMetadata]
         let catalog: [TabTag]
 
         func tab(_ id: UUID) -> BrowserTab? { positions[id].map { tabs[$0] } }
@@ -3847,8 +4100,16 @@ extension BrowserStore {
                 fresh.contains(id) == current.fresh.contains(id)
         }
 
-        func members(of tag: UUID) -> Set<UUID> {
-            Set(tabs.compactMap { $0.tagIDs?.contains(tag) == true ? $0.id : nil })
+        func alternateNotes(for id: TabID) -> [String] {
+            guard let url = tab(id)?.exactResourceURL else { return [] }
+            return resourceMetadata[url]?.value.alternateNotes ?? []
+        }
+
+        fileprivate func memberships(of tag: UUID) -> [ExactResourceURL: [UUID]] {
+            resourceMetadata.compactMapValues {
+                guard let tags = $0.value.tagIDs, tags.contains(tag) else { return nil }
+                return tags
+            }
         }
 
         // Save serial is a fast unchanged hint. A different serial is never a conflict by itself.
@@ -3859,13 +4120,29 @@ extension BrowserStore {
 
     var organizerRevision: OrganizerRevision {
         OrganizerRevision(owner: ObjectIdentifier(self), serial: dirtyRevision, tabs: tabs,
-                          positions: positions, children: childrenByRoot, fresh: newChildIDs, catalog: tagCatalog)
+                          positions: positions, children: childrenByRoot, fresh: newChildIDs,
+                          metadataEpochs: metadataEpochs, resourceMetadata: resourceMetadata, catalog: tagCatalog)
+    }
+
+    fileprivate struct ResourceDelta {
+        let url: ExactResourceURL
+        let before: SessionResourceMetadata?
+        let after: ResourceMetadata
+        let editsNote: Bool
+
+        func matches(_ current: ResourceMetadata) -> Bool {
+            if editsNote {
+                return current.note.map { Data($0.utf8) } == after.note.map { Data($0.utf8) }
+            }
+            return current.tagIDs == after.tagIDs
+        }
     }
 
     struct OrganizerUndo {
         fileprivate let expected: OrganizerRevision
         fileprivate let check: OrganizerEdit
         fileprivate let before: [OrganizerDelta]
+        fileprivate let metadata: [ResourceDelta]
         fileprivate let catalogChange: (id: UUID, old: TabTag?, index: Int)?
         fileprivate let freshChildren: Set<UUID>
         fileprivate let graphChanged: Bool
@@ -3879,8 +4156,10 @@ extension BrowserStore {
         if old == now && old.fresh == now.fresh && pendingDeletedIDs.isEmpty { return true }
         func sameTab(_ id: UUID, membership: Bool) -> Bool {
             guard !pendingDeletedIDs.contains(id), let a = old.tab(id), let b = now.tab(id),
-                  a.urlString.utf8.elementsEqual(b.urlString.utf8) else { return false }
-            return membership ? a.tagIDs == b.tagIDs : a.note == b.note
+                  old.metadataEpochs[id] == now.metadataEpochs[id],
+                  a.exactResourceURL == b.exactResourceURL else { return false }
+            if membership { return a.tagIDs == b.tagIDs }
+            return a.note.map { Data($0.utf8) } == b.note.map { Data($0.utf8) }
         }
         func sameTag(_ id: UUID) -> Bool {
             old.catalog.first { $0.id == id } == now.catalog.first { $0.id == id }
@@ -3899,9 +4178,11 @@ extension BrowserStore {
         case let .createTag(_, id): return id.map { sameTab($0, membership: true) } ?? true
         case let .renameTag(id, _): return sameTag(id)
         case let .deleteTag(id):
-            let members = old.members(of: id)
-            return sameTag(id) && members == now.members(of: id) &&
-                members.allSatisfy { sameTab($0, membership: true) }
+            let memberships = now.memberships(of: id)
+            return sameTag(id) && old.memberships(of: id) == memberships &&
+                memberships.keys.allSatisfy { url in
+                    pendingDeletedIDs.isDisjoint(with: urlIndex.byExact[url] ?? [])
+                }
         case let .membership(ids, add, remove):
             return add.union(remove).allSatisfy(sameTag) && ids.allSatisfy { sameTab($0, membership: true) }
         case let .reparent(ids, root):
@@ -3929,6 +4210,15 @@ extension BrowserStore {
 
         var catalog = tagCatalog
         var changed: [BrowserTab] = []
+        var resourceChanges: [ResourceDelta] = []
+        func changeMetadata(at url: ExactResourceURL, editsNote: Bool = false,
+                            _ change: (inout ResourceMetadata) -> Void) {
+            let before = resourceMetadata[url]
+            var next = before?.value ?? ResourceMetadata()
+            change(&next)
+            let delta = ResourceDelta(url: url, before: before, after: next, editsNote: editsNote)
+            if !delta.matches(before?.value ?? ResourceMetadata()) { resourceChanges.append(delta) }
+        }
         var targetCount = 0
         var graphChanged = false
         func live(_ id: UUID) throws -> BrowserTab {
@@ -3961,9 +4251,8 @@ extension BrowserStore {
             event = .organizerTagCreate
             let tag = TabTag(id: UUID(), name: try name(raw))
             if let id = assigningTo {
-                var tab = try live(id)
-                tab.tagIDs = (tab.tagIDs ?? []) + [tag.id]
-                changed = [tab]
+                let tab = try live(id)
+                changeMetadata(at: tab.exactResourceURL) { $0.tagIDs = ($0.tagIDs ?? []) + [tag.id] }
                 targetCount = 1
             }
             catalog.append(tag)
@@ -3976,14 +4265,13 @@ extension BrowserStore {
             event = .organizerTagDelete
             guard catalog.contains(where: { $0.id == id }) else { throw OrganizerError.stale }
             catalog.removeAll { $0.id == id }
-            changed = tabs.compactMap { tab in
-                guard tab.tagIDs?.contains(id) == true else { return nil }
-                var tab = tab
-                tab.tagIDs?.removeAll { $0 == id }
-                if tab.tagIDs?.isEmpty == true { tab.tagIDs = nil }
-                return tab
+            for (url, record) in resourceMetadata where record.value.tagIDs?.contains(id) == true {
+                changeMetadata(at: url) {
+                    $0.tagIDs?.removeAll { $0 == id }
+                    if $0.tagIDs?.isEmpty == true { $0.tagIDs = nil }
+                }
             }
-            targetCount = changed.count
+            targetCount = resourceChanges.count
         case let .membership(ids, add, remove):
             event = ids.count > 1 ? .organizerTagBatch : .organizerTagMembership
             let known = Set(catalog.map(\.id))
@@ -3992,20 +4280,20 @@ extension BrowserStore {
             }
             let additions = catalog.compactMap { add.contains($0.id) ? $0.id : nil }
             targetCount = ids.count
-            changed = try ids.map { id in
-                var tab = try live(id)
-                var membership = (tab.tagIDs ?? []).filter { !remove.contains($0) }
-                let present = Set(membership)
-                membership.append(contentsOf: additions.filter { !present.contains($0) })
-                tab.tagIDs = membership.isEmpty ? nil : membership
-                return tab
+            let urls = try Set(ids.map { try live($0).exactResourceURL })
+            for url in urls {
+                changeMetadata(at: url) {
+                    var membership = ($0.tagIDs ?? []).filter { !remove.contains($0) }
+                    let present = Set(membership)
+                    membership.append(contentsOf: additions.filter { !present.contains($0) })
+                    $0.tagIDs = membership.isEmpty ? nil : membership
+                }
             }
         case let .note(id, draft):
-            var tab = try live(id)
+            let tab = try live(id)
             let note = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draft
             event = note == nil ? .organizerNoteDelete : (tab.hasNote ? .organizerNoteUpdate : .organizerNoteCreate)
-            tab.note = note
-            changed = [tab]
+            changeMetadata(at: tab.exactResourceURL, editsNote: true) { $0.note = note }
             targetCount = 1
         case let .reparent(ids, root):
             event = .organizerReparent
@@ -4041,23 +4329,18 @@ extension BrowserStore {
         diagnostics.point(event, in: timing)
         var updated = tabs
         var before: [OrganizerDelta] = []
-        var invalidates = catalog != tagCatalog || graphChanged
+        let invalidates = catalog != tagCatalog || graphChanged || resourceChanges.contains {
+            $0.before?.value.tagIDs != $0.after.tagIDs ||
+                ($0.before?.value.note?.isEmpty == false) != ($0.after.note?.isEmpty == false)
+        }
         for tab in changed {
             guard let index = positions[tab.id] else { throw OrganizerError.stale }
             let previous = tabs[index]
             guard previous != tab else { continue }
-            let value: OrganizerDelta.Value
-            if graphChanged {
-                value = .relationship(root: previous.groupRootID, adopted: previous.wasAdopted,
-                                      heldHome: previous.isHomeFromHold, previous: previous.prevTabID)
-            } else if previous.tagIDs != tab.tagIDs {
-                value = .membership(previous.tagIDs)
-            } else {
-                value = .note(previous.note)
-            }
+            let value = OrganizerDelta.Value.relationship(root: previous.groupRootID, adopted: previous.wasAdopted,
+                heldHome: previous.isHomeFromHold, previous: previous.prevTabID)
             before.append(OrganizerDelta(id: previous.id, value: value))
             updated[index] = tab
-            invalidates = invalidates || previous.tagIDs != tab.tagIDs || previous.hasNote != tab.hasNote
         }
         if graphChanged, !Self.validTabGraph(updated) {
             diagnostics.point(.organizerInvalidGraph, in: timing)
@@ -4066,9 +4349,10 @@ extension BrowserStore {
         accepted = true
         diagnostics.end(.organizerValidation, timing)
         diagnostics.quantity(.organizerTargets, UInt64(targetCount), in: timing)
-        diagnostics.quantity(.organizerChanged, UInt64(before.count), in: timing)
-        diagnostics.quantity(.organizerNoOp, UInt64(targetCount - before.count), in: timing)
-        guard catalog != tagCatalog || !before.isEmpty else { return nil }
+        let changedCount = before.count + resourceChanges.count
+        diagnostics.quantity(.organizerChanged, UInt64(changedCount), in: timing)
+        diagnostics.quantity(.organizerNoOp, UInt64(targetCount - changedCount), in: timing)
+        guard catalog != tagCatalog || changedCount > 0 else { return nil }
 
         let commit = diagnostics.begin(in: timing)
         // Check the post-image, including both former and new parents. Catalog
@@ -4098,12 +4382,13 @@ extension BrowserStore {
             newChildIDs.subtract(freshChildren)
             diagnostics.quantity(.organizerSmartBackAdjusted, UInt64(before.count), in: timing)
         }
-        applyOrganizer(before.isEmpty ? nil : updated, catalog: catalog, graph: graphChanged, invalidate: invalidates)
+        applyOrganizer(before.isEmpty ? nil : updated, metadata: resourceChanges, undo: false,
+                       catalog: catalog, graph: graphChanged, invalidate: invalidates)
         if invalidates { diagnostics.point(.organizerProjectionInvalidated, in: timing) }
         diagnostics.quantity(.organizerDirtyRevision, dirtyRevision, in: timing)
         diagnostics.end(.organizerCommit, commit)
-        return OrganizerUndo(expected: organizerRevision, check: check, before: before, catalogChange: catalogChange,
-                             freshChildren: freshChildren, graphChanged: graphChanged)
+        return OrganizerUndo(expected: organizerRevision, check: check, before: before, metadata: resourceChanges,
+                             catalogChange: catalogChange, freshChildren: freshChildren, graphChanged: graphChanged)
     }
 
     func undoOrganizer(_ undo: OrganizerUndo) throws {
@@ -4125,28 +4410,28 @@ extension BrowserStore {
                 catalog.insert(old, at: min(change.index, catalog.count))
             }
         }
-        var invalidates = undo.graphChanged || undo.catalogChange != nil
+        guard undo.metadata.allSatisfy({ delta in
+            delta.matches(resourceMetadata[delta.url]?.value ?? ResourceMetadata())
+        }) else { throw OrganizerError.stale }
+        let invalidates = undo.graphChanged || undo.catalogChange != nil || undo.metadata.contains {
+            $0.before?.value.tagIDs != $0.after.tagIDs ||
+                ($0.before?.value.note?.isEmpty == false) != ($0.after.note?.isEmpty == false)
+        }
         for delta in undo.before {
             guard let index = positions[delta.id] else { throw OrganizerError.stale }
-            let before = updated[index]
             if case let .relationship(_, _, _, previous?) = delta.value,
                positions[previous] == nil { throw OrganizerError.stale }
-            if case .membership = delta.value {
-                // A deleted tag has no remaining members in the post-image.
-                guard let expected = undo.expected.tab(delta.id), !pendingDeletedIDs.contains(delta.id),
-                      expected.urlString.utf8.elementsEqual(before.urlString.utf8),
-                      expected.tagIDs == before.tagIDs else { throw OrganizerError.stale }
-            }
             delta.restore(&updated[index])
-            invalidates = invalidates || before.hasNote != updated[index].hasNote || before.tagIDs != updated[index].tagIDs
         }
         if undo.graphChanged, !Self.validTabGraph(updated) { throw OrganizerError.graph }
         newChildIDs.formUnion(undo.freshChildren)
-        applyOrganizer(undo.before.isEmpty ? nil : updated, catalog: catalog, graph: undo.graphChanged, invalidate: invalidates)
+        applyOrganizer(undo.before.isEmpty ? nil : updated, metadata: undo.metadata, undo: true,
+                       catalog: catalog, graph: undo.graphChanged, invalidate: invalidates)
         diagnostics.quantity(.organizerDirtyRevision, dirtyRevision, in: timing)
     }
 
-    private func applyOrganizer(_ updated: [BrowserTab]?, catalog: [TabTag], graph: Bool, invalidate: Bool) {
+    private func applyOrganizer(_ updated: [BrowserTab]?, metadata: [ResourceDelta], undo: Bool,
+                                catalog: [TabTag], graph: Bool, invalidate: Bool) {
         if tagCatalog != catalog { tagCatalog = catalog }
         if graph, let updated {
             // Positions, URLs, recency, selection and WebView identities are unchanged.
@@ -4156,15 +4441,50 @@ extension BrowserStore {
             }
             childrenByRoot = children
         }
-        if let updated { mutateTabs { $0 = updated } } else { markStateDirty() }
+        if !metadata.isEmpty {
+            var projections: [Int: ResourceMetadata] = [:]
+            for delta in metadata {
+                let url = delta.url
+                let references = urlIndex.byExact[url] ?? []
+                var record = resourceMetadata[url] ?? SessionResourceMetadata(url: url, value: ResourceMetadata())
+                if undo {
+                    if resourceMetadata[url] == nil, let before = delta.before {
+                        record.retainedBy = before.retainedBy.filter { id in
+                            positions[id] != nil || transientSession?.tab.id == id ||
+                                undoActions.contains { $0.closedMetadataOwners.contains(id) }
+                        }
+                    }
+                    if delta.editsNote {
+                        record.value.note = delta.before?.value.note
+                    } else {
+                        record.value.tagIDs = delta.before?.value.tagIDs
+                    }
+                } else {
+                    record.value = delta.after
+                }
+                let hasOwner = !references.isEmpty || !record.retainedBy.isEmpty ||
+                    metadataDrafts[url] != nil || transientSession?.tab.exactResourceURL == url
+                resourceMetadata[url] = record.value.isEmpty || !hasOwner ? nil : record
+                for id in references {
+                    if let index = positions[id] { projections[index] = record.value }
+                }
+            }
+            mutateTabs {
+                for (index, value) in projections {
+                    $0[index].tagIDs = value.tagIDs
+                    $0[index].note = value.note
+                }
+            }
+        } else if let updated {
+            mutateTabs { $0 = updated }
+        } else {
+            markStateDirty()
+        }
         if invalidate { invalidateTabList(closePlan: graph) }
     }
 
-    func saveTabNote(_ draft: String, on id: UUID, url: String, replacing expected: String?) throws -> OrganizerUndo? {
-        guard let tab = tab(withID: id), tab.urlString.utf8.elementsEqual(url.utf8), tab.note == expected, !pendingDeletedIDs.contains(id) else {
-            throw OrganizerError.stale
-        }
-        return try editOrganizer(.note(id, draft), at: organizerRevision)
+    func saveTabNote(_ draft: String, on id: TabID, at revision: OrganizerRevision) throws -> OrganizerUndo? {
+        try editOrganizer(.note(id, draft), at: revision)
     }
 }
 

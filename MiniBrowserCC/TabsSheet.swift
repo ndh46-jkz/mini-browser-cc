@@ -273,7 +273,7 @@ struct TabsSheet: View {
                             store.commitPendingTabCloses()
                             _ = store.removeDuplicateTabs(liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
                         } label: {
-                            Label("Dọn \(dupCount) tab trùng (ưu tiên giữ PiP & trong hệ thống)", systemImage: "sparkles")
+                            Label("Dọn tab trùng (giữ trang có ghi chú hoặc nhóm thẻ riêng)", systemImage: "sparkles")
                                 .foregroundColor(.orange)
                                 .font(.subheadline.weight(.semibold))
                         }
