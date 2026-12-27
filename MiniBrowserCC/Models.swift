@@ -346,6 +346,7 @@ enum BackNavigationAction: Equatable {
     case dismissHomeOverlay
     case smartBackToHoldPrev(UUID, closeTab: Bool)
     case smartBackToParent(UUID, closeTab: Bool)
+    case cancelProvisional
     case webGoBack
     case openHome
     case none
@@ -363,7 +364,8 @@ enum BackNavigationPlanner {
         hasMountedWebView: Bool,
         canGoBack: Bool,
         isLoading: Bool,
-        isAtInitialChildItem: Bool
+        isAtInitialChildItem: Bool,
+        hasProvisionalOverCurrentItem: Bool = false
     ) -> BackNavigationAction {
         if hasHomeOverlay { return .dismissHomeOverlay }
         if tabIsHome {
@@ -374,6 +376,11 @@ enum BackNavigationPlanner {
                 return .smartBackToParent(parentID, closeTab: isNewChild && !wasAdopted)
             }
             return .none
+        }
+        // Before commit the current history item is still the page to return to.
+        // goBack here can skip it entirely. An initial load has no such item.
+        if hasMountedWebView && isLoading && hasProvisionalOverCurrentItem {
+            return .cancelProvisional
         }
         if hasMountedWebView && canGoBack {
             return .webGoBack
@@ -2315,7 +2322,7 @@ final class BrowserStore: ObservableObject {
         for folder in folders where seen.insert(folder.id).inserted {
             uniqueFolders.append(folder)
         }
-        var validIDs = Set(uniqueFolders.map(\.id))
+        let validIDs = Set(uniqueFolders.map(\.id))
         var parentByID: [UUID: UUID?] = [:]
         for idx in uniqueFolders.indices {
             let id = uniqueFolders[idx].id
@@ -3678,17 +3685,94 @@ extension BrowserStore {
         }
     }
 
+    // Copy-on-write read set. Never apply these arrays to the store. Validation
+    // compares only fields read or replaced by the proposed operation.
+    struct OrganizerRevision: Equatable {
+        fileprivate let owner: ObjectIdentifier
+        fileprivate let serial: UInt64
+        fileprivate let tabs: [BrowserTab]
+        fileprivate let positions: [UUID: Int]
+        fileprivate let children: [UUID: [UUID]]
+        fileprivate let fresh: Set<UUID>
+        let catalog: [TabTag]
+
+        func tab(_ id: UUID) -> BrowserTab? { positions[id].map { tabs[$0] } }
+
+        func sameRelationship(_ id: UUID, as current: Self) -> Bool {
+            guard let a = tab(id), let b = current.tab(id) else { return false }
+            return a.groupRootID == b.groupRootID && a.wasAdopted == b.wasAdopted &&
+                a.isHomeFromHold == b.isHomeFromHold && a.prevTabID == b.prevTabID &&
+                fresh.contains(id) == current.fresh.contains(id)
+        }
+
+        func members(of tag: UUID) -> Set<UUID> {
+            Set(tabs.compactMap { $0.tagIDs?.contains(tag) == true ? $0.id : nil })
+        }
+
+        // Save serial is a fast unchanged hint. A different serial is never a conflict by itself.
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.owner == rhs.owner && lhs.serial == rhs.serial
+        }
+    }
+
+    var organizerRevision: OrganizerRevision {
+        OrganizerRevision(owner: ObjectIdentifier(self), serial: dirtyRevision, tabs: tabs,
+                          positions: positions, children: childrenByRoot, fresh: newChildIDs, catalog: tagCatalog)
+    }
+
     struct OrganizerUndo {
-        fileprivate let revision: UInt64
+        fileprivate let expected: OrganizerRevision
+        fileprivate let check: OrganizerEdit
         fileprivate let before: [OrganizerDelta]
-        fileprivate let catalog: [TabTag]?
+        fileprivate let catalogChange: (id: UUID, old: TabTag?, index: Int)?
         fileprivate let freshChildren: Set<UUID>
         fileprivate let graphChanged: Bool
     }
 
-    var organizerRevision: UInt64 { dirtyRevision }
+    fileprivate func matches(_ edit: OrganizerEdit, at old: OrganizerRevision) -> Bool {
+        let now = organizerRevision
+        guard old.owner == now.owner else { return false }
+        // Fresh-child consumption and staged close can change without a write.
+        // Avoid a second full selection traversal for synchronous batch actions.
+        if old == now && old.fresh == now.fresh && pendingDeletedIDs.isEmpty { return true }
+        func sameTab(_ id: UUID, membership: Bool) -> Bool {
+            guard !pendingDeletedIDs.contains(id), let a = old.tab(id), let b = now.tab(id),
+                  a.urlString.utf8.elementsEqual(b.urlString.utf8) else { return false }
+            return membership ? a.tagIDs == b.tagIDs : a.note == b.note
+        }
+        func sameTag(_ id: UUID) -> Bool {
+            old.catalog.first { $0.id == id } == now.catalog.first { $0.id == id }
+        }
+        func sameGraph(_ ids: Set<UUID>) -> Bool {
+            var endpoints = ids
+            for id in ids {
+                if let parent = old.tab(id)?.groupRootID { endpoints.insert(parent) }
+            }
+            return endpoints.allSatisfy { id in
+                old.sameRelationship(id, as: now) && old.children[id] == now.children[id]
+            }
+        }
+        switch edit {
+        case let .note(id, _): return sameTab(id, membership: false)
+        case let .createTag(_, id): return id.map { sameTab($0, membership: true) } ?? true
+        case let .renameTag(id, _): return sameTag(id)
+        case let .deleteTag(id):
+            let members = old.members(of: id)
+            return sameTag(id) && members == now.members(of: id) &&
+                members.allSatisfy { sameTab($0, membership: true) }
+        case let .membership(ids, add, remove):
+            return add.union(remove).allSatisfy(sameTag) && ids.allSatisfy { sameTab($0, membership: true) }
+        case let .reparent(ids, root):
+            return sameGraph(ids.union(root.map { [$0] } ?? []))
+        case let .dissolve(root):
+            return sameGraph(Set(old.children[root] ?? []).union([root]))
+        case let .promote(child):
+            guard let root = old.tab(child)?.groupRootID else { return false }
+            return sameGraph(Set(old.children[root] ?? []).union([root]))
+        }
+    }
 
-    func editOrganizer(_ edit: OrganizerEdit, at revision: UInt64) throws -> OrganizerUndo? {
+    func editOrganizer(_ edit: OrganizerEdit, at revision: OrganizerRevision) throws -> OrganizerUndo? {
         let timing = diagnostics.begin(operation: true)
         var accepted = false
         defer {
@@ -3696,7 +3780,7 @@ extension BrowserStore {
             diagnostics.point(accepted ? .organizerAccepted : .organizerRejected, in: timing)
         }
         guard !recoveryRequired, !isLoadingState else { throw OrganizerError.recovery }
-        guard revision == dirtyRevision else {
+        guard matches(edit, at: revision) else {
             diagnostics.point(.organizerStale, in: timing)
             throw OrganizerError.stale
         }
@@ -3845,7 +3929,28 @@ extension BrowserStore {
         guard catalog != tagCatalog || !before.isEmpty else { return nil }
 
         let commit = diagnostics.begin(in: timing)
-        let previousCatalog = catalog == tagCatalog ? nil : tagCatalog
+        // Check the post-image, including both former and new parents. Catalog
+        // undo patches one entry so concurrent edits to other tags survive.
+        var check = edit
+        var catalogChange: (id: UUID, old: TabTag?, index: Int)?
+        if graphChanged {
+            var endpoints = Set(changed.map(\.id))
+            for tab in changed {
+                if let root = revision.tab(tab.id)?.groupRootID { endpoints.insert(root) }
+                if let root = tab.groupRootID { endpoints.insert(root) }
+            }
+            check = .reparent(endpoints, to: nil)
+        } else if catalog != tagCatalog {
+            if let index = tagCatalog.indices.first(where: {
+                $0 >= catalog.count || tagCatalog[$0] != catalog[$0]
+            }) {
+                let tag = tagCatalog[index]
+                catalogChange = (tag.id, tag, index)
+            } else if let tag = catalog.last {
+                catalogChange = (tag.id, nil, catalog.count - 1)
+                check = .deleteTag(tag.id)
+            }
+        }
         let freshChildren = graphChanged ? newChildIDs.intersection(before.map(\.id)) : []
         if graphChanged {
             newChildIDs.subtract(freshChildren)
@@ -3855,29 +3960,47 @@ extension BrowserStore {
         if invalidates { diagnostics.point(.organizerProjectionInvalidated, in: timing) }
         diagnostics.quantity(.organizerDirtyRevision, dirtyRevision, in: timing)
         diagnostics.end(.organizerCommit, commit)
-        return OrganizerUndo(revision: dirtyRevision, before: before, catalog: previousCatalog,
+        return OrganizerUndo(expected: organizerRevision, check: check, before: before, catalogChange: catalogChange,
                              freshChildren: freshChildren, graphChanged: graphChanged)
     }
 
     func undoOrganizer(_ undo: OrganizerUndo) throws {
         let timing = diagnostics.begin(operation: true)
         defer { diagnostics.end(.organizerUndo, timing) }
-        guard !recoveryRequired, undo.revision == dirtyRevision,
+        guard !recoveryRequired, !isLoadingState, matches(undo.check, at: undo.expected),
+              !undo.graphChanged || pendingTabCloses.isEmpty,
               undo.freshChildren.isDisjoint(with: newChildIDs) else {
             diagnostics.point(.organizerStale, in: timing)
             throw OrganizerError.stale
         }
         var updated = tabs
-        var invalidates = undo.graphChanged || undo.catalog != nil
+        var catalog = tagCatalog
+        if let change = undo.catalogChange {
+            catalog.removeAll { $0.id == change.id }
+            if let old = change.old {
+                guard !catalog.contains(where: { $0.name.caseInsensitiveCompare(old.name) == .orderedSame })
+                else { throw OrganizerError.stale }
+                catalog.insert(old, at: min(change.index, catalog.count))
+            }
+        }
+        var invalidates = undo.graphChanged || undo.catalogChange != nil
         for delta in undo.before {
             guard let index = positions[delta.id] else { throw OrganizerError.stale }
             let before = updated[index]
+            if case let .relationship(_, _, _, previous?) = delta.value,
+               positions[previous] == nil { throw OrganizerError.stale }
+            if case .membership = delta.value {
+                // A deleted tag has no remaining members in the post-image.
+                guard let expected = undo.expected.tab(delta.id), !pendingDeletedIDs.contains(delta.id),
+                      expected.urlString.utf8.elementsEqual(before.urlString.utf8),
+                      expected.tagIDs == before.tagIDs else { throw OrganizerError.stale }
+            }
             delta.restore(&updated[index])
             invalidates = invalidates || before.hasNote != updated[index].hasNote || before.tagIDs != updated[index].tagIDs
         }
         if undo.graphChanged, !Self.validTabGraph(updated) { throw OrganizerError.graph }
         newChildIDs.formUnion(undo.freshChildren)
-        applyOrganizer(undo.before.isEmpty ? nil : updated, catalog: undo.catalog ?? tagCatalog, graph: undo.graphChanged, invalidate: invalidates)
+        applyOrganizer(undo.before.isEmpty ? nil : updated, catalog: catalog, graph: undo.graphChanged, invalidate: invalidates)
         diagnostics.quantity(.organizerDirtyRevision, dirtyRevision, in: timing)
     }
 
@@ -3895,8 +4018,8 @@ extension BrowserStore {
         if invalidate { invalidateTabList(closePlan: graph) }
     }
 
-    func saveTabNote(_ draft: String, on id: UUID, replacing expected: String?) throws -> OrganizerUndo? {
-        guard let tab = tab(withID: id), tab.note == expected, !pendingDeletedIDs.contains(id) else {
+    func saveTabNote(_ draft: String, on id: UUID, url: String, replacing expected: String?) throws -> OrganizerUndo? {
+        guard let tab = tab(withID: id), tab.urlString.utf8.elementsEqual(url.utf8), tab.note == expected, !pendingDeletedIDs.contains(id) else {
             throw OrganizerError.stale
         }
         return try editOrganizer(.note(id, draft), at: organizerRevision)
@@ -3919,7 +4042,7 @@ struct OrganizerFilterContext: Equatable {
 struct OrganizerDragSession: Equatable {
     let token: UUID
     let targets: Set<UUID>
-    let revision: UInt64
+    let revision: BrowserStore.OrganizerRevision
     let filterContext: OrganizerFilterContext
     let isSourceEligible: Bool
     /// .some(nil) = all targets are standalone; .some(root) = all share `root`; nil = mixed parents or ineligible.
@@ -3933,18 +4056,18 @@ struct OrganizerDragSession: Equatable {
     /// O(1) hover eligibility check using immutable precomputed session facts (zero loops over targets).
     func canAcceptHover(
         destination: OrganizerDragDestination,
-        currentRevision: UInt64,
+        currentRevision: BrowserStore.OrganizerRevision,
         currentFilterContext: OrganizerFilterContext,
         recoveryRequired: Bool,
         hasPendingClose: Bool,
         isRootTab: (UUID) -> Bool
     ) -> Bool {
         guard !committed, isSourceEligible, !recoveryRequired, !hasPendingClose,
-              currentRevision == revision,
+              currentRevision.owner == revision.owner,
               currentFilterContext == filterContext else { return false }
         switch destination {
         case .root(let rootID):
-            guard !targets.contains(rootID), isRootTab(rootID) else { return false }
+            guard revision.sameRelationship(rootID, as: currentRevision), !targets.contains(rootID), isRootTab(rootID) else { return false }
             if case .some(.some(let existingParent)) = commonParentID, existingParent == rootID {
                 return false
             }
@@ -4066,7 +4189,12 @@ enum OrganizerDragPlanner {
         guard store.pendingDeletedIDs.isEmpty else {
             return .blocked("Đang chờ hoàn tất đóng tab. Hãy thử lại sau.")
         }
-        guard session.revision == store.organizerRevision else {
+        let root: UUID?
+        switch destination {
+        case .root(let id): root = id
+        case .detach: root = nil
+        }
+        guard store.matches(.reparent(session.targets, to: root), at: session.revision) else {
             return .blocked("Danh sách tab đã thay đổi. Vui lòng kéo lại.")
         }
         guard session.filterContext == currentFilterContext else {

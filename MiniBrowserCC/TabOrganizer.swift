@@ -39,9 +39,14 @@ struct TabFilterOptionsSheet: View {
     }
 }
 
+struct MetadataIntent: Identifiable {
+    let id: UUID
+    let revision: BrowserStore.OrganizerRevision
+}
+
 struct TabNoteSheet: View {
     let store: BrowserStore
-    let tabID: UUID
+    let intent: MetadataIntent
     var onCommit: ((BrowserStore.OrganizerUndo?) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var draft = ""
@@ -72,9 +77,9 @@ struct TabNoteSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Lưu") {
-                        guard loaded else { return }
+                        guard loaded, let tab = intent.revision.tab(intent.id) else { return }
                         do {
-                            let undo = try store.saveTabNote(draft, on: tabID, replacing: originalNote)
+                            let undo = try store.saveTabNote(draft, on: intent.id, url: tab.urlString, replacing: originalNote)
                             let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
                             Diagnostics.shared.usage(trimmed.isEmpty ? .noteDelete : .noteSave, surface: .noteSheet)
                             onCommit?(undo)
@@ -102,8 +107,8 @@ struct TabNoteSheet: View {
         }
         .interactiveDismissDisabled(draft != original)
         .onAppear {
-            guard !loaded, let tab = store.tab(withID: tabID),
-                  !store.pendingDeletedIDs.contains(tabID) else { return }
+            guard !loaded, let tab = intent.revision.tab(intent.id),
+                  !store.pendingDeletedIDs.contains(intent.id) else { return }
             draft = tab.note ?? ""
             original = draft
             originalNote = tab.note
@@ -115,7 +120,7 @@ struct TabNoteSheet: View {
 struct TabMembershipSheet: View {
     @ObservedObject var store: BrowserStore
     let targets: Set<UUID>
-    let revision: UInt64
+    let revision: BrowserStore.OrganizerRevision
     var removing = false
     var canCreate = false
     var onCommit: ((BrowserStore.OrganizerUndo?) -> Void)? = nil
@@ -148,7 +153,7 @@ struct TabMembershipSheet: View {
                         .disabled(picked != initial || newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
-                ForEach(store.tagCatalog.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }) { tag in
+                ForEach(revision.catalog.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }) { tag in
                     Button {
                         if picked.remove(tag.id) == nil { picked.insert(tag.id) }
                     } label: {
@@ -191,7 +196,7 @@ struct TabMembershipSheet: View {
             guard !didLoad else { return }
             didLoad = true
             if canCreate, targets.count == 1, let id = targets.first {
-                let assigned = Set(store.tab(withID: id)?.tagIDs ?? [])
+                let assigned = Set(revision.tab(id)?.tagIDs ?? [])
                 initial = assigned
                 picked = assigned
             }
@@ -430,7 +435,7 @@ struct TabOrganizer: View {
     }
 
     private enum Route: Identifiable {
-        case note(UUID), tags(Set<UUID>, UInt64, Bool), parent(Set<UUID>, UInt64), catalog, domains
+        case note(MetadataIntent), tags(Set<UUID>, BrowserStore.OrganizerRevision, Bool), parent(Set<UUID>, BrowserStore.OrganizerRevision), catalog, domains
         var id: Int {
             switch self {
             case .note: return 0
@@ -486,6 +491,10 @@ struct TabOrganizer: View {
                 if !visibleIDs.isEmpty {
                     Button("Chọn mọi kết quả") {
                         confirmation = Confirmation(title: "Chọn \(visibleIDs.count) kết quả hiện tại?") {
+                            guard liveVisibleIDs() == visibleIDs else {
+                                error = BrowserStore.OrganizerError.stale.localizedDescription
+                                return
+                            }
                             selected = visibleIDs
                         }
                     }
@@ -602,8 +611,8 @@ struct TabOrganizer: View {
         }
         .sheet(item: $route) { route in
             switch route {
-            case let .note(id):
-                TabNoteSheet(store: store, tabID: id, onCommit: showUndo)
+            case let .note(intent):
+                TabNoteSheet(store: store, intent: intent, onCommit: showUndo)
             case let .tags(ids, revision, removing):
                 TabMembershipSheet(store: store, targets: ids, revision: revision, removing: removing, onCommit: showUndo)
             case let .parent(ids, revision):
@@ -669,9 +678,8 @@ struct TabOrganizer: View {
         .onChange(of: domain) { _ in clearDragState(cancelConfirmation: true) }
         .onChange(of: changes.revision) { _ in
             if let tag, !store.tagCatalog.contains(where: { $0.id == tag }) { self.tag = nil }
-            if let session = dragSession, session.revision != store.organizerRevision {
-                hoveredDropTarget = nil
-            }
+            let live = selected.filter { store.tab(withID: $0) != nil && !store.pendingDeletedIDs.contains($0) }
+            if live != selected { selected = live }
         }
         .onChange(of: selected) { Diagnostics.shared.quantity(.organizerSelection, UInt64($0.count)) }
     }
@@ -891,7 +899,7 @@ struct TabOrganizer: View {
         }
     }
 
-    private func commitDrag(targets: Set<UUID>, destination: OrganizerDragDestination, revision: UInt64) {
+    private func commitDrag(targets: Set<UUID>, destination: OrganizerDragDestination, revision: BrowserStore.OrganizerRevision) {
         let rootID: UUID? = {
             if case .root(let id) = destination { return id }
             return nil
@@ -948,7 +956,7 @@ struct TabOrganizer: View {
                 }
             }
             if ids.count == 1, let id = ids.first, let tab = store.tab(withID: id) {
-                Button("Ghi chú") { route = .note(id) }
+                Button("Ghi chú") { route = .note(MetadataIntent(id: id, revision: store.organizerRevision)) }
                 if tab.groupRootID == nil, store.hasChildren(id) {
                     Button("Tách nhóm") {
                         let count = store.childTabs(of: id).count
@@ -964,7 +972,7 @@ struct TabOrganizer: View {
         }
     }
 
-    private func routeConfirmation(_ edit: BrowserStore.OrganizerEdit, at revision: UInt64, title: String) {
+    private func routeConfirmation(_ edit: BrowserStore.OrganizerEdit, at revision: BrowserStore.OrganizerRevision, title: String) {
         let timing = Diagnostics.shared.begin()
         defer { Diagnostics.shared.end(.organizerPreparation, timing) }
         confirmation = Confirmation(title: title) {
@@ -985,7 +993,7 @@ struct TabOrganizer: View {
         }
     }
 
-    private func commit(_ edit: BrowserStore.OrganizerEdit, at revision: UInt64) {
+    private func commit(_ edit: BrowserStore.OrganizerEdit, at revision: BrowserStore.OrganizerRevision) {
         let action = Self.usageAction(for: edit)
         do {
             let undo = try store.editOrganizer(edit, at: revision)
@@ -1078,8 +1086,12 @@ private struct TagCatalogSheet: View {
     @State private var query = ""
     @State private var name = ""
     @State private var renaming: UUID?
-    @State private var deleting: TabTag?
-    @State private var revision: UInt64?
+    private struct Deletion {
+        let id: UUID
+        let revision: BrowserStore.OrganizerRevision
+    }
+    @State private var deleting: Deletion?
+    @State private var revision: BrowserStore.OrganizerRevision?
     @State private var error: String?
 
     var body: some View {
@@ -1115,12 +1127,12 @@ private struct TagCatalogSheet: View {
                                 revision = store.organizerRevision
                             }
                             Button("Xóa nhóm thẻ", role: .destructive) {
-                                deleting = tag
-                                revision = store.organizerRevision
+                                deleting = Deletion(id: tag.id, revision: store.organizerRevision)
                             }
                         } label: {
                             Image(systemName: "ellipsis.circle").accessibilityLabel("Quản lý nhóm thẻ")
                         }
+                        .disabled(renaming != nil || !name.isEmpty)
                     }
                 }
             }
@@ -1132,7 +1144,7 @@ private struct TagCatalogSheet: View {
                                 isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
                                 titleVisibility: .visible) {
                 if let deleting {
-                    Button("Xóa nhóm thẻ", role: .destructive) { apply(.deleteTag(deleting.id)) }
+                    Button("Xóa nhóm thẻ", role: .destructive) { apply(.deleteTag(deleting.id), at: deleting.revision) }
                 }
             }
             .alert("Không thể cập nhật nhóm thẻ", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
@@ -1149,7 +1161,7 @@ private struct TagCatalogSheet: View {
         return counts
     }
 
-    private func apply(_ edit: BrowserStore.OrganizerEdit) {
+    private func apply(_ edit: BrowserStore.OrganizerEdit, at deletionRevision: BrowserStore.OrganizerRevision? = nil) {
         let action: Diagnostics.UsageAction
         switch edit {
         case .createTag: action = .organizerTagCreate
@@ -1162,7 +1174,7 @@ private struct TagCatalogSheet: View {
         case .promote: action = .tabsBranchPromote
         }
         do {
-            let undo = try store.editOrganizer(edit, at: revision ?? store.organizerRevision)
+            let undo = try store.editOrganizer(edit, at: deletionRevision ?? revision ?? store.organizerRevision)
             Diagnostics.shared.usage(action, surface: .organizer, outcome: undo != nil ? .done : .cancel)
             onCommit(undo)
             reset()

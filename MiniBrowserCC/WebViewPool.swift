@@ -139,6 +139,16 @@ final class WebViewPool: ObservableObject {
         videoFrames[tabID] != nil
     }
 
+    func hasProvisionalOverCurrentItem(for tabID: UUID) -> Bool {
+        guard let view = entries[tabID] else { return false }
+        return coordinators[tabID]?.hasProvisionalOverCurrentItem(view) == true
+    }
+
+    func cancelProvisional(for tabID: UUID) {
+        guard let view = entries[tabID] else { return }
+        coordinators[tabID]?.cancelProvisional(view)
+    }
+
     func mountedWebView(for tabID: UUID) -> WKWebView? { entries[tabID] }
 
     func isAtInitialChildItem(for tabID: UUID) -> Bool {
@@ -208,6 +218,7 @@ final class WebViewPool: ObservableObject {
         if let existing = entries[tab.id] {
             Diagnostics.shared.count(.webViewHit)
             if let bridge = bridges[tab.id] {
+                bridge.onShareFile = onShareFile
                 bridge.store = store
                 bridge.webView = existing
             }
@@ -262,7 +273,8 @@ final class WebViewPool: ObservableObject {
                   let sourceWebView = self.entries[tabID] else { return }
             guard !store.interceptCheckedOpen(url.absoluteString) else { return }
             if newTab {
-                store.openChildTab(urlString: url.absoluteString, from: source, activate: true)
+                store.openChildTab(urlString: url.absoluteString, from: source, activate: true,
+                                   liveTabIDs: self.liveTabIDs, activePiPTabID: self.activePiPTabID)
             } else {
                 store.showSeenToastIfNeeded(for: url.absoluteString)
                 sourceWebView.load(URLRequest(url: url))
@@ -346,6 +358,7 @@ final class WebViewPool: ObservableObject {
                  onOpenDuplicate: @escaping (BrowserTab, String) -> Void,
                                   onShareFile: @escaping (URL) -> Void,
                                   onBlockPopup: @escaping (String) -> Void) {
+        bridges[tab.id]?.onShareFile = onShareFile
         if let coord = coordinators[tab.id] {
             coord.updateCallbacks(
                 tab: tab,

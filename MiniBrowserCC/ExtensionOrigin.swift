@@ -25,6 +25,12 @@ struct ExtensionDocument: Equatable, Identifiable {
     let origin: ExtensionOrigin
     let bundleRevision: UInt64
 
+    // A generation marker prevents cross-document delivery. Page scripts on
+    // the approved origin still share authority, so it is not a secret.
+    func permits(_ token: String?, current: ExtensionDocument?, trust: ExtensionTrust) -> Bool {
+        current == self && token == id.uuidString && trust.allows(origin)
+    }
+
     init(origin: ExtensionOrigin, bundleRevision: UInt64 = 0) {
         self.origin = origin
         self.bundleRevision = bundleRevision

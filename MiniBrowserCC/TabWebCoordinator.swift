@@ -29,7 +29,26 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
     private var suppressMetadata = false
     private var navigationTiming: Diagnostics.Timing?
     private var commitTiming: Diagnostics.Timing?
+    private weak var provisionalNavigation: WKNavigation?
     private var currentNavigation: WKNavigation?
+
+    func hasProvisionalOverCurrentItem(_ view: WKWebView) -> Bool {
+        observes(view) && provisionalNavigation != nil && provisionalNavigation === currentNavigation &&
+            view.backForwardList.currentItem != nil
+    }
+
+    func cancelProvisional(_ view: WKWebView) {
+        guard hasProvisionalOverCurrentItem(view), view.isLoading else { return }
+        initialChildHistory.revoke()
+        initialChildNavigation = nil
+        promotion = nil
+        pageEpoch.invalidate()
+        selectedController(for: view)?.cancelStallTimer()
+        // Keep the navigation identity until the matching delegate callback.
+        // Only provisional failure may restore the previous bridge.
+        view.stopLoading()
+    }
+
     private(set) var pageEpoch = CallbackEpoch()
     private var queuedSnapshot: (epoch: UUID, metadata: Bool)?
     private var observations: [NSKeyValueObservation] = []
@@ -134,6 +153,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         pageEpoch.invalidate()
         imageGesture = nil
         suppressMetadata = true
+        provisionalNavigation = nil
         currentNavigation = nil
         promotion = nil
         proposedPromotion = nil
@@ -158,7 +178,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
     }
 
     private func syncLiveMetadata(from view: WKWebView) {
-        guard !suppressMetadata, let url = view.url?.absoluteString, !url.isEmpty, url != "about:blank" else { return }
+        guard !suppressMetadata, provisionalNavigation == nil, let url = view.url?.absoluteString, !url.isEmpty, url != "about:blank" else { return }
         let title = (view.title?.isEmpty == false) ? (view.title ?? url) : url
         onPageChange(tab.id, url, title)
     }
@@ -251,6 +271,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         processRetry = nil
         if let requestedNavigation, requestedNavigation !== navigation { return }
         currentNavigation = navigation
+        provisionalNavigation = navigation
         if let proposedPromotion, let navigation {
             promotion = (proposedPromotion, navigation, false)
         } else {
@@ -329,6 +350,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         guard observedView === webView, let navigation, currentNavigation === navigation else { return }
+        provisionalNavigation = nil
         currentNavigation = nil
         promotion = nil
         if initialChildNavigation === navigation {
@@ -341,12 +363,14 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
             extensionNavigation = nil
             // A failed provisional load leaves the previous document displayed.
             bridge?.resumePreviousPage()
+            selectedController(for: webView)?.cancelStallTimer()
         }
         handleNavigationError(error, in: webView)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         guard observedView === webView, let navigation, currentNavigation === navigation else { return }
+        provisionalNavigation = nil
         currentNavigation = nil
         promotion = nil
         if initialChildNavigation === navigation {
@@ -365,6 +389,8 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard observedView === webView, let navigation, currentNavigation === navigation else { return }
         if requestedNavigation === navigation { requestedNavigation = nil; suppressMetadata = false }
+        provisionalNavigation = nil
+        scheduleSnapshot(webView, metadata: true)
         Diagnostics.shared.end(.navigationCommit, navigationTiming)
         commitTiming = Diagnostics.shared.begin(in: navigationTiming)
         bridge?.invalidateDocument()
@@ -379,6 +405,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         Diagnostics.shared.count(.webContentTermination)
         imageGesture = nil
         pageEpoch.invalidate()
+        provisionalNavigation = nil
         currentNavigation = nil
         requestedNavigation = nil
         suppressMetadata = false
@@ -445,6 +472,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard observedView === webView, let navigation, currentNavigation === navigation else { return }
+        provisionalNavigation = nil
         currentNavigation = nil
         if requestedNavigation === navigation { requestedNavigation = nil; suppressMetadata = false }
         restoreAttempts = 0
