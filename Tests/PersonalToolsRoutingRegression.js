@@ -11,9 +11,9 @@ assert.match(content, /onOpenPersonalTools: \{ openPersonalTools\(fromHome: true
 assert.match(content, /longPressLabel: "Công cụ cá nhân",\s*onLongPress: \{ openPersonalTools\(fromHome: false\) \}/);
 const open = content.split('private func openPersonalTools(')[1].split('private func currentPersonalToolsSource(')[0];
 assert.match(open, /let source = fromHome \? nil : currentPersonalToolsSource\(\)/);
-assert.match(open, /personalTools\.open\(source: source\)/);
+assert.match(open, /personalTools\.open\(source: source, stopSourceWatch: stopWatch\)/);
 
-assert.match(content, /\.background \{ PersonalToolsSheetHost\(presentation: personalTools\) \}/);
+assert.match(content, /\.background \{\s*PersonalToolsSheetHost\(presentation: personalTools,/);
 assert.match(sheet, /\.sheet\(item: \$presentation\.workspace\)/);
 assert.match(sheet, /Button\("Xong"\) \{ dismiss\(\) \}/);
 assert.doesNotMatch(read('TabsSheet'), /PersonalTools/);

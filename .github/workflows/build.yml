@@ -103,6 +103,12 @@ jobs:
           "$RUNNER_TEMP/personal-tools-tests"
           node Tests/PersonalToolsRoutingRegression.js
 
+      - name: Test CCCLB lifecycle, discovery and capture
+        run: |
+          swiftc -O MiniBrowserCC/CCCLBJob.swift MiniBrowserCC/CCCLBImage.swift Tests/CCCLBLifecycleRegression.swift -o "$RUNNER_TEMP/ccclb-tests"
+          "$RUNNER_TEMP/ccclb-tests"
+          node Tests/CCCLBRegression.js
+
       - name: Test diagnostics bounds and WebView scripts
         run: |
           swiftc -O MiniBrowserCC/Diagnostics.swift Tests/DiagnosticsRegression.swift -o "$RUNNER_TEMP/diagnostics-tests"

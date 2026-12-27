@@ -40,6 +40,10 @@ final class Diagnostics {
         case organizerNoteCreate, organizerNoteUpdate, organizerNoteDelete, organizerReparent, organizerDissolve, organizerPromote
         case organizerTargets, organizerChanged, organizerNoOp, organizerDirtyRevision, organizerSmartBackAdjusted
         case saveSubmittedRevision, savePersistedRevision
+        case ccclbSource, ccclbDiscovery, ccclbSelectionWait, ccclbWorkerInit, ccclbLoad, ccclbCapture
+        case ccclbRecovery, ccclbCompose, ccclbTransferEstimate, ccclbDecode, ccclbCleanup, ccclbTotal, ccclbWorkers
+        case ccclbValid, ccclbBlack, ccclbDuplicate, ccclbUnconfirmed, ccclbMissing
+        case ccclbTimeout, ccclbMemory, ccclbBackground, ccclbTermination, ccclbCancelled, ccclbDismissed, ccclbFailed
     }
 
     enum HealthField: String, CaseIterable {
