@@ -85,8 +85,8 @@ struct ContentView: View {
     @State private var shareFileURL: URL?
     @State private var blockedPopupURLs: [String] = []
     @State private var popupDismissWorkItem: DispatchWorkItem?
-    @State private var groupPickerTabID: UUID?
-    @State private var noteEditorTabID: UUID?
+    @State private var groupPickerIntent: MetadataIntent?
+    @State private var noteEditorIntent: MetadataIntent?
     @State private var quickNotice: (id: UUID, message: String)?
     @State private var quickNoticeWorkItem: DispatchWorkItem?
     @State private var statusToast: (id: UUID, message: String, isSevere: Bool, tabID: UUID?, url: String)?
@@ -527,23 +527,13 @@ struct ContentView: View {
                 webController.scanMedia(blockedPatterns: patterns)
             }
         }
-        .sheet(isPresented: Binding(
-            get: { groupPickerTabID != nil },
-            set: { if !$0 { groupPickerTabID = nil } }
-        )) {
-            if let tabID = groupPickerTabID, let tab = store.tab(withID: tabID) {
-                GroupPickerSheet(store: store, tab: tab) { message in
-                    showQuickNotice(message)
-                }
+        .sheet(item: $groupPickerIntent) { intent in
+            GroupPickerSheet(store: store, intent: intent) { message in
+                showQuickNotice(message)
             }
         }
-        .sheet(isPresented: Binding(
-            get: { noteEditorTabID != nil },
-            set: { if !$0 { noteEditorTabID = nil } }
-        )) {
-            if let tabID = noteEditorTabID, store.tab(withID: tabID) != nil {
-                TabNoteSheet(store: store, tabID: tabID)
-            }
+        .sheet(item: $noteEditorIntent) { intent in
+            TabNoteSheet(store: store, intent: intent)
         }
         .sheet(isPresented: $showTabs, onDismiss: {
             Diagnostics.shared.count(.tabsSheetClose)
@@ -835,7 +825,8 @@ struct ContentView: View {
             hasMountedWebView: mountedView != nil,
             canGoBack: mountedView?.canGoBack ?? false,
             isLoading: mountedView?.isLoading ?? false,
-            isAtInitialChildItem: tab.map { webPool.isAtInitialChildItem(for: $0.id) } ?? false
+            isAtInitialChildItem: tab.map { webPool.isAtInitialChildItem(for: $0.id) } ?? false,
+            hasProvisionalOverCurrentItem: tab.map { webPool.hasProvisionalOverCurrentItem(for: $0.id) } ?? false
         )
         switch action {
         case .dismissHomeOverlay:
@@ -848,6 +839,10 @@ struct ContentView: View {
         case .smartBackToParent(let targetParentID, let closeTab):
             guard let tab else { return }
             performSmartBack(from: tab, to: targetParentID, closeTab: closeTab)
+        case .cancelProvisional:
+            guard let tab else { return }
+            Diagnostics.shared.usage(.back, surface: .toolbar)
+            webPool.cancelProvisional(for: tab.id)
         case .webGoBack:
             guard let mountedView else { return }
             Diagnostics.shared.usage(.back, surface: .toolbar)
@@ -943,7 +938,7 @@ struct ContentView: View {
             }
             if !context.isTemporary {
                 Button("Thêm vào nhóm", systemImage: "folder.badge.plus") {
-                    runURLAction(context, action: .urlGroupOpen) { groupPickerTabID = tabID }
+                    runURLAction(context, action: .urlGroupOpen) { groupPickerIntent = MetadataIntent(id: tabID, revision: store.organizerRevision) }
                 }
                 Button("Ghi chú thẻ", systemImage: "note.text") {
                     runURLAction(context, action: .urlNoteOpen) {
@@ -951,7 +946,7 @@ struct ContentView: View {
                             showStaleToolbarContext()
                             return
                         }
-                        noteEditorTabID = tabID
+                        noteEditorIntent = MetadataIntent(id: tabID, revision: store.organizerRevision)
                     }
                 }
             }

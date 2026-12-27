@@ -32,11 +32,11 @@ struct BackHistorySheet: View {
 /// Shared tag editor for TabsSheet and the URL toolbar.
 struct GroupPickerSheet: View {
     let store: BrowserStore
-    let tab: BrowserTab
+    let intent: MetadataIntent
     var onDone: ((String) -> Void)? = nil
 
     var body: some View {
-        TabMembershipSheet(store: store, targets: [tab.id], revision: store.organizerRevision,
+        TabMembershipSheet(store: store, targets: [intent.id], revision: intent.revision,
                            canCreate: true) { undo in
             if undo != nil { onDone?("Đã cập nhật nhóm thẻ") }
         }
@@ -85,7 +85,7 @@ struct TabsSheet: View {
     @State private var filterSection: TabFilterSection
     @State private var selectedChip: String
     private enum Editor: Identifiable {
-        case group(UUID), note(UUID), filter
+        case group(MetadataIntent), note(MetadataIntent), filter
         var id: Int {
             switch self {
             case .group: return 0
@@ -98,7 +98,7 @@ struct TabsSheet: View {
         let id: UUID
         let title: String
         let childCount: Int
-        let revision: UInt64
+        let revision: BrowserStore.OrganizerRevision
     }
 
     @State private var editor: Editor?
@@ -417,11 +417,10 @@ struct TabsSheet: View {
                 }
                 .sheet(item: $editor) { editor in
                     switch editor {
-                    case let .group(id):
-                        if let tab = store.tab(withID: id) { GroupPickerSheet(store: store, tab: tab) }
-                        else { Text("Tab không còn khả dụng.") }
-                    case let .note(id):
-                        TabNoteSheet(store: store, tabID: id)
+                    case let .group(intent):
+                        GroupPickerSheet(store: store, intent: intent)
+                    case let .note(intent):
+                        TabNoteSheet(store: store, intent: intent)
                     case .filter:
                         TabFilterOptionsSheet(title: filterSection == .group ? "Nhóm thẻ" : "Tên miền",
                                               options: options, names: filterNames(in: snapshot), selected: chip) {
@@ -523,8 +522,8 @@ struct TabsSheet: View {
             close: { checked, dismissOnClose in
                 requestClose(id, markChecked: checked, dismissOnClose: dismissOnClose)
             },
-            chooseGroup: { editor = .group(id) },
-            editNote: { editor = .note(id) },
+            chooseGroup: { editor = .group(MetadataIntent(id: id, revision: store.organizerRevision)) },
+            editNote: { editor = .note(MetadataIntent(id: id, revision: store.organizerRevision)) },
             detach: {
                 store.commitPendingTabCloses()
                 store.detachChildTab(id)

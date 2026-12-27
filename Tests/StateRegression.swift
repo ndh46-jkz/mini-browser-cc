@@ -868,7 +868,7 @@ struct StateRegression {
         precondition(writerEntered.wait(timeout: .now() + 5) == .success)
         store.updateMetadata(tabID: tabs[0].id, url: tabs[0].urlString, title: "Newest")
         _ = try store.editOrganizer(.createTag("During write", assigningTo: tabs[1].id), at: store.organizerRevision)
-        _ = try store.saveTabNote("Persist after busy writer", on: tabs[1].id, replacing: nil)
+        _ = try store.saveTabNote("Persist after busy writer", on: tabs[1].id, url: tabs[1].urlString, replacing: nil)
         releaseWriter.signal()
         awaitCondition { firstFinished }
         let afterFlight = BrowserStore(documents: directory)
@@ -1212,7 +1212,112 @@ extension StateRegression {
         return directory
     }
 
+    private static func verifyPhaseOne(in base: URL, fixture: URL?) throws {
+        let dir = try organizerDirectory(base, "phase-one")
+        let store = BrowserStore(documents: dir)
+        let a = BrowserTab(urlString: "https://example.test/path#A", title: "A")
+        let b = BrowserTab(urlString: "https://example.test/b", title: "B")
+        let c = BrowserTab(urlString: "https://example.test/c", title: "C")
+        store.replaceTabs([a, b, c])
+        store.selectTab(a.id)
+
+        @discardableResult
+        func edit(_ edit: BrowserStore.OrganizerEdit) throws -> BrowserStore.OrganizerUndo {
+            try store.editOrganizer(edit, at: store.organizerRevision)!
+        }
+        func stale(_ action: () throws -> Void) throws {
+            let tabs = store.tabs
+            let catalog = store.tagCatalog
+            do {
+                try action()
+                preconditionFailure("Accepted stale Organizer intent")
+            } catch BrowserStore.OrganizerError.stale {
+                precondition(store.tabs == tabs && store.tagCatalog == catalog)
+            }
+        }
+
+        try edit(.createTag("First"))
+        let tag = store.tagCatalog.last!.id
+        let intent = store.organizerRevision
+        let add = BrowserStore.OrganizerEdit.membership([a.id], add: [tag], remove: [])
+        store.updateMetadata(tabID: a.id, url: "https://example.test/path#B", title: "Changed")
+        try stale { _ = try store.saveTabNote("draft", on: a.id, url: a.urlString, replacing: nil) }
+        try stale { _ = try store.editOrganizer(add, at: intent) }
+        let editor = store.organizerRevision
+        let rename = try edit(.renameTag(tag, "Renamed"))
+        try stale { _ = try store.editOrganizer(add, at: editor) }
+        try edit(.createTag("Second"))
+        let second = store.tagCatalog.last!.id
+        try store.undoOrganizer(rename)
+        precondition(store.tagCatalog.map(\.name) == ["First", "Second"])
+        let membership = try edit(add)
+        try edit(.membership([a.id], add: [second], remove: []))
+        try stale { try store.undoOrganizer(membership) }
+        let beforeDelete = store.organizerRevision
+        let deletion = try edit(.deleteTag(tag))
+        try stale { _ = try store.editOrganizer(add, at: beforeDelete) }
+        let remove = try edit(.membership([a.id], add: [], remove: [second]))
+        try stale { try store.undoOrganizer(deletion) }
+        try store.undoOrganizer(remove)
+        try store.undoOrganizer(deletion)
+        try edit(.note(a.id, "Local note"))
+
+        let visible: Set<UUID> = [a.id, b.id, c.id]
+        let filter = OrganizerFilterContext(query: "", tag: nil, domain: "")
+        let drag = OrganizerDragPlanner.makeSession(draggedID: a.id, selected: [], visibleIDs: visible,
+                                                     filterContext: filter, store: store)
+        func drop() -> OrganizerDragDecision {
+            OrganizerDragPlanner.evaluate(session: drag, destination: .root(b.id), store: store,
+                                          currentVisibleIDs: visible, currentFilterContext: filter)
+        }
+        store.updateMetadata(tabID: c.id, url: c.urlString, title: "Other")
+        precondition(drop() == .valid(targets: [a.id], destination: .root(b.id)))
+        let move = try store.editOrganizer(.reparent([a.id], to: b.id), at: drag.revision)!
+        if case .blocked = drop() {} else { preconditionFailure("Moved source") }
+        let sibling = try edit(.reparent([c.id], to: b.id))
+        try stale { try store.undoOrganizer(move) }
+        try store.undoOrganizer(sibling)
+        try edit(.note(a.id, "Preserved"))
+        try store.undoOrganizer(move)
+        precondition(store.tab(withID: a.id)?.note == "Preserved")
+        let old = store.organizerRevision
+        _ = store.requestTabClose(b.id, undoable: false)
+        precondition(store.tab(withID: b.id) == nil)
+        if case .blocked = drop() {} else { preconditionFailure("Closed destination") }
+        try stale { _ = try store.editOrganizer(.reparent([a.id], to: b.id), at: old) }
+        try stale { _ = try store.saveTabNote("closed", on: b.id, url: b.urlString, replacing: nil) }
+
+        try edit(.reparent([a.id], to: c.id))
+        let folder = BookmarkFolder(name: "Root")
+        let child = BookmarkFolder(name: "Child", parentID: folder.id)
+        store.bookmarkFolders = [folder, child]
+        precondition(store.addBookmark(title: "Saved", urlString: c.urlString, folderID: child.id))
+        store.checkedEntries = [CheckedEntry(normalizedURL: c.normalizedKey, displayURL: c.urlString, note: "Checked")]
+        store.flushSaveState()
+        let path = dir.appendingPathComponent("minibrowser_state.json")
+        let bytes = try Data(contentsOf: path)
+        if let fixture { try bytes.write(to: fixture.appendingPathExtension("phase1")) }
+        store.showTabMetadataIndicators.toggle()
+        store.flushSaveState()
+        let backup = try Data(contentsOf: path.appendingPathExtension("bak"))
+        precondition(backup == bytes)
+        let partial = Data(bytes.prefix(bytes.count / 2))
+        try partial.write(to: path)
+        let restored = BrowserStore(documents: dir)
+        precondition(restored.recoveryRequired)
+        restored.flushSaveState()
+        let untouched = try Data(contentsOf: path)
+        precondition(untouched == partial)
+        restored.restoreBackup()
+        precondition(!restored.recoveryRequired && restored.activeTabID == a.id)
+        precondition(restored.tabs == store.tabs && restored.tagCatalog == store.tagCatalog)
+        precondition(restored.bookmarkFolders == store.bookmarkFolders && restored.bookmarks == store.bookmarks)
+        precondition(restored.checkedEntries == store.checkedEntries)
+        precondition(restored.showTabMetadataIndicators != store.showTabMetadataIndicators)
+    }
+
     private static func verifyOrganizer(in base: URL, fixture: URL? = nil) throws {
+        try verifyPhaseOne(in: base, fixture: fixture)
         let directory = try organizerDirectory(base, "ea")
         let state = directory.appendingPathComponent("minibrowser_state.json")
         let backup = directory.appendingPathComponent("MiniCC-before-tab-metadata/minibrowser_state.json")
@@ -1273,7 +1378,7 @@ extension StateRegression {
         func apply(_ edit: BrowserStore.OrganizerEdit) throws -> BrowserStore.OrganizerUndo? {
             try store.editOrganizer(edit, at: store.organizerRevision)
         }
-        func reject(_ edit: BrowserStore.OrganizerEdit, at revision: UInt64? = nil) {
+        func reject(_ edit: BrowserStore.OrganizerEdit, at revision: BrowserStore.OrganizerRevision? = nil) {
             let before = store.tabs
             do {
                 _ = try store.editOrganizer(edit, at: revision ?? store.organizerRevision)
@@ -1289,7 +1394,6 @@ extension StateRegression {
         let tag = store.tagCatalog.last!.id
         try apply(.renameTag(tag, "Việc cần làm"))
         precondition(store.tagCatalog.last?.id == tag)
-        let stale = store.organizerRevision
         let beforeTags = store.tabs
         let assigned = try apply(.membership([root.id, leaf.id, other.id], add: [tag], remove: []))!
         precondition(store.tab(withID: root.id)?.tagIDs?.count == 2)
@@ -1298,6 +1402,7 @@ extension StateRegression {
         let filtered = store.tabListSnapshot().clusters(filter: .group, chip: tag.uuidString, activeRootID: nil)
         precondition(Set(filtered.flatMap { [$0.root.id] + $0.children.map(\.id) }) == [root.id, leaf.id, other.id])
         reject(.membership([root.id, UUID()], add: [], remove: [tag]))
+        let stale = store.organizerRevision
         try store.undoOrganizer(assigned)
         precondition(store.tabs == beforeTags)
         reject(.membership([root.id], add: [tag], remove: []), at: stale)
@@ -1315,11 +1420,11 @@ extension StateRegression {
 
         try apply(.note(leaf.id, "Tab note"))
         let withNote = store.tabListSnapshot()
-        let noteUndo = try store.saveTabNote("Edited", on: leaf.id, replacing: "Tab note")!
+        let noteUndo = try store.saveTabNote("Edited", on: leaf.id, url: leaf.urlString, replacing: "Tab note")!
         precondition(store.tabListSnapshot() === withNote)
         precondition(store.checkedEntries == [checked])
         do {
-            _ = try store.saveTabNote("Stale", on: leaf.id, replacing: "Tab note")
+            _ = try store.saveTabNote("Stale", on: leaf.id, url: leaf.urlString, replacing: "Tab note")
             preconditionFailure("Stale note was accepted")
         } catch {}
         try store.undoOrganizer(noteUndo)
@@ -1350,8 +1455,13 @@ extension StateRegression {
         precondition(store.tabs.allSatisfy { $0.groupRootID == nil })
 
         try apply(.membership([leaf.id], add: [tag], remove: []))
-        let staleUndo = try apply(.note(leaf.id, "Keep this"))!
+        let unrelatedUndo = try apply(.note(leaf.id, "Undo this"))!
         store.updateMetadata(tabID: other.id, url: other.urlString, title: "Unrelated change")
+        try store.undoOrganizer(unrelatedUndo)
+        precondition(store.tab(withID: leaf.id)?.note == nil)
+        precondition(store.tab(withID: other.id)?.title == "Unrelated change")
+        let staleUndo = try apply(.note(leaf.id, "Earlier"))!
+        try apply(.note(leaf.id, "Keep this"))
         do {
             try store.undoOrganizer(staleUndo)
             preconditionFailure("Stale Undo was accepted")
@@ -1446,7 +1556,9 @@ extension StateRegression {
         precondition(!p1Store.pendingDeletedIDs.contains(p1Other.id))
 
         // Stale revision must reject without mutating graph.
-        let staleRev = p1Store.organizerRevision - 1
+        let detach = try p1Store.editOrganizer(.reparent([p1ChildA.id], to: nil), at: p1Store.organizerRevision)!
+        let staleRev = p1Store.organizerRevision
+        try p1Store.undoOrganizer(detach)
         var staleRejected = false
         do {
             _ = try p1Store.editOrganizer(.dissolve(p1Root.id), at: staleRev)
@@ -1493,20 +1605,20 @@ extension StateRegression {
         let noteChild = BrowserTab(urlString: "https://example.test/p11-child", title: "P11 Child", groupRootID: noteParent.id)
         noteStore.replaceTabs([noteParent, noteChild])
         noteStore.selectTab(noteChild.id)
-        let createdChildNote = try noteStore.saveTabNote("Ghi chu con", on: noteChild.id, replacing: nil)
+        let createdChildNote = try noteStore.saveTabNote("Ghi chu con", on: noteChild.id, url: noteChild.urlString, replacing: nil)
         precondition(createdChildNote != nil && noteStore.tab(withID: noteChild.id)?.note == "Ghi chu con")
         precondition(noteStore.tab(withID: noteParent.id)?.note == nil)
-        let createdParentNote = try noteStore.saveTabNote("Ghi chu me", on: noteParent.id, replacing: nil)
+        let createdParentNote = try noteStore.saveTabNote("Ghi chu me", on: noteParent.id, url: noteParent.urlString, replacing: nil)
         precondition(createdParentNote != nil && noteStore.tab(withID: noteParent.id)?.note == "Ghi chu me")
         do {
-            _ = try noteStore.saveTabNote("Xung dot", on: noteChild.id, replacing: nil)
+            _ = try noteStore.saveTabNote("Xung dot", on: noteChild.id, url: noteChild.urlString, replacing: nil)
             preconditionFailure("Expected stale note save rejection")
         } catch {
             precondition(noteStore.tab(withID: noteChild.id)?.note == "Ghi chu con")
         }
-        _ = try noteStore.saveTabNote("Ghi chu con sua", on: noteChild.id, replacing: "Ghi chu con")
+        _ = try noteStore.saveTabNote("Ghi chu con sua", on: noteChild.id, url: noteChild.urlString, replacing: "Ghi chu con")
         precondition(noteStore.tab(withID: noteChild.id)?.note == "Ghi chu con sua")
-        _ = try noteStore.saveTabNote("   ", on: noteChild.id, replacing: "Ghi chu con sua")
+        _ = try noteStore.saveTabNote("   ", on: noteChild.id, url: noteChild.urlString, replacing: "Ghi chu con sua")
         precondition(noteStore.tab(withID: noteChild.id)?.note == nil && noteStore.tab(withID: noteParent.id)?.note == "Ghi chu me")
 
         // EA-P1.1 v2: UN-01 close-with-Undo restore intent (active checked, active child in branch, background lazy, rapid switch)
@@ -1697,7 +1809,7 @@ extension StateRegression {
         precondition(!soloSession.canAcceptHover(destination: .root(dndSolo1.id), currentRevision: dndStore.organizerRevision, currentFilterContext: baseFilter, recoveryRequired: false, hasPendingClose: false, isRootTab: isRootCheck))
         precondition(!soloSession.canAcceptHover(destination: .root(dndChildA.id), currentRevision: dndStore.organizerRevision, currentFilterContext: baseFilter, recoveryRequired: false, hasPendingClose: false, isRootTab: isRootCheck))
         precondition(!soloSession.canAcceptHover(destination: .detach, currentRevision: dndStore.organizerRevision, currentFilterContext: baseFilter, recoveryRequired: false, hasPendingClose: false, isRootTab: isRootCheck)) // already standalone
-        precondition(!soloSession.canAcceptHover(destination: .root(dndRootB.id), currentRevision: dndStore.organizerRevision + 1, currentFilterContext: baseFilter, recoveryRequired: false, hasPendingClose: false, isRootTab: isRootCheck))
+        precondition(!soloSession.canAcceptHover(destination: .root(dndRootB.id), currentRevision: p1Store.organizerRevision, currentFilterContext: baseFilter, recoveryRequired: false, hasPendingClose: false, isRootTab: isRootCheck))
         precondition(!soloSession.canAcceptHover(destination: .root(dndRootB.id), currentRevision: dndStore.organizerRevision, currentFilterContext: baseFilter, recoveryRequired: true, hasPendingClose: false, isRootTab: isRootCheck))
         precondition(!soloSession.canAcceptHover(destination: .root(dndRootB.id), currentRevision: dndStore.organizerRevision, currentFilterContext: baseFilter, recoveryRequired: false, hasPendingClose: true, isRootTab: isRootCheck))
 
@@ -1818,8 +1930,10 @@ extension StateRegression {
         precondition(dndStore.tab(withID: dndSolo1.id)?.wasAdopted == nil)
 
         // 6) Stale revision rejected (simulating change while confirmation dialog is open)
-        let staleDndRev = dndStore.organizerRevision
         _ = try dndStore.editOrganizer(.note(dndSolo2.id, "Bump"), at: dndStore.organizerRevision)
+        let moved = try dndStore.editOrganizer(.reparent([dndSolo2.id], to: dndRootA.id), at: dndStore.organizerRevision)!
+        let staleDndRev = dndStore.organizerRevision
+        try dndStore.undoOrganizer(moved)
         var staleThrew = false
         do {
             _ = try dndStore.editOrganizer(.reparent([dndSolo1.id, dndSolo2.id], to: dndRootB.id), at: staleDndRev)
@@ -2164,7 +2278,15 @@ extension StateRegression {
             smartBackParentID: nil, isNewChild: false, wasAdopted: false,
             hasMountedWebView: false, canGoBack: false, isLoading: false, isAtInitialChildItem: false
         ) == .none)
-        // Live tab with history prefers WebKit goBack() whether idle or loading.
+        for history in [false, true] {
+            precondition(BackNavigationPlanner.decide(
+                hasHomeOverlay: false, tabIsHome: false, isHomeFromHold: false, prevTabID: nil,
+                smartBackParentID: eaP2Parent, isNewChild: true, wasAdopted: false,
+                hasMountedWebView: true, canGoBack: history, isLoading: true, isAtInitialChildItem: false,
+                hasProvisionalOverCurrentItem: true
+            ) == .cancelProvisional)
+        }
+        // A committed page with history still prefers WebKit while loading.
         precondition(BackNavigationPlanner.decide(
             hasHomeOverlay: false, tabIsHome: false, isHomeFromHold: false, prevTabID: nil,
             smartBackParentID: eaP2Parent, isNewChild: false, wasAdopted: false,
@@ -2244,7 +2366,7 @@ extension StateRegression {
         let sbGroup = BrowserTab(urlString: "https://example.test/grp", title: "Grp", groupRootID: sbM4.id, groupTag: "reading")
         let sbAdopted = BrowserTab(urlString: "https://example.test/ad", title: "Ad", groupRootID: sbM4.id, wasAdopted: true)
         sbStore4.replaceTabs([sbM4, sbNote, sbTag, sbGroup, sbAdopted])
-        _ = try sbStore4.saveTabNote("Keep me", on: sbNote.id, replacing: nil)
+        _ = try sbStore4.saveTabNote("Keep me", on: sbNote.id, url: sbNote.urlString, replacing: nil)
         precondition(sbStore4.selectTab(sbM4.id))
         precondition(!sbStore4.closeSmartBackChild(sbNote.id))
         precondition(sbStore4.tab(withID: sbNote.id)?.note == "Keep me")

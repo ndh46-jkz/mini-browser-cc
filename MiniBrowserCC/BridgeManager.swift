@@ -224,7 +224,8 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
               ExtensionOriginManifest.admits(document: candidate, bundle: bundle, trust: trust),
               let url = webView?.url,
               ExtensionOrigin(url: url) == candidate.origin,
-              store?.tabs.contains(where: { $0.id == tabID && !$0.isHome }) == true else { return false }
+              store?.tab(withID: tabID)?.isHome == false,
+              store?.pendingDeletedIDs.contains(tabID) == false else { return false }
         return true
     }
 
@@ -254,6 +255,18 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
         webView.evaluateJavaScript("""
             (([origin, documentID, environment]) => {
                 if (location.origin !== origin) throw new Error("Extension origin changed");
+                // Stamp the existing XenForo API at send time, before WebKit queues it.
+                // Keep the original bound method across BFCache reinjection.
+                const handler = window.webkit.messageHandlers.miniCCBridge;
+                const send = handler.__miniCCSend || handler.postMessage.bind(handler);
+                if (!handler.__miniCCSend) Object.defineProperty(handler, "__miniCCSend", { value: send });
+                const post = body => send({ ...body, documentID });
+                Object.defineProperty(handler, "postMessage", { configurable: true, value: post });
+                if (window.webkit.messageHandlers.miniCCBridge.postMessage !== post)
+                    throw new Error("Bridge unavailable");
+                // Retain the JS wrapper for this document even if the bundle
+                // fetches the message handler afresh after a GC cycle.
+                window.__miniCCTransport = handler;
                 window.__MINICC_ENV__ = environment;
                 window.__miniCCDocumentID = documentID;
             })(\(context));
@@ -324,9 +337,9 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
               message.frameInfo.isMainFrame, injected, let document, isCurrent(document),
               ExtensionOrigin(scheme: sender.protocol, host: sender.host,
                               port: sender.port == 0 ? nil : sender.port) == document.origin,
-              trust.allows(document.origin),
               let body = message.body as? [String: Any],
-              let reqID = body["id"] as? String, reqID.utf8.count <= 1024,
+              document.permits(body["documentID"] as? String, current: self.document, trust: trust),
+              let reqID = body["id"] as? String, !reqID.isEmpty, reqID.utf8.count <= 1024,
               let action = body["action"] as? String, action.utf8.count <= 32 else { return }
         let operation = Diagnostics.shared.begin(operation: true)
         let dispatch = Diagnostics.shared.begin(in: operation)
@@ -354,7 +367,11 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
 
         case "ai_request":
             let providerRaw = (payload["provider"] as? String) ?? "google_ai_studio"
-            let provider = AIProvider(rawValue: providerRaw) ?? .googleAIStudio
+            guard payload["provider"] == nil || payload["provider"] is String,
+                  let provider = AIProvider(rawValue: providerRaw) else {
+                reply(false, [:], "Nhà cung cấp AI không hợp lệ.")
+                return
+            }
             let model = (payload["model"] as? String) ?? ""
             let system = (payload["system"] as? String) ?? ""
             let prompt = (payload["prompt"] as? String) ?? ""
@@ -394,7 +411,10 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
                 return
             }
             let rawName = (payload["filename"] as? String) ?? ""
-            let content = (payload["content"] as? String) ?? ""
+            guard let content = payload["content"] as? String else {
+                reply(false, [:], "Thiếu nội dung xuất.")
+                return
+            }
             guard rawName.utf8.count <= 240, content.utf8.count <= 4 * 1024 * 1024 else {
                 reply(false, [:], "Tệp xuất quá lớn.")
                 return
@@ -402,7 +422,11 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
             enqueueFileWork(reply: reply) {
                 let fileURL = try Self.saveExport(name: rawName, content: content)
                 return { [weak self] in
-                    guard let self, self.isCurrent(candidate) else { return }
+                    guard let self, self.canDeliver(candidate) else {
+                        // Settle native accounting. sendCallback independently gates delivery.
+                        reply(false, [:], "Trang nguồn không còn khả dụng.")
+                        return
+                    }
                     let shared = self.isActiveTab && self.onShareFile != nil
                     if shared { self.onShareFile?(fileURL) }
                     reply(true, ["savedPath": "Documents/Exports/\(fileURL.lastPathComponent)", "shared": shared], nil)
@@ -431,7 +455,11 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
             reply(true, ["ok": true], nil)
 
         case "get_storage", "set_storage":
-            let key = (payload["key"] as? String) ?? ""
+            guard let key = payload["key"] as? String, !key.isEmpty,
+                  action != "set_storage" || payload["value"] != nil else {
+                reply(false, [:], "Thiếu khóa hoặc giá trị.")
+                return
+            }
             let value = payload["value"] as? String
             guard key.utf8.count <= 1024, (value?.utf8.count ?? 0) <= 4 * 1024 * 1024,
                   payload["value"] == nil || payload["value"] is NSNull || value != nil else {
@@ -456,8 +484,13 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
         }
     }
 
+    private func canDeliver(_ candidate: ExtensionDocument) -> Bool {
+        injected && isCurrent(candidate) &&
+            candidate.permits(candidate.id.uuidString, current: document, trust: trust)
+    }
+
     private func evaluate(_ script: String, arguments: [String: Any] = [:], for candidate: ExtensionDocument) {
-        guard injected, isCurrent(candidate), trust.allows(candidate.origin), let webView else { return }
+        guard canDeliver(candidate), let webView else { return }
         var arguments = arguments
         arguments["origin"] = candidate.origin.address
         arguments["documentID"] = candidate.id.uuidString
@@ -480,6 +513,8 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
             reply(false, [:], "Extension đang xử lý tệp. Hãy thử lại sau.")
             return
         }
+        // Admission commits the bounded, serial file operation. Navigation
+        // cancels document delivery and sharing, never rolls back an accepted write.
         Self.pendingFileRequests += 1
         Self.fileQueue.async {
             let completion: () -> Void
