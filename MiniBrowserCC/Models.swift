@@ -230,13 +230,37 @@ struct NavigationKey: Hashable {
     init(_ url: String) { value = URLNormalizer.normalize(url) }
 }
 
-private struct ResourceMetadata: Codable, Equatable {
+struct ResourceID: Codable, Hashable {
+    let rawValue: UUID
+
+    fileprivate init() { rawValue = UUID() }
+}
+
+struct ResourceReference: Equatable {
+    let id: ResourceID
+    let url: ExactResourceURL
+}
+
+struct ResourceMetadata: Codable, Equatable {
     var tagIDs: [UUID]? = nil
     var note: String? = nil
     // Legacy conflicting notes are recoverable verbatim in the note sheet.
     var alternateNotes: [String] = []
 
     var isEmpty: Bool { tagIDs == nil && note == nil && alternateNotes.isEmpty }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.tagIDs == rhs.tagIDs && lhs.note.map { Data($0.utf8) } == rhs.note.map { Data($0.utf8) } &&
+            lhs.alternateNotes.elementsEqual(rhs.alternateNotes) { $0.utf8.elementsEqual($1.utf8) }
+    }
+}
+
+private struct SavedResource: Codable {
+    let id: ResourceID
+    let url: ExactResourceURL
+    var metadata: ResourceMetadata
+
+    var reference: ResourceReference { ResourceReference(id: id, url: url) }
 }
 
 private struct SessionResourceMetadata: Codable {
@@ -1033,15 +1057,26 @@ final class BrowserStore: ObservableObject {
     private var tabStorage: [BrowserTab] = []
     var tabs: [BrowserTab] { tabStorage }
 
-    // Sole writable owner. The note and tag fields in tabStorage are read
-    // projections for existing views and v1 snapshot compatibility.
+    // Disjoint owners. The tab array is a read projection, and a pending
+    // promotion does not become a catalog owner until the writer acknowledges it.
     private var resourceMetadata: [ExactResourceURL: SessionResourceMetadata] = [:]
+    private var savedResources: [ExactResourceURL: SavedResource] = [:]
+    private var usesCatalogSchema = false
+    private var pendingResourceSaves: [ExactResourceURL: PendingResourceSave] = [:]
     private var metadataEpochs: [TabID: UUID] = [:]
-    private var metadataDrafts: [ExactResourceURL: Int] = [:]
+    private var metadataLeases: [ExactResourceURL: Int] = [:]
+
+    func resourceReference(for url: ExactResourceURL) -> ResourceReference? {
+        savedResources[url]?.reference
+    }
+
+    func metadata(for url: ExactResourceURL) -> ResourceMetadata? {
+        savedResources[url]?.metadata ?? resourceMetadata[url]?.value
+    }
 
     private func projectMetadata(_ tab: BrowserTab, for url: ExactResourceURL) -> BrowserTab {
         var projected = tab
-        let value = resourceMetadata[url]?.value
+        let value = metadata(for: url)
         projected.tagIDs = value?.tagIDs
         projected.note = value?.note
         return projected
@@ -1072,19 +1107,22 @@ final class BrowserStore: ObservableObject {
         return records
     }
 
-    func beginMetadataDraft(for url: ExactResourceURL) {
-        metadataDrafts[url, default: 0] += 1
+    func beginMetadataDraft(for url: ExactResourceURL) { retainTemporaryMetadata(at: url) }
+    func endMetadataDraft(for url: ExactResourceURL) { releaseTemporaryMetadata(at: url) }
+
+    private func retainTemporaryMetadata(at url: ExactResourceURL) {
+        metadataLeases[url, default: 0] += 1
     }
 
-    func endMetadataDraft(for url: ExactResourceURL) {
-        guard let count = metadataDrafts[url] else { return }
-        metadataDrafts[url] = count > 1 ? count - 1 : nil
+    private func releaseTemporaryMetadata(at url: ExactResourceURL) {
+        guard let count = metadataLeases[url] else { return }
+        metadataLeases[url] = count > 1 ? count - 1 : nil
         pruneSessionMetadata(at: url)
     }
 
     private func pruneSessionMetadata(at url: ExactResourceURL) {
         guard let record = resourceMetadata[url], record.retainedBy.isEmpty,
-              urlIndex.byExact[url] == nil, metadataDrafts[url] == nil,
+              urlIndex.byExact[url] == nil, metadataLeases[url] == nil, pendingResourceSaves[url] == nil,
               transientSession?.tab.exactResourceURL != url else { return }
         resourceMetadata[url] = nil
     }
@@ -1094,6 +1132,110 @@ final class BrowserStore: ObservableObject {
         for url in Array(resourceMetadata.keys) {
             resourceMetadata[url]?.retainedBy.subtract(ids)
             pruneSessionMetadata(at: url)
+        }
+    }
+
+    enum ResourceSaveError: Error, Equatable {
+        case staleIntent, unavailable, writeFailed
+    }
+
+    // Capture from the source page on the model's main queue. A submitted
+    // intent holds its URL's temporary metadata for a possible explicit retry.
+    final class ResourceSaveIntent {
+        let source: TabID
+        let url: ExactResourceURL
+        fileprivate weak var owner: BrowserStore?
+        fileprivate let epoch: UUID?
+        fileprivate let expected: ResourceMetadata
+        fileprivate var submitted = false
+
+        fileprivate init(source: TabID, url: ExactResourceURL, owner: BrowserStore,
+                         epoch: UUID?, expected: ResourceMetadata) {
+            self.source = source
+            self.url = url
+            self.owner = owner
+            self.epoch = epoch
+            self.expected = expected
+        }
+
+        deinit {
+            guard submitted else { return }
+            let url = self.url
+            DispatchQueue.main.async { [weak owner] in owner?.releaseTemporaryMetadata(at: url) }
+        }
+    }
+
+    private struct PendingResourceSave {
+        let candidate: SavedResource
+        let revision: UInt64
+        var completions: [(Result<ResourceReference, ResourceSaveError>) -> Void]
+    }
+
+    func resourceSaveIntent(for source: TabID) -> ResourceSaveIntent? {
+        precondition(Thread.isMainThread)
+        guard !isLoadingState, !recoveryRequired, !pendingDeletedIDs.contains(source),
+              let tab = tab(withID: source), !tab.isHome, !tab.liveURL.isEmpty else { return nil }
+        let url = tab.exactResourceURL
+        return ResourceSaveIntent(source: source, url: url, owner: self, epoch: metadataEpochs[source],
+                                  expected: metadata(for: url) ?? ResourceMetadata())
+    }
+
+    // Exact URLs are the idempotency boundary. Only the relevant metadata is
+    // held stable until commit; navigation, close and unrelated edits proceed.
+    func saveResource(_ intent: ResourceSaveIntent,
+                      completion: @escaping (Result<ResourceReference, ResourceSaveError>) -> Void) {
+        precondition(Thread.isMainThread)
+        func complete(_ result: Result<ResourceReference, ResourceSaveError>) {
+            DispatchQueue.main.async { completion(result) }
+        }
+        guard intent.owner === self else { complete(.failure(.staleIntent)); return }
+        guard !isLoadingState, !recoveryRequired, !savesSuspended else {
+            complete(.failure(.unavailable))
+            return
+        }
+        let url = intent.url
+        guard intent.submitted || (metadataEpochs[intent.source] == intent.epoch &&
+                !pendingDeletedIDs.contains(intent.source) && tab(withID: intent.source)?.exactResourceURL == url) else {
+            complete(.failure(.staleIntent))
+            return
+        }
+        if let resource = savedResources[url] {
+            complete(.success(resource.reference))
+            return
+        }
+        let current = metadata(for: url) ?? ResourceMetadata()
+        guard current == intent.expected else { complete(.failure(.staleIntent)); return }
+        if !intent.submitted {
+            retainTemporaryMetadata(at: url)
+            intent.submitted = true
+        }
+        if pendingResourceSaves[url] != nil {
+            pendingResourceSaves[url]?.completions.append(completion)
+            return
+        }
+        let candidate = SavedResource(id: ResourceID(), url: url, metadata: current)
+        markStateDirty(urgent: true)
+        pendingResourceSaves[url] = PendingResourceSave(candidate: candidate, revision: dirtyRevision,
+                                                       completions: [completion])
+        enqueueSave()
+    }
+
+    private func settleResourceSaves(through durable: UInt64, attempted: UInt64) {
+        guard !pendingResourceSaves.isEmpty else { return }
+        for url in Array(pendingResourceSaves.keys) {
+            guard let request = pendingResourceSaves[url], request.revision <= max(durable, attempted) else { continue }
+            pendingResourceSaves[url] = nil
+            let result: Result<ResourceReference, ResourceSaveError>
+            if request.revision <= durable {
+                usesCatalogSchema = true
+                savedResources[url] = request.candidate
+                resourceMetadata[url] = nil
+                result = .success(request.candidate.reference)
+            } else {
+                pruneSessionMetadata(at: url)
+                result = .failure(.writeFailed)
+            }
+            DispatchQueue.main.async { request.completions.forEach { $0(result) } }
         }
     }
 
@@ -1155,7 +1297,7 @@ final class BrowserStore: ObservableObject {
     // Full replacement for fixtures and cold initialization. Production graph,
     // import and close transactions use the private replacement path.
     func replaceTabs(_ updated: [BrowserTab]) {
-        resourceMetadata = Self.legacyResourceMetadata(updated)
+        resourceMetadata = Self.legacyResourceMetadata(updated).filter { savedResources[$0.key] == nil }
         metadataEpochs = metadataEpochs.filter { positions[$0.key] != nil }
         for tab in updated where self.tab(withID: tab.id)?.exactResourceURL != tab.exactResourceURL {
             metadataEpochs[tab.id] = UUID()
@@ -1164,7 +1306,7 @@ final class BrowserStore: ObservableObject {
     }
 
     private func projectedMetadata(in tabs: [BrowserTab]) -> [BrowserTab] {
-        resourceMetadata.isEmpty ? tabs : tabs.map { projectMetadata($0, for: $0.exactResourceURL) }
+        resourceMetadata.isEmpty && savedResources.isEmpty ? tabs : tabs.map { projectMetadata($0, for: $0.exactResourceURL) }
     }
 
     private func replaceTabs(_ updated: [BrowserTab], urlDelta: URLDelta?) {
@@ -1908,7 +2050,7 @@ final class BrowserStore: ObservableObject {
         let tab = tabs[index]
         guard tab.wasAdopted != true,
               (tab.note?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
-              !tab.hasTags, resourceMetadata[tab.exactResourceURL]?.value.alternateNotes.isEmpty != false,
+              !tab.hasTags, metadata(for: tab.exactResourceURL)?.alternateNotes.isEmpty != false,
               !resourceMetadata.values.contains(where: { $0.retainedBy.contains(tab.id) }),
               (tab.groupTag?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) else { return false }
         applyClosePlan(TabClosePlan(closing: [id], childrenByRoot: [:]))
@@ -2997,7 +3139,7 @@ final class BrowserStore: ObservableObject {
             var winnerByExact = [winner.exactResourceURL: winner]
             for loser in sorted.dropFirst() {
                 let url = loser.exactResourceURL
-                if winnerByExact[url] == nil, resourceMetadata[url] != nil {
+                if winnerByExact[url] == nil, metadata(for: url)?.isEmpty == false {
                     // Preserve an annotated exact identity even if its navigation key collides.
                     winnerByExact[url] = loser
                     continue
@@ -3130,6 +3272,13 @@ final class BrowserStore: ObservableObject {
 
     func clearAllData() {
         guard !isLoadingState, !recoveryRequired else { return }
+        if !pendingResourceSaves.isEmpty {
+            flushSaveState()
+            guard !saveFailed else {
+                clearBackupFailed = true
+                return
+            }
+        }
         let beforeClear = snapshot()
         do {
             try saveQueue.sync {
@@ -3202,6 +3351,7 @@ final class BrowserStore: ObservableObject {
         var tagCatalog: [TabTag]?
         var tabMetadataVersion: Int?
         var sessionResourceMetadata: [SessionResourceMetadata]? = nil
+        var savedResources: [SavedResource]? = nil
         var showTabMetadataIndicators: Bool?
         var trackClosedHistory: Bool?
         var closeTabJumpMode: CloseTabJumpMode?
@@ -3216,25 +3366,35 @@ final class BrowserStore: ObservableObject {
         var blockCheckedContent: Bool?
     }
 
+    private static func withoutMetadataProjections(_ tabs: [BrowserTab]) -> [BrowserTab] {
+        tabs.map { tab in
+            var stripped = tab
+            stripped.tagIDs = nil
+            stripped.note = nil
+            return stripped
+        }
+    }
+
     private func snapshot() -> Snapshot {
-        let needsExtendedMetadata = resourceMetadata.values.contains { record in
+        let catalogSchema = usesCatalogSchema || !pendingResourceSaves.isEmpty
+        let extendedSession = catalogSchema || resourceMetadata.values.contains { record in
             record.retainedBy.contains { positions[$0] != nil } ||
                 (!record.value.alternateNotes.isEmpty && urlIndex.byExact[record.url] != nil)
         }
-        let records: [SessionResourceMetadata]? = needsExtendedMetadata
+        let records: [SessionResourceMetadata] = extendedSession
             ? resourceMetadata.values.compactMap { record in
+                guard pendingResourceSaves[record.url] == nil else { return nil }
                 var record = record
                 record.retainedBy = record.retainedBy.filter { positions[$0] != nil }
                 return !record.retainedBy.isEmpty || urlIndex.byExact[record.url] != nil ? record : nil
             }.sorted { $0.url.rawValue.utf8.lexicographicallyPrecedes($1.url.rawValue.utf8) }
+            : []
+        let catalog: [SavedResource]? = catalogSchema
+            ? (Array(savedResources.values) + pendingResourceSaves.values.map(\.candidate))
+                .sorted { $0.url.rawValue.utf8.lexicographicallyPrecedes($1.url.rawValue.utf8) }
             : nil
         return Snapshot(
-            tabs: needsExtendedMetadata ? tabs.map { tab in
-                var stripped = tab
-                stripped.tagIDs = nil
-                stripped.note = nil
-                return stripped
-            } : tabs,
+            tabs: extendedSession ? Self.withoutMetadataProjections(tabs) : tabs,
             activeTabID: activeTabID,
             checkedEntries: checkedEntries,
             adBlockMode: adBlockMode,
@@ -3244,8 +3404,9 @@ final class BrowserStore: ObservableObject {
             showMediaFloatingButton: showMediaFloatingButton,
             customGroups: nil,
             tagCatalog: tagCatalog,
-            tabMetadataVersion: needsExtendedMetadata ? 2 : 1,
-            sessionResourceMetadata: records,
+            tabMetadataVersion: catalogSchema ? 3 : (extendedSession ? 2 : 1),
+            sessionResourceMetadata: records.isEmpty ? nil : records,
+            savedResources: catalog,
             showTabMetadataIndicators: showTabMetadataIndicators,
             trackClosedHistory: trackClosedHistory,
             closeTabJumpMode: closeTabJumpMode,
@@ -3290,8 +3451,10 @@ final class BrowserStore: ObservableObject {
             throw StateError.invalid
         }
         if let version = snap.tabMetadataVersion {
-            guard (version == 1 || version == 2), let catalog = snap.tagCatalog,
-                  (version == 2) == (snap.sessionResourceMetadata != nil) else {
+            guard (1...3).contains(version), let catalog = snap.tagCatalog,
+                  (version == 3) == (snap.savedResources != nil),
+                  version != 1 || snap.sessionResourceMetadata == nil,
+                  version != 2 || snap.sessionResourceMetadata?.isEmpty == false else {
                 throw StateError.unsupportedMetadata
             }
             let ids = Set(catalog.map(\.id))
@@ -3301,13 +3464,20 @@ final class BrowserStore: ObservableObject {
                 guard Set(membership).count == membership.count else { throw StateError.duplicateMembership }
                 guard membership.allSatisfy(ids.contains) else { throw StateError.missingTag }
             }
-            if let records = snap.sessionResourceMetadata {
-                let tabIDs = Set(snap.tabs.map(\.id))
-                let liveURLs = Set(snap.tabs.map(\.exactResourceURL))
-                var seen: Set<ExactResourceURL> = []
-                guard !records.isEmpty, snap.tabs.allSatisfy({ $0.tagIDs == nil && $0.note == nil }) else {
+            if version >= 2 {
+                guard snap.tabs.allSatisfy({ $0.tagIDs == nil && $0.note == nil }) else {
                     throw StateError.invalid
                 }
+                var seen: Set<ExactResourceURL> = []
+                var resourceIDs: Set<ResourceID> = []
+                for resource in snap.savedResources ?? [] {
+                    guard !resource.url.rawValue.isEmpty, seen.insert(resource.url).inserted,
+                          resourceIDs.insert(resource.id).inserted else { throw StateError.invalid }
+                    try validateMembership(resource.metadata.tagIDs)
+                }
+                let records = snap.sessionResourceMetadata ?? []
+                let tabIDs = records.isEmpty ? [] : Set(snap.tabs.map(\.id))
+                let liveURLs = records.isEmpty ? [] : Set(snap.tabs.map(\.exactResourceURL))
                 for record in records {
                     guard seen.insert(record.url).inserted, !record.value.isEmpty,
                           record.retainedBy.isSubset(of: tabIDs),
@@ -3319,7 +3489,8 @@ final class BrowserStore: ObservableObject {
             } else {
                 for tab in snap.tabs { try validateMembership(tab.tagIDs) }
             }
-        } else if snap.tagCatalog != nil || snap.sessionResourceMetadata != nil || snap.tabs.contains(where: { $0.hasTags }) {
+        } else if snap.tagCatalog != nil || snap.sessionResourceMetadata != nil || snap.savedResources != nil ||
+                    snap.tabs.contains(where: { $0.hasTags }) {
             throw StateError.unsupportedMetadata
         }
         if let bookmarks = snap.bookmarks, Set(bookmarks.map(\.id)).count != bookmarks.count {
@@ -3584,9 +3755,11 @@ final class BrowserStore: ObservableObject {
         saveQueue.async { [self] in
             diagnostics.end(.saveQueueWait, queueWait)
             let saved = write(snap, revision: revision, operation: operation)
+            let durable = persistedRevision
             DispatchQueue.main.async {
                 self.saveInFlight = false
-                self.finishSave(revision, saved: saved)
+                self.finishSave(revision, saved: saved, durable: durable)
+                if !self.pendingResourceSaves.isEmpty { self.enqueueSave() }
                 if !self.backgroundSaveCompletions.isEmpty {
                     if self.dirtyRevision > revision && self.dirtyRevision > self.acknowledgedRevision {
                         self.enqueueSave()
@@ -3640,8 +3813,11 @@ final class BrowserStore: ObservableObject {
         let timing = diagnostics.begin(operation: true)
         defer { diagnostics.end(.saveFlush, timing) }
         guard let (snap, revision) = takeSave(timing) else { return }
-        let saved = saveQueue.sync { write(snap, revision: revision, operation: timing) }
-        finishSave(revision, saved: saved)
+        let (saved, durable) = saveQueue.sync {
+            let saved = write(snap, revision: revision, operation: timing)
+            return (saved, persistedRevision)
+        }
+        finishSave(revision, saved: saved, durable: durable)
     }
 
     func finishTabClosesAndSave() {
@@ -3659,6 +3835,23 @@ final class BrowserStore: ObservableObject {
             completion()
         }
         enqueueSave()
+    }
+
+    private static func catalogBackup(from previous: Data) throws -> Data {
+        var backup = try decode(previous)
+        if backup.tabMetadataVersion == 1 {
+            let records = legacyResourceMetadata(backup.tabs)
+            if !records.isEmpty {
+                backup.sessionResourceMetadata = records.values.sorted {
+                    $0.url.rawValue.utf8.lexicographicallyPrecedes($1.url.rawValue.utf8)
+                }
+            }
+            backup.tabs = withoutMetadataProjections(backup.tabs)
+        }
+        backup.tabMetadataVersion = 3
+        backup.savedResources = []
+        try validate(backup)
+        return try JSONEncoder().encode(backup)
     }
 
     private func write(_ snap: Snapshot, revision: UInt64, operation: Diagnostics.Timing?, rotateBackup: Bool = true) -> Bool {
@@ -3682,9 +3875,18 @@ final class BrowserStore: ObservableObject {
                 if snap.tabMetadataVersion == 2, lastValidMetadataVersion != 2, let previous = lastValidData {
                     try archiveBeforeTabMetadata(previous, name: "MiniCC-before-resource-metadata")
                 }
+                let enteringCatalog = snap.tabMetadataVersion == 3 && lastValidMetadataVersion != 3
                 if rotateBackup {
                     if let previous = lastValidData {
-                        try previous.write(to: backupURL, options: .atomic)
+                        if enteringCatalog {
+                            try archiveBeforeTabMetadata(previous, name: "MiniCC-before-sparse-resource-catalog")
+                            // Recovery in the old binary must also reject the normal backup.
+                            // This preimage contains only pre-commit data, even if primary replacement fails.
+                            let protectedBackup = try Self.catalogBackup(from: previous)
+                            try protectedBackup.write(to: backupURL, options: .atomic)
+                        } else {
+                            try previous.write(to: backupURL, options: .atomic)
+                        }
                     } else if try readIfPresent(backupURL) != nil {
                         throw StateError.changed
                     }
@@ -3705,8 +3907,11 @@ final class BrowserStore: ObservableObject {
         }
     }
 
-    private func finishSave(_ revision: UInt64, saved: Bool) {
-        if saved { acknowledgedRevision = max(acknowledgedRevision, revision) }
+    private func finishSave(_ revision: UInt64, saved: Bool, durable: UInt64) {
+        // A synchronous flush can observe an earlier commit before its async
+        // callback arrives, even if the flush itself fails.
+        acknowledgedRevision = max(acknowledgedRevision, durable)
+        settleResourceSaves(through: acknowledgedRevision, attempted: revision)
         guard revision == submittedRevision else { return }
         let failed = !saved && acknowledgedRevision < revision
         if saveFailed != failed { saveFailed = failed }
@@ -3785,7 +3990,7 @@ final class BrowserStore: ObservableObject {
             backupTabCount = nil
             recoveryBackup = nil
             if lastValidData == nil || migratedHistory ||
-                (lastValidMetadataVersion != 2 && resourceMetadata.values.contains { !$0.value.alternateNotes.isEmpty }) {
+                (lastValidMetadataVersion == 1 && resourceMetadata.values.contains { !$0.value.alternateNotes.isEmpty }) {
                 markStateDirty()
             }
             if !pendingTabCloses.isEmpty { finishTabClosesAndFlush() }
@@ -3829,8 +4034,10 @@ final class BrowserStore: ObservableObject {
 
     private func apply(_ snap: Snapshot) {
         tagCatalog = snap.tagCatalog ?? []
-        if let records = snap.sessionResourceMetadata {
-            resourceMetadata = Dictionary(uniqueKeysWithValues: records.map { ($0.url, $0) })
+        usesCatalogSchema = snap.tabMetadataVersion == 3
+        savedResources = Dictionary(uniqueKeysWithValues: (snap.savedResources ?? []).map { ($0.url, $0) })
+        if (snap.tabMetadataVersion ?? 0) >= 2 {
+            resourceMetadata = Dictionary(uniqueKeysWithValues: (snap.sessionResourceMetadata ?? []).map { ($0.url, $0) })
         } else {
             resourceMetadata = Self.legacyResourceMetadata(snap.tabs)
         }
@@ -4046,7 +4253,7 @@ extension BrowserStore {
     }
 
     enum OrganizerError: LocalizedError {
-        case stale, name, graph, pending, recovery
+        case stale, name, graph, pending, recovery, resourceSavePending
 
         var errorDescription: String? {
             switch self {
@@ -4055,6 +4262,7 @@ extension BrowserStore {
             case .graph: return "Không thể tạo quan hệ này. Tab chính phải ở tầng ngoài và tab có con không thể chuyển thành tab phụ."
             case .pending: return "Hãy hoàn tất thao tác đóng tab trước khi sửa quan hệ."
             case .recovery: return "Cần khôi phục dữ liệu trước khi chỉnh sửa."
+            case .resourceSavePending: return "Trang đang được lưu. Hãy thử chỉnh sửa lại sau khi lưu xong."
             }
         }
     }
@@ -4089,6 +4297,7 @@ extension BrowserStore {
         fileprivate let fresh: Set<UUID>
         fileprivate let metadataEpochs: [TabID: UUID]
         fileprivate let resourceMetadata: [ExactResourceURL: SessionResourceMetadata]
+        fileprivate let savedResources: [ExactResourceURL: SavedResource]
         let catalog: [TabTag]
 
         func tab(_ id: UUID) -> BrowserTab? { positions[id].map { tabs[$0] } }
@@ -4102,14 +4311,18 @@ extension BrowserStore {
 
         func alternateNotes(for id: TabID) -> [String] {
             guard let url = tab(id)?.exactResourceURL else { return [] }
-            return resourceMetadata[url]?.value.alternateNotes ?? []
+            return (savedResources[url]?.metadata ?? resourceMetadata[url]?.value)?.alternateNotes ?? []
         }
 
         fileprivate func memberships(of tag: UUID) -> [ExactResourceURL: [UUID]] {
-            resourceMetadata.compactMapValues {
-                guard let tags = $0.value.tagIDs, tags.contains(tag) else { return nil }
-                return tags
+            var result: [ExactResourceURL: [UUID]] = [:]
+            for (url, record) in resourceMetadata {
+                if let tags = record.value.tagIDs, tags.contains(tag) { result[url] = tags }
             }
+            for (url, record) in savedResources {
+                if let tags = record.metadata.tagIDs, tags.contains(tag) { result[url] = tags }
+            }
+            return result
         }
 
         // Save serial is a fast unchanged hint. A different serial is never a conflict by itself.
@@ -4121,12 +4334,14 @@ extension BrowserStore {
     var organizerRevision: OrganizerRevision {
         OrganizerRevision(owner: ObjectIdentifier(self), serial: dirtyRevision, tabs: tabs,
                           positions: positions, children: childrenByRoot, fresh: newChildIDs,
-                          metadataEpochs: metadataEpochs, resourceMetadata: resourceMetadata, catalog: tagCatalog)
+                          metadataEpochs: metadataEpochs, resourceMetadata: resourceMetadata,
+                          savedResources: savedResources, catalog: tagCatalog)
     }
 
     fileprivate struct ResourceDelta {
         let url: ExactResourceURL
-        let before: SessionResourceMetadata?
+        let before: ResourceMetadata
+        let retainedBy: Set<TabID>
         let after: ResourceMetadata
         let editsNote: Bool
 
@@ -4213,11 +4428,12 @@ extension BrowserStore {
         var resourceChanges: [ResourceDelta] = []
         func changeMetadata(at url: ExactResourceURL, editsNote: Bool = false,
                             _ change: (inout ResourceMetadata) -> Void) {
-            let before = resourceMetadata[url]
-            var next = before?.value ?? ResourceMetadata()
+            let before = metadata(for: url) ?? ResourceMetadata()
+            var next = before
             change(&next)
-            let delta = ResourceDelta(url: url, before: before, after: next, editsNote: editsNote)
-            if !delta.matches(before?.value ?? ResourceMetadata()) { resourceChanges.append(delta) }
+            let delta = ResourceDelta(url: url, before: before, retainedBy: resourceMetadata[url]?.retainedBy ?? [],
+                                      after: next, editsNote: editsNote)
+            if !delta.matches(before) { resourceChanges.append(delta) }
         }
         var targetCount = 0
         var graphChanged = false
@@ -4265,7 +4481,7 @@ extension BrowserStore {
             event = .organizerTagDelete
             guard catalog.contains(where: { $0.id == id }) else { throw OrganizerError.stale }
             catalog.removeAll { $0.id == id }
-            for (url, record) in resourceMetadata where record.value.tagIDs?.contains(id) == true {
+            for url in organizerRevision.memberships(of: id).keys {
                 changeMetadata(at: url) {
                     $0.tagIDs?.removeAll { $0 == id }
                     if $0.tagIDs?.isEmpty == true { $0.tagIDs = nil }
@@ -4329,9 +4545,12 @@ extension BrowserStore {
         diagnostics.point(event, in: timing)
         var updated = tabs
         var before: [OrganizerDelta] = []
+        guard resourceChanges.allSatisfy({ pendingResourceSaves[$0.url] == nil }) else {
+            throw OrganizerError.resourceSavePending
+        }
         let invalidates = catalog != tagCatalog || graphChanged || resourceChanges.contains {
-            $0.before?.value.tagIDs != $0.after.tagIDs ||
-                ($0.before?.value.note?.isEmpty == false) != ($0.after.note?.isEmpty == false)
+            $0.before.tagIDs != $0.after.tagIDs ||
+                ($0.before.note?.isEmpty == false) != ($0.after.note?.isEmpty == false)
         }
         for tab in changed {
             guard let index = positions[tab.id] else { throw OrganizerError.stale }
@@ -4410,12 +4629,15 @@ extension BrowserStore {
                 catalog.insert(old, at: min(change.index, catalog.count))
             }
         }
+        guard undo.metadata.allSatisfy({ pendingResourceSaves[$0.url] == nil }) else {
+            throw OrganizerError.resourceSavePending
+        }
         guard undo.metadata.allSatisfy({ delta in
-            delta.matches(resourceMetadata[delta.url]?.value ?? ResourceMetadata())
+            delta.matches(metadata(for: delta.url) ?? ResourceMetadata())
         }) else { throw OrganizerError.stale }
         let invalidates = undo.graphChanged || undo.catalogChange != nil || undo.metadata.contains {
-            $0.before?.value.tagIDs != $0.after.tagIDs ||
-                ($0.before?.value.note?.isEmpty == false) != ($0.after.note?.isEmpty == false)
+            $0.before.tagIDs != $0.after.tagIDs ||
+                ($0.before.note?.isEmpty == false) != ($0.after.note?.isEmpty == false)
         }
         for delta in undo.before {
             guard let index = positions[delta.id] else { throw OrganizerError.stale }
@@ -4446,27 +4668,32 @@ extension BrowserStore {
             for delta in metadata {
                 let url = delta.url
                 let references = urlIndex.byExact[url] ?? []
-                var record = resourceMetadata[url] ?? SessionResourceMetadata(url: url, value: ResourceMetadata())
+                var value = delta.after
                 if undo {
-                    if resourceMetadata[url] == nil, let before = delta.before {
-                        record.retainedBy = before.retainedBy.filter { id in
+                    value = self.metadata(for: url) ?? ResourceMetadata()
+                    if delta.editsNote {
+                        value.note = delta.before.note
+                    } else {
+                        value.tagIDs = delta.before.tagIDs
+                    }
+                }
+                if savedResources[url] != nil {
+                    savedResources[url]?.metadata = value
+                } else {
+                    var record = resourceMetadata[url] ?? SessionResourceMetadata(url: url, value: value)
+                    if undo, resourceMetadata[url] == nil {
+                        record.retainedBy = delta.retainedBy.filter { id in
                             positions[id] != nil || transientSession?.tab.id == id ||
                                 undoActions.contains { $0.closedMetadataOwners.contains(id) }
                         }
                     }
-                    if delta.editsNote {
-                        record.value.note = delta.before?.value.note
-                    } else {
-                        record.value.tagIDs = delta.before?.value.tagIDs
-                    }
-                } else {
-                    record.value = delta.after
+                    record.value = value
+                    let hasOwner = !references.isEmpty || !record.retainedBy.isEmpty ||
+                        metadataLeases[url] != nil || transientSession?.tab.exactResourceURL == url
+                    resourceMetadata[url] = value.isEmpty || !hasOwner ? nil : record
                 }
-                let hasOwner = !references.isEmpty || !record.retainedBy.isEmpty ||
-                    metadataDrafts[url] != nil || transientSession?.tab.exactResourceURL == url
-                resourceMetadata[url] = record.value.isEmpty || !hasOwner ? nil : record
                 for id in references {
-                    if let index = positions[id] { projections[index] = record.value }
+                    if let index = positions[id] { projections[index] = value }
                 }
             }
             mutateTabs {

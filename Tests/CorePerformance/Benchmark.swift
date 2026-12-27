@@ -13,7 +13,142 @@ enum Probe {
 
 @main
 struct Benchmark {
+    #if CATALOG_BENCHMARK
+    private static func catalogWorkload() throws {
+        let files = FileManager.default
+        let catalogSize = 64
+        for count in [800, 1500, 2000, 5000] {
+            let fixture = (0..<count).map { index in
+                BrowserTab(id: UUID(uuidString: String(format: "00000000-0000-4000-8000-%012d", index))!,
+                           urlString: "https://s\(index % 17).example/\(index)#source",
+                           title: "Page \(index)", createdAt: Date(timeIntervalSince1970: Double(index)))
+            }
+            var seed: UInt64 = 0xC0FFEE
+            var seen: Set<Int> = []
+            var sources: [BrowserTab] = []
+            while sources.count < catalogSize {
+                seed = seed &* 6364136223846793005 &+ 1442695040888963407
+                let index = 2 + Int((seed >> 32) % UInt64(count - 2))
+                if seen.insert(index).inserted { sources.append(fixture[index]) }
+            }
+            var timings: [String: [Double]] = [:]
+            func drain(_ condition: () -> Bool) {
+                let deadline = Date().addingTimeInterval(12)
+                while !condition(), Date() < deadline {
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.0005))
+                }
+                precondition(condition(), "Catalog benchmark writer timed out")
+            }
+            for trial in 0...5 {
+                let dir = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try files.createDirectory(at: dir, withIntermediateDirectories: true)
+                defer { try? files.removeItem(at: dir) }
+                func measure<T>(_ name: String, _ action: () -> T) -> T {
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    let result = action()
+                    if trial > 0 {
+                        timings[name, default: []].append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+                    }
+                    return result
+                }
+                let diagnostics = Diagnostics(directory: nil)
+                diagnostics.setMode(.off)
+                do {
+                    let store = BrowserStore(documents: dir, diagnostics: diagnostics)
+                    store.replaceTabs(fixture)
+                    _ = try store.editOrganizer(.createTag("Fixture"), at: store.organizerRevision)
+                    let tag = store.tagCatalog[0].id
+                    _ = try store.editOrganizer(.membership(Set(sources.map(\.id)), add: [tag], remove: []),
+                                                at: store.organizerRevision)
+                    for tab in sources { _ = try store.saveTabNote("Fixture note", on: tab.id, at: store.organizerRevision) }
+                    store.flushSaveState()
+                    #if SPARSE_CATALOG
+                    var committed = Set<ResourceID>()
+                    for tab in sources {
+                        store.saveResource(store.resourceSaveIntent(for: tab.id)!) {
+                            guard case let .success(reference) = $0 else { preconditionFailure("Fixture write failed") }
+                            precondition(committed.insert(reference.id).inserted)
+                        }
+                    }
+                    store.flushSaveState()
+                    drain { committed.count == catalogSize }
+                    #endif
+                }
+                let store = measure("restore") { BrowserStore(documents: dir, diagnostics: diagnostics) }
+                precondition(store.tabs.count == count && !store.recoveryRequired)
+                Probe.reset()
+                measure("lookup2048") {
+                    for index in 0..<2048 {
+                        let tab = sources[index % catalogSize]
+                        #if SPARSE_CATALOG
+                        precondition(store.metadata(for: tab.exactResourceURL)?.note == "Fixture note")
+                        precondition(store.resourceReference(for: tab.exactResourceURL) != nil)
+                        #else
+                        precondition(store.tab(withID: tab.id)?.note == "Fixture note")
+                        #endif
+                    }
+                }
+                measure("title200") {
+                    for index in 0..<200 {
+                        let tab = sources[index % catalogSize]
+                        precondition(store.updateMetadata(tabID: tab.id, url: tab.urlString, title: "Updated \(index)"))
+                    }
+                }
+                measure("nav100") {
+                    let id = fixture[0].id
+                    for index in 0..<100 {
+                        let tab = sources[index % catalogSize]
+                        precondition(store.updateMetadata(tabID: id, url: tab.urlString, title: "Navigated"))
+                        precondition(store.tab(withID: id)?.note == "Fixture note")
+                    }
+                }
+                measure("open40") {
+                    for tab in sources.prefix(40) {
+                        precondition(store.openNewTab(urlString: tab.urlString, activate: false, bypassDedup: true).hasNote)
+                    }
+                }
+                precondition(Probe.full == 0 && Probe.prepends == 40)
+                let list = store.tabListSnapshot()
+                measure("selectRows80") {
+                    for index in 0..<80 {
+                        precondition(store.selectTab(fixture[index].id))
+                        precondition(store.tabListSnapshot() === list)
+                        _ = list.rows(filter: .all, chip: "", collapsed: [])
+                    }
+                }
+                measure("closeUndo") {
+                    _ = store.requestTabClose(fixture[1].id, undoable: true)
+                    precondition(store.undoLastAction())
+                }
+                #if SPARSE_CATALOG
+                var reference: ResourceReference?
+                let intent = store.resourceSaveIntent(for: fixture[1].id)!
+                measure("explicitSave") {
+                    store.saveResource(intent) { reference = try? $0.get() }
+                    drain { reference != nil }
+                }
+                precondition(store.resourceReference(for: intent.url) == reference)
+                #else
+                measure("sessionFlush") { store.flushSaveState() }
+                #endif
+            }
+            for (measure, values) in timings.sorted(by: { $0.key < $1.key }) {
+                let ordered = values.sorted()
+                print(String(format: "%d %@ median %.4f ms", count, measure, ordered[ordered.count / 2]))
+            }
+            print("\(count) fixture: \(catalogSize) annotated exact URLs; 40 prepends, 0 full rebuilds; seed 0xC0FFEE")
+        }
+    }
+
+    #endif
+
     static func main() throws {
+        #if CATALOG_BENCHMARK
+        if CommandLine.arguments.contains("--catalog") {
+            try catalogWorkload()
+            return
+        }
+        #endif
         for n in [800, 1500, 2000, 5000] {
             var samples = [String: [Double]]()
             var fixture = [BrowserTab]()

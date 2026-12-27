@@ -26,3 +26,13 @@ The last trial prints two counts for the open phase (position rebuilds and incre
 ## Ownership
 
 The newest-first array is authoritative. Tail offsets survive prepend, with array shifts still linear. Arbitrary replacements rebuild offsets. Only close and its inverse can supply a known URL delta. A list snapshot owns one last flat projection keyed by filter, chip and collapsed UUIDs. Selection and MRU are outside the row ordering. New snapshots drop that reuse, and memory warnings clear derived projections. The writer, editor and Undo may retain immutable values and trigger Swift copy-on-write on the next mutation. No extra writer, delayed persistence or async search is involved.
+
+## Sparse resource catalog workload
+
+Run the focused G2 workload against the Phase 03 base and a candidate commit.
+
+```sh
+python3 Tests/CorePerformance/run.py --catalog d39bc497c2001bfc4579fe8d082a4510ac2bba76 HEAD
+```
+
+Each size starts with deterministic tab IDs, 17 synthetic domains and 64 annotated exact URLs selected with seed `0xC0FFEE`. The base persists session metadata and the candidate explicitly saves those resources through the production API. The harness reports medians across five measured trials after one warm-up, with Diagnostics OFF. Candidate lookup reads both metadata and the resource reference by exact URL. The base comparator reads the equivalent metadata projection by tab ID. The explicit save metric includes atomic write acknowledgement and run-loop polling. The base session flush measures a different operation. Startup uses the same warm-cache fixture method for both sources. Run serially and report these as model timings.

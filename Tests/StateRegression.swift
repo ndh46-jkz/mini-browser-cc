@@ -15,6 +15,14 @@ struct StateRegression {
             try benchmarkDiagnostics(in: dir)
             return
         }
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--catalog-fixtures" {
+            try verifySparseCatalog(in: dir, exportTo: URL(fileURLWithPath: CommandLine.arguments[2]))
+            return
+        }
+        if CommandLine.arguments.contains("--resource-catalog") {
+            try verifySparseCatalog(in: dir)
+            return
+        }
         if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--resource-fixtures" {
             try verifyResourceIdentity(in: dir, exportTo: URL(fileURLWithPath: CommandLine.arguments[2]))
             return
@@ -25,6 +33,7 @@ struct StateRegression {
         }
         try verifyResourceIdentity(in: dir)
         if CommandLine.arguments.contains("--resource-identity") { return }
+        try verifySparseCatalog(in: dir)
         try verifyOrganizer(in: dir)
         try verifyIncrementalIndexes(in: dir)
         try benchmarkOrganizer(in: dir)
@@ -1085,6 +1094,250 @@ struct StateRegression {
         reopened.flushSaveState()
         let saved = BrowserStore(documents: directory)
         precondition(saved.activeTabID == popup.id && saved.tab(withID: popup.id)?.groupRootID == first.id)
+    }
+
+    private static func verifySparseCatalog(in base: URL, exportTo output: URL? = nil) throws {
+        let files = FileManager.default
+        let directory = try organizerDirectory(base, "sparse-catalog")
+        let state = directory.appendingPathComponent("minibrowser_state.json")
+        let backup = state.appendingPathExtension("bak")
+        let archive = directory.appendingPathComponent("MiniCC-before-sparse-resource-catalog/minibrowser_state.json")
+        let source = "https://catalog.example/Page?v=1#A"
+        let exact = ExactResourceURL(source)
+        let destination = "https://catalog.example/redirect"
+        let tagID = UUID()
+        let legacyTabs = [
+            BrowserTab(urlString: source, title: "First", tagIDs: [tagID], note: "Original"),
+            BrowserTab(urlString: source, title: "Second", note: "Conflict")
+        ]
+        let legacy: [String: Any] = [
+            "tabs": try JSONSerialization.jsonObject(with: JSONEncoder().encode(legacyTabs)),
+            "activeTabID": legacyTabs[0].id.uuidString, "checkedEntries": [],
+            "adBlockMode": AdBlockMode.off.rawValue, "tabMetadataVersion": 1,
+            "tagCatalog": [["id": tagID.uuidString, "name": "Shared"]]
+        ]
+        let v1 = try JSONSerialization.data(withJSONObject: legacy)
+        try v1.write(to: state)
+
+        let entered = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        var writes = 0
+        let store = BrowserStore(documents: directory, beforeSnapshotEncoding: {
+            writes += 1
+            if writes == 2 {
+                entered.signal()
+                precondition(resume.wait(timeout: .now() + 8) == .success)
+            }
+        })
+        let tab = legacyTabs[0], alias = legacyTabs[1]
+        let other = store.openNewTab(urlString: "https://catalog.example/unrelated", bypassDedup: true)
+        let child = store.openChildTab(urlString: "https://catalog.example/child", from: tab, activate: false)
+        let staleMetadata = store.resourceSaveIntent(for: tab.id)!
+        let editUndo = try store.saveTabNote("Latest before save", on: tab.id, at: store.organizerRevision)!
+        let staleNavigation = store.resourceSaveIntent(for: alias.id)!
+        store.updateMetadata(tabID: alias.id, url: destination, title: "Away")
+        store.updateMetadata(tabID: alias.id, url: source, title: "Return")
+        store.flushSaveState()
+        let v2 = try Data(contentsOf: state)
+        precondition(store.resourceReference(for: exact) == nil)
+        let oldState = try JSONSerialization.jsonObject(with: v2) as! [String: Any]
+        precondition(oldState["tabMetadataVersion"] as? Int == 2 && oldState["savedResources"] == nil)
+        precondition(store.metadata(for: exact)?.alternateNotes == ["Conflict"])
+        for intent in [staleMetadata, staleNavigation] {
+            var done = false
+            store.saveResource(intent) {
+                if case .failure(.staleIntent) = $0 { done = true }
+            }
+            awaitCondition { done }
+        }
+
+        var saved: [ResourceReference] = []
+        let intent = store.resourceSaveIntent(for: tab.id)!
+        let aliasIntent = store.resourceSaveIntent(for: alias.id)!
+        for request in [intent, aliasIntent, intent] {
+            store.saveResource(request) {
+                guard case let .success(ref) = $0 else { preconditionFailure("Promotion failed") }
+                saved.append(ref)
+            }
+        }
+        precondition(entered.wait(timeout: .now() + 5) == .success)
+        precondition(saved.isEmpty && store.resourceReference(for: exact) == nil)
+        let beforeCommit = try Data(contentsOf: state)
+        precondition(beforeCommit == v2)
+        func rejectPending(_ edit: () throws -> Void) throws {
+            do {
+                try edit()
+                preconditionFailure("Accepted metadata edit during promotion")
+            } catch BrowserStore.OrganizerError.resourceSavePending {}
+        }
+        try rejectPending { _ = try store.saveTabNote("Concurrent", on: alias.id, at: store.organizerRevision) }
+        try rejectPending { try store.undoOrganizer(editUndo) }
+        try rejectPending { _ = try store.editOrganizer(.deleteTag(tagID), at: store.organizerRevision) }
+        _ = try store.saveTabNote("Unrelated while pending", on: other.id, at: store.organizerRevision)
+        _ = store.requestTabClose(alias.id, undoable: true)
+        precondition(store.undoLastAction())
+        store.updateMetadata(tabID: alias.id, url: destination, title: "Redirect")
+        precondition(store.tab(withID: alias.id)?.note == nil)
+        let confirmation = store.requestTabClose(tab.id, undoable: true)
+        precondition(confirmation != nil && store.confirmTabClose(confirmation!, choice: .dissolve))
+        precondition(store.tab(withID: child.id)?.groupRootID == nil)
+        var backgroundFinished = false
+        store.finishTabClosesAndSave { backgroundFinished = true }
+        resume.signal()
+
+        // The atomic primary is independently readable if the process stops
+        // after replacing the file but before dispatching model callbacks.
+        let deadline = Date().addingTimeInterval(5)
+        while (try Data(contentsOf: state)) == v2 && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        let committed = BrowserStore(documents: directory)
+        let durableRef = committed.resourceReference(for: exact)
+        precondition(durableRef != nil && saved.isEmpty && store.resourceReference(for: exact) == nil)
+        precondition(committed.metadata(for: exact)?.note == "Latest before save")
+        precondition(committed.metadata(for: exact)?.alternateNotes == ["Conflict"])
+        let durableBeforeAck = try Data(contentsOf: state)
+        let protectedBackup = try Data(contentsOf: backup)
+        let preimage = try Data(contentsOf: archive)
+        precondition(preimage == v2)
+        awaitCondition { saved.count == 3 && backgroundFinished }
+        store.resumeSaving()
+        precondition(saved.allSatisfy { $0 == durableRef })
+        precondition(store.resourceReference(for: child.exactResourceURL) == nil)
+        precondition(store.resourceReference(for: ExactResourceURL(destination)) == nil)
+        precondition(store.tab(withID: other.id)?.note == "Unrelated while pending")
+
+        let opened = store.openNewTab(urlString: source, bypassDedup: true)
+        let twin = store.openNewTab(urlString: source, bypassDedup: true)
+        precondition(opened.note == "Latest before save" && twin.note == opened.note)
+        _ = try store.saveTabNote("Edited after promotion", on: opened.id, at: store.organizerRevision)
+        precondition(store.tab(withID: twin.id)?.note == "Edited after promotion")
+        let selected = store.resourceSaveIntent(for: twin.id)!
+        var repeated: ResourceReference?
+        store.saveResource(selected) { repeated = try? $0.get() }
+        awaitCondition { repeated == durableRef }
+        for variant in ["https://catalog.example/Page?v=2#A", "https://catalog.example/Page?v=1#B",
+                        "https://catalog.example/page?v=1#A"] {
+            let distinct = store.openNewTab(urlString: variant, bypassDedup: true)
+            precondition(!distinct.hasNote && !distinct.hasTags && store.resourceReference(for: distinct.exactResourceURL) == nil)
+            var ref: ResourceReference?
+            store.saveResource(store.resourceSaveIntent(for: distinct.id)!) { ref = try? $0.get() }
+            awaitCondition { ref != nil }
+            precondition(ref?.id != durableRef?.id && ref?.url == distinct.exactResourceURL)
+        }
+        _ = store.requestTabClose(opened.id)
+        _ = store.requestTabClose(twin.id)
+        let deletedTag = try store.editOrganizer(.deleteTag(tagID), at: store.organizerRevision)!
+        precondition(store.metadata(for: exact)?.tagIDs == nil)
+        try store.undoOrganizer(deletedTag)
+        precondition(store.metadata(for: exact)?.tagIDs == [tagID])
+        store.clearAllData()
+        store.flushSaveState()
+        let final = BrowserStore(documents: directory)
+        precondition(final.tabs.allSatisfy(\.isHome) && final.resourceReference(for: exact) == durableRef)
+        let recovered = final.openNewTab(urlString: source, bypassDedup: true)
+        precondition(recovered.note == "Edited after promotion" && recovered.tagIDs == [tagID])
+        precondition(final.organizerRevision.alternateNotes(for: recovered.id) == ["Conflict"])
+        let catalogBytes = try Data(contentsOf: state)
+        let json = try JSONSerialization.jsonObject(with: catalogBytes) as! [String: Any]
+        let records = json["savedResources"] as! [[String: Any]]
+        precondition(records.count == 4)
+        let validBackup = try Data(contentsOf: backup)
+        var damaged = json
+        for variant in 0..<4 {
+            damaged = json
+            var invalidRecords = records
+            if variant == 0 {
+                invalidRecords.append(records[0])
+            } else if variant == 1 {
+                invalidRecords[0]["id"] = records[1]["id"]
+            } else if variant == 2 {
+                damaged["tabMetadataVersion"] = 99
+            } else {
+                invalidRecords[0]["metadata"] = ["tagIDs": [UUID().uuidString], "alternateNotes": []]
+            }
+            damaged["savedResources"] = invalidRecords
+            let bad = try JSONSerialization.data(withJSONObject: damaged)
+            try bad.write(to: state, options: .atomic)
+            let blocked = BrowserStore(documents: directory)
+            precondition(blocked.recoveryRequired)
+            blocked.flushSaveState()
+            let afterFailure = try Data(contentsOf: state)
+            precondition(afterFailure == bad)
+        }
+        let blocked = BrowserStore(documents: directory)
+        blocked.restoreBackup()
+        precondition(!blocked.recoveryRequired && blocked.resourceReference(for: exact) == durableRef)
+        let restoredBytes = try Data(contentsOf: state)
+        precondition(restoredBytes == validBackup)
+
+        if let output {
+            try v1.write(to: output.appendingPathComponent("catalog-v1-original.json"))
+            try preimage.write(to: output.appendingPathComponent("catalog-v2-original.json"))
+            try durableBeforeAck.write(to: output.appendingPathComponent("catalog-v3.json"))
+            try protectedBackup.write(to: output.appendingPathComponent("catalog-v3-backup.json"))
+        }
+
+        // Hold the regular writer busy, then require a separate explicit commit.
+        // A filesystem failure must preserve the intent for retry even after the source closes.
+        let failureDir = try organizerDirectory(base, "catalog-failure")
+        let failureState = failureDir.appendingPathComponent("minibrowser_state.json")
+        let failureBackup = failureState.appendingPathExtension("bak")
+        let oldWrite = DispatchSemaphore(value: 0)
+        let oldResume = DispatchSemaphore(value: 0)
+        var attempts = 0
+        let retryStore = BrowserStore(documents: failureDir, beforeSnapshotEncoding: {
+            attempts += 1
+            if attempts == 2 {
+                oldWrite.signal()
+                precondition(oldResume.wait(timeout: .now() + 8) == .success)
+            } else if attempts == 3 {
+                // The regular writer just finished. Only the catalog migration fails.
+                try! files.removeItem(at: failureBackup)
+                try! files.createDirectory(at: failureBackup, withIntermediateDirectories: false)
+            }
+        })
+        let retryTab = retryStore.openNewTab(urlString: source, bypassDedup: true)
+        _ = try retryStore.saveTabNote("Preserved on failure", on: retryTab.id, at: retryStore.organizerRevision)
+        retryStore.flushSaveState()
+        retryStore.updateMetadata(tabID: retryTab.id, url: source, title: "Busy writer")
+        retryStore.finishTabClosesAndSave()
+        precondition(oldWrite.wait(timeout: .now() + 5) == .success)
+        let retryIntent = retryStore.resourceSaveIntent(for: retryTab.id)!
+        var failed = false
+        retryStore.saveResource(retryIntent) { if case .failure(.writeFailed) = $0 { failed = true } }
+        _ = retryStore.requestTabClose(retryTab.id)
+        precondition(retryStore.metadata(for: exact)?.note == "Preserved on failure")
+        precondition(retryStore.resourceReference(for: exact) == nil)
+        oldResume.signal()
+        awaitCondition { failed }
+        precondition(retryStore.resourceReference(for: exact) == nil)
+        precondition(retryStore.metadata(for: exact)?.note == "Preserved on failure")
+        let uncommitted = BrowserStore(documents: failureDir)
+        precondition(uncommitted.resourceReference(for: exact) == nil)
+        precondition(uncommitted.tab(withID: retryTab.id)?.note == "Preserved on failure")
+        try files.removeItem(at: failureBackup)
+        var retried: ResourceReference?
+        retryStore.saveResource(retryIntent) { retried = try? $0.get() }
+        awaitCondition { retried != nil }
+        let retryLanded = BrowserStore(documents: failureDir)
+        precondition(retryLanded.resourceReference(for: exact) == retried)
+        precondition(retryLanded.metadata(for: exact)?.note == "Preserved on failure")
+        let retryJSON = try JSONSerialization.jsonObject(with: Data(contentsOf: failureState)) as! [String: Any]
+        precondition((retryJSON["savedResources"] as? [[String: Any]])?.count == 1)
+
+        // Simulate interruption after the verified pre-v3 backup was written
+        // but before primary replacement. Startup and explicit retry remain safe.
+        let interrupted = try organizerDirectory(base, "catalog-interrupted")
+        let interruptedState = interrupted.appendingPathComponent(state.lastPathComponent)
+        try v2.write(to: interruptedState)
+        try protectedBackup.write(to: interruptedState.appendingPathExtension("bak"))
+        let resumed = BrowserStore(documents: interrupted)
+        precondition(!resumed.recoveryRequired && resumed.resourceReference(for: exact) == nil)
+        precondition(resumed.metadata(for: exact)?.alternateNotes == ["Conflict"])
+        var resumedRef: ResourceReference?
+        resumed.saveResource(resumed.resourceSaveIntent(for: tab.id)!) { resumedRef = try? $0.get() }
+        awaitCondition { resumedRef != nil }
+        precondition(BrowserStore(documents: interrupted).resourceReference(for: exact) == resumedRef)
+        print("Sparse resource catalog promotion, concurrency, failure/retry and rollback passed")
     }
 
     private static func verifyResourceIdentity(in base: URL, exportTo output: URL? = nil) throws {
