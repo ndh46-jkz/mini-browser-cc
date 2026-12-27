@@ -97,6 +97,12 @@ jobs:
           swiftc -O MiniBrowserCC/Diagnostics.swift MiniBrowserCC/Models.swift Tests/StateRegression.swift -o "$RUNNER_TEMP/state-tests"
           "$RUNNER_TEMP/state-tests" "$RUNNER_TEMP/state.json"
 
+      - name: Test Personal Tools workspace
+        run: |
+          swiftc -O MiniBrowserCC/Diagnostics.swift MiniBrowserCC/Models.swift MiniBrowserCC/PersonalToolsWorkspace.swift Tests/PersonalToolsRegression.swift -o "$RUNNER_TEMP/personal-tools-tests"
+          "$RUNNER_TEMP/personal-tools-tests"
+          node Tests/PersonalToolsRoutingRegression.js
+
       - name: Test diagnostics bounds and WebView scripts
         run: |
           swiftc -O MiniBrowserCC/Diagnostics.swift Tests/DiagnosticsRegression.swift -o "$RUNNER_TEMP/diagnostics-tests"

@@ -342,7 +342,7 @@ struct ContentView: View {
                                 focusSearch: $focusHomeSearch,
                                 onNavigate: navigateActiveTab,
                                 onOpenBasecore: { showBasecore = true },
-                                onOpenPersonalTools: openPersonalTools
+                                onOpenPersonalTools: { openPersonalTools(fromHome: true) }
                             )
                             .transition(homeMotion == nil ? .identity : .move(edge: .bottom))
                         }
@@ -632,7 +632,7 @@ struct ContentView: View {
                 webController.go(to: entry.item)
             }
         }
-        .background { PersonalToolsNotice(presentation: personalTools) }
+        .background { PersonalToolsSheetHost(presentation: personalTools) }
         .sheet(isPresented: Binding(
             get: { shareFileURL != nil },
             set: { if !$0 { shareFileURL = nil } }
@@ -864,10 +864,27 @@ struct ContentView: View {
         }
     }
 
-    private func openPersonalTools() {
-        guard settingsFeedbackID == nil, tabsFeedbackID == nil else { return }
-        Diagnostics.shared.usage(.personalToolsOpen, surface: .toolbar)
-        personalTools.show()
+    private func openPersonalTools(fromHome: Bool) {
+        guard settingsFeedbackID == nil, tabsFeedbackID == nil, !personalTools.isPresented else { return }
+        let source = fromHome ? nil : currentPersonalToolsSource()
+        Diagnostics.shared.usage(.personalToolsOpen, surface: fromHome ? .home : .toolbar)
+        personalTools.open(source: source)
+    }
+
+    private func currentPersonalToolsSource() -> PersonalToolsWorkspace.Source? {
+        guard !activeTabIsHome, let tab = store.presentedTab else { return nil }
+        let view = webPool.mountedWebView(for: tab.id)
+        let presentedView = view.flatMap { webController.presents($0, tabID: tab.id) ? $0 : nil }
+        let liveURL = presentedView?.url
+        var documentEpoch: UUID?
+        if let view = presentedView, !view.isLoading, view.backForwardList.currentItem != nil,
+           let scheme = liveURL?.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+            documentEpoch = webPool.navigationEpoch(for: tab.id)
+        }
+        let location = liveURL?.absoluteString
+        return store.personalToolsSource(tabID: tab.id,
+                                         livePageURL: location == "about:blank" ? nil : location,
+                                         documentEpoch: documentEpoch)
     }
 
     private func openSettings() {
@@ -1136,7 +1153,7 @@ struct ContentView: View {
                 label: "Cài đặt",
                 onTap: openSettings,
                 longPressLabel: "Công cụ cá nhân",
-                onLongPress: openPersonalTools
+                onLongPress: { openPersonalTools(fromHome: false) }
             ) {
                 Image(systemName: "ellipsis.circle")
                     .font(.system(size: 18))
@@ -1158,30 +1175,6 @@ private struct ToolbarURLContextMenu<MenuItems: View>: ViewModifier {
 
     func body(content: Content) -> some View {
         content.contextMenu { menuItems() }
-    }
-}
-
-// Only the alert host observes this local presentation state.
-private final class PersonalToolsPresentation: ObservableObject {
-    @Published var isPresented = false
-
-    func show() {
-        if !isPresented { isPresented = true }
-    }
-}
-
-private struct PersonalToolsNotice: View {
-    @ObservedObject var presentation: PersonalToolsPresentation
-
-    var body: some View {
-        Color.clear
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-            .alert("Công cụ cá nhân", isPresented: $presentation.isPresented) {
-                Button("Xong", role: .cancel) {}
-            } message: {
-                Text("Chưa có công cụ mới trong phiên bản này.")
-            }
     }
 }
 
