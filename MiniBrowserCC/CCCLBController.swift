@@ -76,7 +76,11 @@ final class CCCLBController: ObservableObject {
         guard visible, !sourceReleased, lifecycle.ticket == nil, UIApplication.shared.applicationState == .active else { return }
         guard Self.owner == nil else { phase = .stopped(.busy); return }
         guard !isPiPActive() else { phase = .stopped(.pip); return }
-        guard let ticket = lifecycle.start(workspace: workspace.id) else { return }
+        guard store.acquireCCCLBDataLease() else { phase = .stopped(.busy); return }
+        guard let ticket = lifecycle.start(workspace: workspace.id) else {
+            store.releaseCCCLBDataLease()
+            return
+        }
         Self.owner = self
         preview = nil
         progress = 0
@@ -264,6 +268,7 @@ final class CCCLBController: ObservableObject {
             self.totalTiming = nil
             self.worker = nil
             if self.lifecycle.phase != .previewReady { self.vaultIntent = nil }
+            self.store.releaseCCCLBDataLease()
             Self.owner = nil
             if self.visible, UIApplication.shared.applicationState != .background {
                 self.preview = self.lifecycle.phase == .previewReady ? preview : nil

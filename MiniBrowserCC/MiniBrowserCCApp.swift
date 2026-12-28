@@ -6,16 +6,37 @@ struct MiniBrowserCCApp: App {
     @StateObject private var store = BrowserStore()
     @Environment(\.scenePhase) private var scenePhase
     @State private var confirmRestore = false
+    @State private var showDataManagement = false
     @State private var diagnostics = DiagnosticsRuntime()
 
     var body: some Scene {
         WindowGroup {
             Group {
-                if store.recoveryRequired {
+                if store.dataActivating {
+                    ProgressView("Đang kiểm tra dữ liệu khôi phục…")
+                } else if store.dataRestartRequired {
+                    Text(DataManagementError.restart.localizedDescription)
+                        .multilineTextAlignment(.center)
+                        .padding()
+                } else if store.recoveryRequired {
                     VStack(spacing: 16) {
                         Text("Không thể mở dữ liệu MiniCC").font(.headline)
-                        Text("Đã tạm dừng ghi dữ liệu. Hãy thử đọc lại trước khi khôi phục.")
+                        if store.pendingDataActivation {
+                            Text("Không thể xác minh bộ dữ liệu đã khôi phục. MiniCC giữ riêng bộ dữ liệu trước đó.")
+                        } else {
+                            Text("Đã tạm dừng ghi dữ liệu. Hãy thử đọc lại trước khi khôi phục.")
+                        }
                         Button("Thử đọc lại") { store.retryLoad() }
+                        Button("Mở quản lý dữ liệu") { showDataManagement = true }
+                            .sheet(isPresented: $showDataManagement) {
+                                NavigationStack {
+                                    if store.dataRestartRequired {
+                                        Text(DataManagementError.restart.localizedDescription).padding()
+                                    } else {
+                                        DataManagementView(store: store)
+                                    }
+                                }
+                            }
                         if let count = store.backupTabCount {
                             Button("Khôi phục bản dự phòng (\(count) tab)") { confirmRestore = true }
                                 .confirmationDialog("Khôi phục dữ liệu cũ?", isPresented: $confirmRestore, titleVisibility: .visible) {

@@ -162,6 +162,10 @@ struct VaultStorage {
         }
     }
 
+    func containerBytes(_ id: UUID) throws -> Data {
+        try inRoot { fd in try read(filename(id, .asset), limit: VaultContainer.maxSize, in: fd) }
+    }
+
     func image(_ asset: VaultAsset) throws -> Data {
         try inRoot { fd in
             let bytes = try read(filename(asset.id, .asset), limit: VaultContainer.maxSize, in: fd)

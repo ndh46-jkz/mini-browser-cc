@@ -47,6 +47,9 @@ for ref in refs or ['WORKTREE']:
             for file in ['VaultStorage'] + ([] if linux else ['CCCLBImage']):
                 (root/(file + '.swift')).write_text(source(file))
                 cmd.append(str(root/(file + '.swift')))
+        if 'struct DataGenerations' in model or 'let dataGenerations:' in model:
+            (root/'DataBackup.swift').write_text(source('DataBackup'))
+            cmd.append(str(root/'DataBackup.swift'))
         if linux:
             cmd.extend([str(here/'Linux.swift'), '-lcrypto'])
         if 'func editOrganizer(' not in model:
