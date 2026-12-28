@@ -8,6 +8,8 @@ struct PersonalToolsWorkspace: Identifiable {
         let webPageEpoch: UUID
         let exactLocationRevision: UUID?
         let webLocationRevision: UUID?
+        let selectionRevision: UUID?
+        let directMediaType: String?
     }
 
     struct Source: Equatable {
@@ -63,7 +65,8 @@ final class PersonalToolsPresentation: ObservableObject {
 
 extension BrowserStore {
     func personalToolsSource(tabID: TabID, livePageURL: String?,
-                             documentEpoch: UUID?, webLocationRevision: UUID? = nil) -> PersonalToolsWorkspace.Source? {
+                             documentEpoch: UUID?, webLocationRevision: UUID? = nil,
+                             selectionRevision: UUID? = nil, directMediaType: String? = nil) -> PersonalToolsWorkspace.Source? {
         guard presentedTabID == tabID, !pendingDeletedIDs.contains(tabID),
               let tab = presentedTab, !tab.isHome else { return nil }
         let pageURL = livePageURL.map(ExactResourceURL.init) ?? tab.exactResourceURL
@@ -71,7 +74,8 @@ extension BrowserStore {
             // A mismatch means the session projection has yet to catch up with WebKit.
             guard livePageURL != nil, pageURL == tab.exactResourceURL else { return nil }
             return .init(webPageEpoch: epoch, exactLocationRevision: exactLocationRevision(for: tabID),
-                         webLocationRevision: webLocationRevision)
+                         webLocationRevision: webLocationRevision, selectionRevision: selectionRevision,
+                         directMediaType: directMediaType)
         }
         return .init(tabID: tabID, pageURL: pageURL, document: document)
     }

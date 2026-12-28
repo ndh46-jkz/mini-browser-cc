@@ -3,6 +3,8 @@ import SwiftUI
 
 struct MediaListSheet: View {
     let urls: [String]
+    let isSearching: Bool
+    var onRefresh: () -> Void
     var onCopy: (String) -> Void
     var onBlockPattern: (String) -> Void
     var onOpenBasecore: () -> Void
@@ -15,7 +17,9 @@ struct MediaListSheet: View {
     var body: some View {
         NavigationView {
             List {
-                if urls.isEmpty {
+                if isSearching {
+                    ProgressView("Đang dò video…")
+                } else if urls.isEmpty {
                     Text("Chưa bắt được URL stream nào trên trang hiện tại.")
                         .font(.footnote)
                         .foregroundColor(.secondary)
@@ -44,16 +48,18 @@ struct MediaListSheet: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.borderless)
-                            Button(role: .destructive) {
-                                Diagnostics.shared.usage(.mediaBlockPattern, surface: .mediaSheet)
-                                onBlockPattern(urlString)
-                            } label: {
-                                Image(systemName: "hand.raised.slash")
-                                    .font(.subheadline)
-                                    .frame(width: 30, height: 30)
-                                    .contentShape(Rectangle())
+                            if !MediaDiscovery.isTemporary(urlString) {
+                                Button(role: .destructive) {
+                                    Diagnostics.shared.usage(.mediaBlockPattern, surface: .mediaSheet)
+                                    onBlockPattern(urlString)
+                                } label: {
+                                    Image(systemName: "hand.raised.slash")
+                                        .font(.subheadline)
+                                        .frame(width: 30, height: 30)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.borderless)
                             }
-                            .buttonStyle(.borderless)
                         }
                         .padding(.vertical, 3)
                     }
@@ -78,7 +84,9 @@ struct MediaListSheet: View {
                         }
                     }
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button(action: onRefresh) { Image(systemName: "arrow.clockwise") }
+                        .accessibilityLabel("Dò lại video").disabled(isSearching)
                     Button("Đóng") { dismiss() }
                 }
             }

@@ -5,25 +5,31 @@ import WebKit
 
 struct CCCLBPreview {
     let jobID: UUID
-    let sourcePage: ExactResourceURL
+    let sourcePage: ExactResourceURL?
     let preset: CCCLBPreset
     let report: CCCLBReport
     let jpeg: Data
     let image: UIImage
-    let capture: VaultCapture
+    private let created = Date()
+    private let width: Int
+    private let height: Int
 
     init?(input: CCCLBInput, report: CCCLBReport, base64: String) {
         guard report.isUsable(for: input.preset), let decoded = CCCLBImage.decode(base64) else { return nil }
         self.jobID = input.ticket.job
-        self.sourcePage = input.sourcePage
+        self.sourcePage = input.allowsSavingPage ? input.sourcePage : nil
         self.preset = input.preset
         self.report = report
         self.jpeg = decoded.jpeg
         self.image = UIImage(cgImage: decoded.frame)
-        self.capture = VaultCapture(id: input.ticket.job, source: input.sourcePage, created: Date(),
-                                    preset: input.preset.rawValue, validFrames: report.frames.filter { $0.status == .valid }.count,
-                                    width: decoded.frame.width, height: decoded.frame.height, bytes: decoded.jpeg.count,
-                                    checksum: Data(SHA256.hash(data: decoded.jpeg)))
+        self.width = decoded.frame.width
+        self.height = decoded.frame.height
+    }
+
+    func makeCapture(source: ExactResourceURL) -> VaultCapture {
+        VaultCapture(id: jobID, source: source, created: created, preset: preset.rawValue,
+                     validFrames: report.frames.filter { $0.status == .valid }.count,
+                     width: width, height: height, bytes: jpeg.count, checksum: Data(SHA256.hash(data: jpeg)))
     }
 }
 
@@ -49,16 +55,19 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
     private var webView: WKWebView?
     private var boot: WKNavigation?
     private var loaded = false
+    private var bootDeadline: DispatchWorkItem?
     private var event: ((CCCLBWorker, Event) -> Void)?
     private var cleanupDeadline: DispatchWorkItem?
     private var onCleaned: (() -> Void)?
     private let url: String
+    private let kind: String
     private let preset: CCCLBPreset
     private let deadline: TimeInterval
 
-    init(id: UUID, url: String, preset: CCCLBPreset, deadline: TimeInterval, event: @escaping (CCCLBWorker, Event) -> Void) {
+    init(id: UUID, url: String, kind: String, preset: CCCLBPreset, deadline: TimeInterval, event: @escaping (CCCLBWorker, Event) -> Void) {
         self.id = id
         self.url = url
+        self.kind = kind
         self.preset = preset
         self.deadline = deadline
         self.event = event
@@ -94,7 +103,10 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         container.addSubview(view)
         boot = view.loadHTMLString(Self.html, baseURL: nil)
-        if boot == nil { send(.failure(.worker)) }
+        guard boot != nil else { send(.failure(.worker)); return }
+        let cutoff = DispatchWorkItem { [weak self] in self?.send(.failure(.timeout)) }
+        bootDeadline = cutoff
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(8), execute: cutoff)
     }
 
     func webView(_ view: WKWebView, decidePolicyFor action: WKNavigationAction,
@@ -114,11 +126,13 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         guard view === webView, navigation === boot, !loaded, event != nil else { return }
         loaded = true
         boot = nil
+        bootDeadline?.cancel()
+        bootDeadline = nil
         let remaining = deadline - ProcessInfo.processInfo.systemUptime
         guard remaining > 2 else { send(.failure(.timeout)); return }
         send(.initialized)
-        view.callAsyncJavaScript("void window.ccclbCapture.start(url, count, budgetMs); return true;",
-                                 arguments: ["url": url, "count": preset.rawValue,
+        view.callAsyncJavaScript("void window.ccclbCapture.start(url, kind, count, budgetMs); return true;",
+                                 arguments: ["url": url, "kind": kind, "count": preset.rawValue,
                                              "budgetMs": Int(remaining * 1000)],
                                  in: nil, in: Self.world,
                                  completionHandler: { [weak self, weak view] (result: Result<Any, Error>) in
@@ -162,7 +176,12 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
             send(.result(decoded, jpeg))
         case "failure":
             switch body["code"] as? String {
-            case "access": send(.failure(.access))
+            case "canvasAccess": send(.failure(.canvasAccess))
+            case "protectedMedia": send(.failure(.protectedMedia))
+            case "unsupportedMedia": send(.failure(.unsupportedPlayer))
+            case "notSeekable": send(.failure(.notSeekable))
+            case "mediaLoad": send(.failure(.mediaLoad))
+            case "mediaDecode": send(.failure(.mediaDecode))
             case "noFrames": send(.failure(.noFrames))
             case "invalidResult": send(.failure(.invalidResult))
             case "loadTimeout", "timeout": send(.failure(.timeout))
@@ -177,6 +196,8 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
     func stop(completion: @escaping () -> Void) {
         guard event != nil else { return }
         event = nil
+        bootDeadline?.cancel()
+        bootDeadline = nil
         onCleaned = completion
         guard let webView else { detach(); return }
         let controller = webView.configuration.userContentController

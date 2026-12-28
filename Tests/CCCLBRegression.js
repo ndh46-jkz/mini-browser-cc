@@ -20,55 +20,166 @@ for (const name of ['CCCLBController', 'CCCLBSource', 'CCCLBWorkspaceView']) {
 assert.match(swift('TabWebCoordinator'), /finishedPageEpoch == pageEpoch\.value/);
 assert.match(swift('TabWebCoordinator'), /committedNavigation === navigation/);
 assert.match(swift('CCCLBController'), /source\.releaseAuthority\(\)/);
+assert.match(swift('CCCLBController'), /source\.discardDiscovery\(ticket: ticket\)/);
+assert.match(swift('CCCLBController'), /store\.saveVault\(vaultIntent, capture: preview\.makeCapture/);
+assert.match(swift('CCCLBController'), /input\.allowsSavingPage/);
+assert.match(swift('CCCLBSource'), /allowsSavingPage: !isMediaPage/);
+assert.match(swift('TabWebCoordinator'), /responseLocation\(url\) == response\.url/);
+assert.match(swift('TabWebCoordinator'), /guard finished \|\| directMediaType\(in: view\) != nil/);
+assert.doesNotMatch(swift('ContentView'), /pendingMediaURLs\.append/);
+assert.match(swift('CCCLBWorkspaceView'), /didReceiveMemoryWarningNotification[\s\S]*cancel\(\.memory\)/);
+assert.match(swift('CCCLBWorkspaceView'), /didEnterBackgroundNotification[\s\S]*cancel\(\.background\)/);
+assert.match(swift('CCCLBSource'), /mountedView\(source\.tabID\) === view/);
+assert.match(swift('CCCLBSource'), /validatedSource\(for: self\.workspace\.id, against: self\.currentSource\(\)\) == source/);
+assert.match(swift('WebController'), /MediaDiscovery\.read\(in: webView, mode: detailed \? "links" : "summary"/);
+assert.match(swift('CCCLBSource'), /MediaDiscovery\.read\(in: view, mode: selection == -1 \? "capture" : "confirm"/);
 
-const discovery = new Function('token', 'selection', read('CCCLBDiscovery'));
-const href = 'https://source.example/Page?v=%2f&z=1#Exact';
-const mp4 = { currentSrc: 'https://media.example/first.mp4', duration: 3600, videoWidth: 640, videoHeight: 360 };
-const hls = { currentSrc: 'https://media.example/second.m3u8', duration: 180 };
-const videos = [mp4, hls, { currentSrc: 'blob:https://source.example/1' },
-    { currentSrc: 'https://media.example/private.mp4?signature=hidden' },
-    { currentSrc: 'https://username:password@media.example/private.mp4' },
-    { currentSrc: 'https://media.example/audio.mp3' }];
-global.window = { navigation: { currentEntry: { key: 'main-entry' } } };
-window.top = window;
-global.location = { href };
-global.history = { length: 1 };
-global.document = {
-    baseURI: href, readyState: 'complete',
-    getElementsByTagName: tag => tag === 'video' ? videos : [{}]
-};
-const rows = discovery('a', -1);
-assert.equal(rows.href, href);
-assert.equal(rows.hasFrames, true);
-assert.deepEqual(rows.rows.map(row => row.kind), ['MP4', 'HLS', '', '', '', '']);
-assert.ok(!JSON.stringify(rows).includes('media.example'));
-assert.equal(discovery('a', 1).url, hls.currentSrc);
-assert.equal(discovery('a', 1), null);
-discovery('b', -1);
-history.length += 2;
-assert.equal(discovery('b', 0), null); // URL A → B → A with new history.
-discovery('c', -1);
-location.href += 'new';
-assert.equal(discovery('c', 0), null); // Completion from A while B is current.
-location.href = href;
-discovery('d', -1);
-videos[0] = { ...mp4 };
-assert.equal(discovery('d', 0), null); // Replaced video, even with identical locator.
-discovery('e', -1);
-videos[0].currentSrc = 'https://media.example/ad.mp4';
-assert.equal(discovery('e', 0), null);
-window.top = {};
-assert.equal(discovery('f', -1), null);
-window.top = window;
-document.readyState = 'loading';
-assert.equal(discovery('f', -1), null);
-document.readyState = 'complete';
-while (videos.length <= 16) videos.push(mp4);
-assert.equal(discovery('f', -1).tooMany, true);
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const discovery = new AsyncFunction('mode', 'directType', 'token', 'selection', 'blockedPatterns', read('CCCLBDiscovery'));
+const ready = 'https://source.example/Page?v=%2f&z=1#Exact';
+const media = 'https://media.example/';
+function video(raw, options = {}) {
+    return { currentSrc: raw, duration: 240, videoWidth: 640, videoHeight: 360,
+        getAttribute: () => null, children: [], ...options };
+}
+function doc(url, { videos = [], frames = [], audio = [], html = [], readyState = 'interactive' } = {}) {
+    return {
+        URL: url, baseURI: url, contentType: 'text/html', readyState,
+        getElementsByTagName: tag => ({ video: videos, iframe: frames, audio })[tag] ?? [],
+        createTreeWalker() { let i = 0; return { nextNode: () => html[i++] }; }
+    };
+}
+const run = (mode, token, selection = -1, directType = '', patterns = []) =>
+    discovery(mode, directType, token, selection, patterns);
+function showDocument(document, resources = []) {
+    global.location = { href: document.URL };
+    global.history = { length: 1 };
+    global.window = { navigation: { currentEntry: { key: 'main-entry' } },
+        performance: { getEntriesByType: () => resources } };
+    window.top = window;
+    global.document = document;
+}
+async function discoveryFixtures() {
+    const direct = media + 'fixture.mp4?sig=a%2Bb&expires=1#t=0';
+    showDocument(doc(direct, { readyState: 'loading' }));
+    let result = await run('capture', 'direct');
+    assert.equal(result.rows[0].evidence, 'direct');
+    assert.equal((await run('confirm', 'direct', 0)).url, direct);
+    assert.equal(await run('confirm', 'direct', 0), null);
+    assert.equal((await run('summary', 'count')).count, 0); // no URL crosses WebKit on routine navigation.
+    const extensionless = media + 'signed?token=short-lived';
+    showDocument(doc(extensionless, { readyState: 'loading', videos: [video(extensionless)] }));
+    result = await run('capture', 'mime', -1, 'video/mp4');
+    assert.equal(result.rows[0].kind, 'MP4');
+    assert.equal((await run('confirm', 'mime', 0, 'video/mp4')).url, extensionless);
 
+    const hls = media + 'master.m3u8?sig=a%2Bb#valid';
+    const mp4 = media + 'main.mp4';
+    const iframe = media + 'embedded.mp4';
+    const hiddenHLS = media + 'hidden.m3u8?a=1&b=2';
+    const fromHTML = media + 'from-html.mp4?a=1&b=2#t=1';
+    const audioURL = media + 'clip.mp3';
+    const protectedURL = media + 'protected.mp4';
+    const ads = Array.from({ length: 24 }, (_, i) => video(media + 'ad' + i + '.mp4',
+        { duration: 8, videoWidth: 320, videoHeight: 200 }));
+    const main = video(mp4, { duration: 2700, videoWidth: 1920, videoHeight: 1080 });
+    const listed = video('', { children: [{ localName: 'source', type: 'application/x-mpegurl', getAttribute: () => hls }] });
+    const videos = [...ads, listed, main, video(protectedURL, { mediaKeys: {} }),
+        video(media + 'stream.webm'), video('https://u:p@media.example/secret.mp4')];
+    const frame = {
+        getAttribute: key => key === 'src' ? '/frame.html' : null,
+        contentDocument: doc('https://source.example/frame.html', { videos: [video(iframe)] }),
+        contentWindow: { performance: { getEntriesByType: () => [] } }
+    };
+    // Exercise ranking independently of capacity, then exercise a long page.
+    showDocument(doc(ready, {
+        videos: videos.slice(22), frames: [frame],
+        audio: [video(audioURL)], html: [{ tagName: 'SCRIPT', attributes: [],
+            firstChild: { nodeType: 3, substringData: (start, length) =>
+                JSON.stringify(fromHTML.replace('&', '&amp;')).slice(start, start + length) } }]
+    }), [{ name: hiddenHLS }, { name: protectedURL }]);
+    const links = (await run('links', 'links')).urls;
+    assert.equal(links[0], mp4);
+    for (const url of [mp4, hls, iframe, hiddenHLS, fromHTML, audioURL, protectedURL]) assert.ok(links.includes(url), url);
+    result = await run('capture', 'same');
+    assert.ok(!JSON.stringify(result).includes('media.example'));
+    assert.equal(result.rows[0].evidence, 'currentSrc');
+    const capturable = global.mediaDiscoveryJob.entries.map(entry => entry.url);
+    assert.ok(capturable.every(url => links.includes(url)));
+    for (const url of [audioURL, protectedURL, media + 'stream.webm']) assert.ok(!capturable.includes(url));
+    for (const url of [hls, iframe, hiddenHLS, fromHTML]) {
+        const job = await run('capture', 'source');
+        const row = global.mediaDiscoveryJob.entries.findIndex(entry => entry.url === url);
+        assert.ok(row >= 0 && row < job.rows.length, url);
+        assert.equal((await run('confirm', 'source', row)).url, url);
+    }
+
+    showDocument(doc(ready, { frames: [frame] }));
+    await run('capture', 'iframe-replaced');
+    frame.contentDocument = doc('https://source.example/frame.html', { videos: [video(iframe)] });
+    assert.equal(await run('confirm', 'iframe-replaced', 0), null);
+
+    showDocument(doc(ready, { videos }));
+    result = await run('capture', 'many');
+    assert.ok(result.rows.length > 2 && result.rows.length <= 16);
+    assert.equal((await run('confirm', 'many', 0)).url, mp4);
+    assert.ok(!(await run('links', 'filter', -1, '', ['main.mp4'])).urls.includes(mp4));
+    await run('capture', 'filter');
+    assert.equal(await run('confirm', 'filter', 0, '', ['main.mp4']), null);
+    showDocument(doc(ready, { videos: ads }), [{ name: hiddenHLS }]);
+    result = await run('capture', 'ad-ranking');
+    assert.equal(result.rows[0].evidence, 'timing');
+    assert.equal((await run('confirm', 'ad-ranking', 0)).url, hiddenHLS);
+    showDocument(doc(ready, { videos }));
+    await run('capture', 'changed');
+    history.length += 2;
+    assert.equal(await run('confirm', 'changed', 0), null);
+    await run('capture', 'navigation');
+    window.navigation.currentEntry.key = 'other';
+    assert.equal(await run('confirm', 'navigation', 0), null);
+    await run('capture', 'replaced');
+    videos[videos.indexOf(main)] = { ...main };
+    assert.equal(await run('confirm', 'replaced', 0), null);
+    await run('capture', 'location');
+    location.href += '-changed';
+    assert.equal(await run('confirm', 'location', 0), null);
+    showDocument(doc(ready, { videos: [main] }));
+    await run('capture', 'new-source');
+    main.currentSrc = media + 'different.mp4';
+    assert.equal(await run('confirm', 'new-source', 0), null);
+    await run('capture', 'stale-token');
+    await run('clear', 'other-job');
+    assert.equal((await run('confirm', 'stale-token', 0)).url, main.currentSrc);
+    await run('capture', 'scrub');
+    await run('clear', 'scrub');
+    assert.equal(global.mediaDiscoveryJob, null);
+    assert.equal(await run('confirm', 'scrub', 0), null);
+
+    const late = [ads[0]];
+    showDocument(doc(ready, { videos: late }));
+    const waiting = run('capture', 'late');
+    setTimeout(() => late.push(main), 80);
+    const lateResult = await waiting;
+    assert.equal(lateResult.rows[0].duration, 2700);
+    assert.equal((await run('confirm', 'late', 0)).url, main.currentSrc);
+    for (const mode of ['capture', 'links']) {
+        showDocument(doc(ready, { readyState: 'loading' }));
+        const cancelled = run(mode, 'cancelled');
+        await run('clear', 'cancelled');
+        assert.equal(await cancelled, null);
+    }
+    showDocument(doc(ready, { readyState: 'loading' }));
+    assert.equal((await run('capture', 'pending')).status, 'pending');
+    document.readyState = 'complete';
+    assert.equal((await run('capture', 'unsupported')).status, 'unsupported');
+    assert.equal(global.mediaDiscoveryJob, null);
+    window.top = {};
+    assert.equal(await run('capture', 'frame'), null);
+}
 async function fixture(options = {}) {
     const { kind = 'mp4', count = 12, picture = () => 'valid', deny = false, blockLoad = false,
-        cancelOn, recoverAt, budget = 240_000, badJPEG = false, portrait = false } = options;
+        cancelOn, recoverAt, budget = 240_000, badJPEG = false, portrait = false,
+        native = true, mediaError = 0, encrypted = false, seekableAfter = 0 } = options;
     const duration = 3600, messages = [], cancellations = [], canvasDraws = [];
     const frames = new Map(), timers = new Map(), late = [];
     let clock = 0, counter = 0, video, api, reloads = 0, resolved = false, injectedLate = false;
@@ -78,7 +189,12 @@ async function fixture(options = {}) {
         const player = {
             src: '', readyState: 0, duration, error: null, seeking: false, playing: false,
             buffered: { length: 1, start: () => 0, end: () => duration },
-            seekable: { length: 1 },
+            get seekable() { return { length: clock >= seekableAfter ? 1 : 0 }; },
+            canPlayType(type) {
+                if (kind === 'm3u8') assert.ok(['application/vnd.apple.mpegurl', 'application/x-mpegURL'].includes(type));
+                else assert.equal(type, 'video/mp4');
+                return native ? 'maybe' : '';
+            },
             get videoWidth() { return portrait ? (seek > 1800 ? 540 : 360) : 640; },
             get videoHeight() { return portrait ? (seek > 1800 ? 960 : 640) : 360; },
             get index() { return Math.round((seek / duration * 100 - 5) / 93 * (count - 1)); },
@@ -93,8 +209,14 @@ async function fixture(options = {}) {
             cloneNode() { return makeVideo(); },
             replaceWith(other) { video = other; reloads++; },
             removeAttribute(name) { assert.equal(name, 'src'); this.src = ''; },
-            addEventListener() {},
-            load() { this.readyState = this.src && !blockLoad ? 2 : 0; },
+            addEventListener(name, callback) {
+                if (name === 'encrypted') this.onEncrypted = callback;
+            },
+            load() {
+                this.error = this.src && mediaError ? { code: mediaError } : null;
+                this.readyState = this.src && !blockLoad && !this.error ? 2 : 0;
+                if (this.src && encrypted) this.onEncrypted?.();
+            },
             play() { this.playing = true; return Promise.resolve(); },
             pause() { this.playing = false; },
             advance(ms) { if (this.playing && !this.seeking) position += ms / 1000; },
@@ -159,8 +281,9 @@ async function fixture(options = {}) {
     };
     vm.runInNewContext(read('CCCLBCapture'), world);
     api = world.window.ccclbCapture;
-    const run = api.start(`https://media.example/fixture.${kind}`, count, budget);
-    const duplicate = api.start('https://media.example/other.mp4', count, budget);
+    const run = api.start(`https://media.example/fixture.${kind}?token=short-lived#t=0`,
+        kind === 'm3u8' ? 'HLS' : 'MP4', count, budget);
+    const duplicate = api.start('https://media.example/other.mp4', 'MP4', count, budget);
     assert.equal(await duplicate, false);
     run.then(() => { resolved = true; });
     for (let step = 0; !resolved && step < 10_000; step++) {
@@ -193,8 +316,9 @@ async function fixture(options = {}) {
 }
 
 (async () => {
+    await discoveryFixtures();
     for (const [kind, count] of [['mp4', 12], ['m3u8', 16]]) {
-        const { messages, canvasDraws } = await fixture({ kind, count, portrait: count === 16 });
+        const { messages, canvasDraws } = await fixture({ kind, count, portrait: count === 16, seekableAfter: 350 });
         const { report } = messages.at(-1);
         assert.deepEqual(messages.slice(-2).map(message => message.phase), ['finalize', 'result']);
         assert.equal(report.frames.length, count);
@@ -211,7 +335,12 @@ async function fixture(options = {}) {
     assert.ok(partial.messages.at(-1).report.recoveries > 0);
     assert.ok(partial.injectedLate);
     for (const [args, expected] of [
-        [{ deny: true }, 'access'],
+        [{ deny: true }, 'canvasAccess'],
+        [{ kind: 'm3u8', native: false }, 'unsupportedMedia'],
+        [{ mediaError: 4 }, 'mediaLoad'], // Includes CORS failure before metadata.
+        [{ mediaError: 3 }, 'mediaDecode'],
+        [{ encrypted: true }, 'protectedMedia'],
+        [{ seekableAfter: Infinity }, 'notSeekable'],
         [{ blockLoad: true }, 'loadTimeout'],
         [{ picture: () => 'black' }, 'noFrames'],
         [{ picture: () => 'unconfirmed' }, 'noFrames'],
@@ -226,4 +355,4 @@ async function fixture(options = {}) {
         assert.ok(!messages.some(message => message.phase === 'result' || message.phase === 'failure'));
     }
     console.log('CCCLB discovery, seek/frame quality, partial, deadline and cancellation fixtures PASS');
-})().catch(error => { console.error(error); process.exitCode = 1; });
+})().catch(error => { console.error(error); process.exit(1); });

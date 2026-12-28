@@ -216,7 +216,7 @@ struct ContentView: View {
         }
         if store.addBlockedMediaPattern(candidate) {
             webPool.syncCustomBlockRules(for: store)
-            webController.detectedMediaURLs.removeAll { store.isBlockedMediaURL($0) }
+            webController.hideBlockedMedia { store.isBlockedMediaURL($0) }
             showQuickNotice("Đã chặn mẫu media")
         } else {
             showQuickNotice("Mẫu media đã có trong danh sách chặn")
@@ -226,7 +226,7 @@ struct ContentView: View {
     @ViewBuilder
     private var floatingBottomRightOverlay: some View {
         let showNetPill = store.networkOverlayMode != .off
-        let showMediaBtn = store.showMediaFloatingButton && !activeTabIsHome && !webController.detectedMediaURLs.isEmpty
+        let showMediaBtn = store.showMediaFloatingButton && !activeTabIsHome
         if showNetPill || showMediaBtn {
             VStack(alignment: .trailing, spacing: 6) {
                 if showNetPill {
@@ -239,9 +239,11 @@ struct ContentView: View {
                 if showMediaBtn {
                     Button {
                         Diagnostics.shared.usage(.mediaListOpen, surface: .mediaSheet)
+                        scanGetVideo(detailed: true)
                         showMediaSheet = true
                     } label: {
-                        Label("Media (\(webController.detectedMediaURLs.count))", systemImage: "film.stack")
+                        Label(webController.detectedMediaCount > 0 ? "Media (\(webController.detectedMediaCount))" : "Get Video",
+                              systemImage: "film.stack")
                             .font(.caption.bold())
                             .foregroundStyle(Color(red: 32 / 255, green: 32 / 255, blue: 36 / 255))
                             .padding(.horizontal, 12)
@@ -521,10 +523,10 @@ struct ContentView: View {
         .onChange(of: store.blockedAdDomains) { _ in
             webPool.syncCustomBlockRules(for: store)
         }
-        .onChange(of: store.blockedMediaPatterns) { patterns in
+        .onChange(of: store.blockedMediaPatterns) { _ in
             webPool.syncCustomBlockRules(for: store)
             if store.showMediaFloatingButton && !activeTabIsHome {
-                webController.scanMedia(blockedPatterns: patterns)
+                scanGetVideo(detailed: showMediaSheet)
             }
         }
         .sheet(item: $groupPickerIntent) { intent in
@@ -577,15 +579,20 @@ struct ContentView: View {
         .sheet(isPresented: $showBasecore) {
             BasecoreView(store: store)
         }
-        .sheet(isPresented: $showMediaSheet) {
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            if showMediaSheet { webController.endMediaDiscovery() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            if showMediaSheet { webController.endMediaDiscovery() }
+        }
+        .sheet(isPresented: $showMediaSheet, onDismiss: { webController.endMediaDiscovery() }) {
             MediaListSheet(
                 urls: webController.detectedMediaURLs,
+                isSearching: webController.isDiscoveringMedia,
+                onRefresh: { scanGetVideo(detailed: true) },
                 onCopy: { msg in showQuickNotice(msg) },
                 onBlockPattern: blockMediaPatternFromList,
-                onOpenBasecore: {
-                    store.pendingMediaURLs.append(contentsOf: webController.detectedMediaURLs)
-                    showBasecore = true
-                }
+                onOpenBasecore: { showBasecore = true }
             )
         }
         .sheet(isPresented: authPopupPresented, onDismiss: {
@@ -872,6 +879,13 @@ struct ContentView: View {
         }
     }
 
+    private func scanGetVideo(detailed: Bool) {
+        let directType = store.presentedTabID.flatMap { tabID in
+            webController.webView.flatMap { webPool.directMediaType(for: tabID, in: $0) }
+        }
+        webController.scanMedia(directType: directType, blockedPatterns: store.blockedMediaPatterns, detailed: detailed)
+    }
+
     private func openPersonalTools(fromHome: Bool) {
         guard settingsFeedbackID == nil, tabsFeedbackID == nil, !personalTools.isPresented else { return }
         let stopWatch = fromHome || activeTabIsHome ? nil : store.presentedTabID.flatMap(webPool.watchToolSource(for:))
@@ -886,8 +900,7 @@ struct ContentView: View {
         let presentedView = view.flatMap { webController.presents($0, tabID: tab.id) ? $0 : nil }
         let liveURL = presentedView?.url
         var documentIdentity: (epoch: UUID, location: UUID)?
-        if let view = presentedView, !view.isLoading, view.backForwardList.currentItem != nil,
-           (webController.lastHTTPStatus ?? 200) < 400,
+        if let view = presentedView, (webController.lastHTTPStatus ?? 200) < 400,
            let scheme = liveURL?.scheme?.lowercased(), scheme == "http" || scheme == "https" {
             documentIdentity = webPool.readableToolDocument(for: tab.id, in: view)
         }
@@ -895,7 +908,9 @@ struct ContentView: View {
         return store.personalToolsSource(tabID: tab.id,
                                          livePageURL: location == "about:blank" ? nil : location,
                                          documentEpoch: documentIdentity?.epoch,
-                                         webLocationRevision: documentIdentity?.location)
+                                         webLocationRevision: documentIdentity?.location,
+                                         selectionRevision: webController.selectionEpoch,
+                                         directMediaType: presentedView.flatMap { webPool.directMediaType(for: tab.id, in: $0) })
     }
 
     private func openSettings() {

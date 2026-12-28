@@ -32,7 +32,7 @@ struct CCCLBReport: Decodable {
 
 enum CCCLBStop: Error, Equatable {
     case user, dismissed, background, memory, timeout, terminated
-    case staleSource, unsupported, tooMany, busy, pip, access, noFrames, invalidResult, worker
+    case staleSource, sourcePending, unsupported, busy, pip, canvasAccess, protectedMedia, unsupportedPlayer, notSeekable, mediaLoad, mediaDecode, noFrames, invalidResult, worker
 
     var message: String {
         switch self {
@@ -42,12 +42,17 @@ enum CCCLBStop: Error, Equatable {
         case .memory: return "Tác vụ đã dừng để giải phóng bộ nhớ."
         case .timeout: return "Đã hết thời gian xử lý."
         case .terminated: return "WebKit đã dừng trình lấy khung."
-        case .staleSource: return "Trang nguồn chưa sẵn sàng hoặc đã thay đổi. Mở lại CCCLB từ trang hiện tại."
-        case .unsupported: return "Không có video MP4 hoặc HLS được hỗ trợ trong trang chính. Khung nhúng, blob và link cần phiên đăng nhập có thể cần xử lý bằng Scriptable."
-        case .tooMany: return "Trang có quá nhiều video để xác định nguồn an toàn."
+        case .staleSource: return "Trang hoặc video nguồn đã thay đổi. Mở lại CCCLB từ trang hiện tại."
+        case .sourcePending: return "Trang nguồn chưa sẵn sàng. Chờ trang tải rồi mở lại CCCLB."
+        case .unsupported: return "Chưa tìm được nguồn MP4 hoặc HLS phù hợp để lấy khung."
         case .busy: return "CCCLB đang dọn một tác vụ khác. Hãy thử lại."
         case .pip: return "Đang có PiP. Quay lại trình duyệt để tự kết thúc PiP trước khi chạy CCCLB."
-        case .access: return "Trình lấy khung không đọc được video. Nguồn có thể hết hạn, cần đăng nhập, bị DRM hoặc không cho đọc ảnh qua CORS."
+        case .canvasAccess: return "Đã tải video nhưng WebKit từ chối đọc ảnh từ canvas."
+        case .protectedMedia: return "Video có bảo vệ nội dung."
+        case .unsupportedPlayer: return "WebKit không nhận diện được định dạng video cho trình phát gốc."
+        case .notSeekable: return "Video trực tiếp hoặc chưa có vùng có thể tua để lấy khung."
+        case .mediaLoad: return "Trình lấy khung không tải được video. Link có thể hết hạn, máy chủ từ chối hoặc định dạng không đọc được."
+        case .mediaDecode: return "WebKit không giải mã được video."
         case .noFrames: return "Không lấy được khung hình nào đã xác minh."
         case .invalidResult: return "Ảnh kết quả không hợp lệ hoặc vượt giới hạn."
         case .worker: return "Không thể chạy trình lấy khung."

@@ -77,7 +77,8 @@ final class WebController: ObservableObject {
     private func clearPresentation() {
         navigation.invalidate()
         cancelStallTimer()
-        if !detectedMediaURLs.isEmpty { detectedMediaURLs = [] }
+        endMediaDiscovery()
+        if detectedMediaCount != 0 { detectedMediaCount = 0 }
         if lastHTTPStatus != nil { lastHTTPStatus = nil }
         if lastErrorText != nil { lastErrorText = nil }
         if !redirectChain.isEmpty { redirectChain = [] }
@@ -89,7 +90,13 @@ final class WebController: ObservableObject {
     let progress = LoadProgressState()
     let video = VideoTelemetry()
     @Published private(set) var canGoBack = false
-    @Published var detectedMediaURLs: [String] = []
+    @Published private(set) var detectedMediaCount = 0
+    @Published private(set) var detectedMediaURLs: [String] = []
+    @Published private(set) var isDiscoveringMedia = false
+    private weak var mediaRequestView: WKWebView?
+    private var mediaRequestID: UUID?
+    private var mediaLocationWatch: NSKeyValueObservation?
+    private var mediaDeadline: DispatchWorkItem?
     private(set) var currentMode: AdBlockMode = .light
     @Published private(set) var isLoadingPage: Bool = false
     @Published var isStalledWaitingResponse: Bool = false
@@ -237,39 +244,74 @@ final class WebController: ObservableObject {
         }
     }
 
-    func scanMedia(blockedPatterns: [String] = []) {
-        let js = """
-        (() => {
-            const urls = new Set();
-            document.querySelectorAll('video, audio, source').forEach(el => {
-                const s = el.currentSrc || el.src;
-                if (s && s.startsWith('http')) urls.add(s);
-            });
-            return Array.from(urls);
-        })();
-        """
-        guard let webView, let tabID = activeTabID, presents(webView, tabID: tabID) else { return }
+    func endMediaDiscovery() {
+        mediaDeadline?.cancel()
+        mediaDeadline = nil
+        mediaLocationWatch?.invalidate()
+        mediaLocationWatch = nil
+        if let request = mediaRequestID, let view = mediaRequestView {
+            MediaDiscovery.read(in: view, mode: "clear", token: request.uuidString) { _ in }
+        }
+        mediaRequestID = nil
+        mediaRequestView = nil
+        if isDiscoveringMedia { isDiscoveringMedia = false }
+        if !detectedMediaURLs.isEmpty { detectedMediaURLs = [] }
+    }
+
+    func scanMedia(directType: String? = nil, blockedPatterns: [String] = [], detailed: Bool = false) {
+        guard let webView, let tabID = activeTabID, presents(webView, tabID: tabID),
+              let url = webView.url.map({ ExactResourceURL($0.absoluteString) }) else { return }
         let epoch = selection.value
         let page = navigation.value
-        let url = webView.url
+        let request = UUID()
+        if detailed {
+            endMediaDiscovery()
+            mediaRequestID = request
+            mediaRequestView = webView
+            mediaLocationWatch = webView.observe(\.url, options: [.old, .new]) { [weak self] _, change in
+                guard let self, self.mediaRequestID == request else { return }
+                let previous = (change.oldValue ?? nil)?.absoluteString ?? ""
+                let current = (change.newValue ?? nil)?.absoluteString ?? ""
+                if !previous.utf8.elementsEqual(current.utf8) { self.endMediaDiscovery() }
+            }
+            isDiscoveringMedia = true
+            let cutoff = DispatchWorkItem { [weak self] in
+                guard self?.mediaRequestID == request else { return }
+                self?.endMediaDiscovery()
+            }
+            mediaDeadline = cutoff
+            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(5), execute: cutoff)
+        }
         let timing = Diagnostics.shared.begin()
-        webView.evaluateJavaScript(js) { [weak self, weak webView] result, _ in
-            defer { Diagnostics.shared.end(.mediaScan, timing) }
-            if let list = result as? [String] {
-                let lowerPatterns = blockedPatterns.map { $0.lowercased() }.filter { !$0.isEmpty }
-                let filtered = lowerPatterns.isEmpty ? list : list.filter { url in
-                    let lower = url.lowercased()
-                    return !lowerPatterns.contains { lower.contains($0) }
-                }
-                DispatchQueue.main.async {
-                    guard let self, let webView, self.selection.value == epoch,
-                          self.navigation.value == page, webView.url == url,
-                          self.presents(webView, tabID: tabID) else { return }
-                    if self.detectedMediaURLs != filtered {
-                        self.detectedMediaURLs = filtered
-                    }
+        MediaDiscovery.read(in: webView, mode: detailed ? "links" : "summary", directType: directType,
+                            token: request.uuidString, blockedPatterns: blockedPatterns) { [weak self, weak webView] result in
+            defer {
+                Diagnostics.shared.end(.mediaScan, timing)
+                if detailed, let self, self.mediaRequestID == request {
+                    self.mediaDeadline?.cancel()
+                    self.mediaDeadline = nil
+                    self.isDiscoveringMedia = false
                 }
             }
+            guard let self, let webView, self.selection.value == epoch,
+                  self.navigation.value == page, self.presents(webView, tabID: tabID),
+                  webView.url.map({ ExactResourceURL($0.absoluteString) }) == url,
+                  case .success(let value) = result, let response = value as? [String: Any],
+                  let href = response["href"] as? String, ExactResourceURL(href) == url else { return }
+            if detailed {
+                guard self.mediaRequestID == request, let urls = response["urls"] as? [String], urls.count <= 16 else { return }
+                let filtered = urls.filter { MediaDiscovery.httpURL($0) != nil }
+                self.detectedMediaURLs = filtered
+                self.detectedMediaCount = filtered.count
+            } else if self.mediaRequestID == nil, let count = response["count"] as? Int, (0...16).contains(count),
+                      self.detectedMediaCount != count {
+                self.detectedMediaCount = count
+            }
         }
+    }
+
+    func hideBlockedMedia(_ isBlocked: (String) -> Bool) {
+        detectedMediaURLs.removeAll(where: isBlocked)
+        detectedMediaCount = detectedMediaURLs.count
     }
 }

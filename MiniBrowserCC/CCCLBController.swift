@@ -62,7 +62,7 @@ final class CCCLBController: ObservableObject {
               let vaultIntent, vaultIntent.id == jobID, vaultIntent.source == preview.sourcePage else { return }
         saveState = .saving
         let background = VaultBackgroundActivity()
-        store.saveVault(vaultIntent, capture: preview.capture, jpeg: preview.jpeg) { [weak self] result in
+        store.saveVault(vaultIntent, capture: preview.makeCapture(source: vaultIntent.source), jpeg: preview.jpeg) { [weak self] result in
             background.end()
             guard let self, self.preview?.jobID == jobID else { return }
             switch result {
@@ -135,14 +135,15 @@ final class CCCLBController: ObservableObject {
         guard !isPiPActive() else { finish(ticket, reason: .pip); return }
         let id = UUID()
         guard lifecycle.load(ticket, worker: id) else { return }
-        vaultIntent = store.vaultIntent(job: ticket.job, tab: input.sourceTab, source: input.sourcePage)
+        vaultIntent = input.allowsSavingPage
+            ? store.vaultIntent(job: ticket.job, tab: input.sourceTab, source: input.sourcePage) : nil
         source.releaseAuthority()
         sourceReleased = true
         self.input = input
         candidates = nil
         timeOut(ticket, seconds: 240)
         initializationTiming = Diagnostics.shared.begin(in: totalTiming)
-        worker = CCCLBWorker(id: id, url: input.mediaURL, preset: input.preset, deadline: deadlineTime) { [weak self] worker, result in
+        worker = CCCLBWorker(id: id, url: input.mediaURL, kind: input.kind, preset: input.preset, deadline: deadlineTime) { [weak self] worker, result in
             self?.receive(result, from: worker, ticket: ticket)
         }
         Diagnostics.shared.quantity(.ccclbWorkers, 1, in: totalTiming)
@@ -240,6 +241,7 @@ final class CCCLBController: ObservableObject {
         guard lifecycle.finish(ticket, reason: reason) else { return }
         phase = lifecycle.phase
         confirming = false
+        source.discardDiscovery(ticket: ticket)
         deadline?.cancel()
         deadline = nil
         candidates = nil

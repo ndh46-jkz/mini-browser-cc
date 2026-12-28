@@ -1,63 +1,232 @@
-// Runs on demand in the browser main frame's separate content world.
-if (window !== window.top || document.readyState !== 'complete') return null;
-const videos = document.getElementsByTagName('video');
-const href = location.href;
-const historyLength = history.length;
-const navigationKey = window.navigation?.currentEntry?.key ?? null;
-const maxVideos = 16;
-
-function locator(video) {
-    if (video.srcObject || video.mediaKeys) return null;
-    let raw = video.currentSrc || video.getAttribute('src');
-    let type = '';
-    if (!raw) {
-        const children = video.children;
-        if (children.length > 8) return null;
-        const sources = Array.from(children).filter(node => node.localName === 'source');
-        if (sources.length !== 1) return null;
-        raw = sources[0].getAttribute('src');
-        type = sources[0].type.split(';')[0].trim().toLowerCase();
+// On-demand discovery in the selected WebView's isolated content world.
+const root = globalThis;
+function clear(snapshot) {
+    if (!snapshot || snapshot !== root[snapshot.slot]) return;
+    clearTimeout(snapshot.expiry);
+    snapshot.cancelWait?.();
+    snapshot.entries = [];
+    root[snapshot.slot] = null;
+}
+if (mode === 'clear') {
+    for (const job of [root.mediaDiscoveryJob, root.mediaLinkJob]) {
+        if (job?.token === token) clear(job);
     }
-    if (!raw) return null;
+    return true;
+}
+if (window !== window.top) return null;
+const stamp = () => [location.href, history.length, window.navigation?.currentEntry?.key ?? null];
+const identity = stamp();
+const current = () => stamp().every((value, index) => value === identity[index]);
+const href = identity[0];
+const maxRows = 16;
+const maxCandidates = 32;
+
+function media(raw, base, type = '', attached = false) {
+    if (!raw || raw.length > 4096) return null;
     try {
-        const url = new URL(raw, document.baseURI);
-        if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password ||
-            url.href.includes('?') || url.href.includes('#') || url.href.length > 4096) return null;
+        const url = new URL(raw, base);
+        if (!['https:', 'http:'].includes(url.protocol) || !url.hostname ||
+            url.username || url.password || url.href.length > 4096) return null;
         const path = url.pathname.toLowerCase();
-        if (/\.m3u8(?:\/|$)/.test(path) || ['application/vnd.apple.mpegurl', 'application/x-mpegurl'].includes(type))
-            return { url: url.href, kind: 'HLS' };
-        if (/\.mp4(?:\/|$)/.test(path) || type === 'video/mp4') return { url: url.href, kind: 'MP4' };
-    } catch {}
-    return null;
+        const mime = type.split(';')[0].trim().toLowerCase();
+        const kind = /\.m3u8(?:\/|$)/.test(path) || ['application/vnd.apple.mpegurl', 'application/x-mpegurl',
+            'audio/mpegurl', 'audio/x-mpegurl'].includes(mime) ? 'HLS' :
+            /\.mp4(?:\/|$)/.test(path) || mime === 'video/mp4' ? 'MP4' :
+            attached || /\.(?:webm|m4v|mov|mp3|m4a|ogg|wav|mpd)$/.test(path) ? 'other' : '';
+        return kind ? { url: url.href, kind } : null;
+    } catch { return null; }
 }
 
-if (selection === -1) {
-    globalThis.ccclbSnapshot = null;
-    if (videos.length > maxVideos) return { href, tooMany: true };
-    const entries = Array.from(videos, (video, index) => {
-        const media = locator(video);
-        return {
-            element: new WeakRef(video),
-            media,
-            row: {
-                index, kind: media?.kind || '',
-                duration: Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0,
-                width: video.videoWidth, height: video.videoHeight
+function inspect(shallow, match) {
+    const found = new Map();
+    const restricted = new Set();
+    let inspectedDocs = 0;
+    const patterns = blockedPatterns.map(pattern => pattern.toLowerCase()).filter(Boolean);
+    const visit = (doc, win, depth, chain) => {
+        if (++inspectedDocs > 6) return;
+        const base = doc.baseURI;
+        const path = doc.URL;
+        function add(raw, evidence, trust, node, type = '', attached = false, blocked = false, sourceNode = null) {
+            if (match && evidence !== match.evidence) return;
+            const value = media(raw, base, type, attached);
+            if (!value || (shallow && /[?#]/.test(value.url))) return;
+            if (patterns.length) {
+                const lowerURL = value.url.toLowerCase();
+                if (patterns.some(pattern => lowerURL.includes(pattern))) return;
             }
-        };
-    });
-    globalThis.ccclbSnapshot = { token, href, historyLength, navigationKey, entries };
-    return { href, rows: entries.map(entry => entry.row), hasFrames: document.getElementsByTagName('iframe').length > 0 };
+            const duration = Number.isFinite(node?.duration) && node.duration > 0 ? node.duration : 0;
+            const width = Math.min(16384, node?.videoWidth || 0), height = Math.min(16384, node?.videoHeight || 0);
+            const live = node?.duration === Infinity;
+            const capture = value.kind !== 'other' && !blocked && !live && evidence !== 'audio';
+            const short = duration > 0 && duration < 20;
+            const small = width > 0 && Math.max(width, height) < 400;
+            const score = trust * 10 + Math.min(25, Math.log2(1 + width * height)) +
+                Math.min(25, 5 * Math.log2(1 + duration)) + (value.kind === 'HLS' ? 8 : 0) -
+                (short ? 65 : 0) - (small ? 55 : 0);
+            const strong = evidence === 'direct' || (trust >= 10 && !short && !small);
+            const candidate = { ...value, evidence, capture, strong, score, duration, width, height,
+                node, sourceNode, doc, path, chain };
+            if (match) {
+                if (value.url === match.url && value.kind === match.kind && capture &&
+                    node === match.node?.deref() && sourceNode === (match.sourceNode?.deref() ?? null) &&
+                    doc === match.doc.deref() && path === match.path && chain.length === match.chain.length &&
+                    chain.every((frame, index) => frame === match.chain[index].deref())) found.set(value.url, candidate);
+                return;
+            }
+            const previous = found.get(value.url);
+            if (previous) {
+                const knownKind = value.kind !== 'other';
+                const previouslyKnown = previous.kind !== 'other';
+                if ((previouslyKnown && !knownKind) || (knownKind === previouslyKnown && score <= previous.score)) return;
+            }
+            if (!previous && found.size === maxCandidates) {
+                let worst;
+                for (const item of found.values()) if (!worst || item.score < worst.score) worst = item;
+                if (score <= worst.score) return;
+                found.delete(worst.url);
+            }
+            found.set(value.url, candidate);
+        }
+
+        // WebKit may present a direct media document before exposing its generated video.
+        if (!depth) add(href, 'direct', 11, undefined, directType || doc.contentType);
+        const elements = doc.getElementsByTagName('video');
+        const excluded = new Set();
+        for (let i = 0; i < Math.min(elements.length, 64); i++) {
+            const video = elements[i];
+            const blocked = !!(video.srcObject || video.mediaKeys || video.duration === Infinity);
+            const block = raw => {
+                if (!blocked) return;
+                const value = media(raw, base, '', true);
+                if (value) {
+                    excluded.add(value.url);
+                    restricted.add(value.url);
+                }
+            };
+            const src = video.getAttribute('src');
+            block(video.currentSrc);
+            block(src);
+            add(video.currentSrc, 'currentSrc', 12, video, '', true, blocked);
+            add(src, 'video', 10, video, '', true, blocked);
+            for (let j = 0; j < Math.min(video.children.length, 12); j++) {
+                const child = video.children[j];
+                if (child.localName !== 'source') continue;
+                const raw = child.getAttribute('src');
+                block(raw);
+                add(raw, 'source', 10, video, child.type, true, blocked, child);
+            }
+        }
+        const audios = doc.getElementsByTagName('audio');
+        for (let i = 0; i < Math.min(audios.length, 16); i++) {
+            const audio = audios[i];
+            add(audio.currentSrc || audio.getAttribute('src'), 'audio', 8, audio, '', true);
+            for (let j = 0; j < Math.min(audio.children.length, 8); j++) {
+                const child = audio.children[j];
+                if (child.localName === 'source') add(child.getAttribute('src'), 'audio', 8, audio, child.type, true, false, child);
+            }
+        }
+        if (shallow) return;
+
+        const frames = doc.getElementsByTagName('iframe');
+        for (let i = 0; depth < 2 && i < Math.min(frames.length, 8) && inspectedDocs < 6; i++) {
+            const frame = frames[i];
+            const child = frame.contentDocument;
+            add(frame.getAttribute('src') || frame.getAttribute('data-src'), 'iframe', 7, frame);
+            if (child && child !== doc) visit(child, frame.contentWindow, depth + 1, [...chain, frame]);
+        }
+        const timing = win?.performance?.getEntriesByType('resource') ?? [];
+        for (let i = timing.length - 1; i >= Math.max(0, timing.length - 128); i--) {
+            const item = timing[i];
+            if (!excluded.has(item.name)) add(item.name, 'timing', 5);
+        }
+
+        // Serialized outerHTML can allocate the entire DOM. Inspect bounded HTML
+        // attributes and inline script text, without executing page code.
+        const walker = doc.createTreeWalker(doc, 1);
+        let node;
+        let budget = 96_000;
+        for (let i = 0; i < 240 && budget > 0 && (node = walker.nextNode()); i++) {
+            if (['VIDEO', 'AUDIO', 'SOURCE', 'IFRAME'].includes(node.tagName)) continue;
+            const scan = raw => {
+                if (!raw || budget <= 0) return;
+                const text = raw.slice(0, Math.min(budget, 16_384)).replace(/\\\//g, '/').replace(/&amp;/gi, '&');
+                budget -= text.length;
+                if (!/\.(?:mp4|m3u8|webm|m4v|mov|mp3|m4a|ogg|wav|mpd)/i.test(text)) return;
+                let count = 0;
+                for (const hit of text.matchAll(/[^\s<>"'`\\]+/g)) {
+                    let raw = hit[0];
+                    if (raw.length > 4096 || !/\.(?:mp4|m3u8|webm|m4v|mov|mp3|m4a|ogg|wav|mpd)/i.test(raw)) continue;
+                    // JSON strings and attributes already have a boundary. Also
+                    // accept an absolute URL in an unquoted assignment or CSS value.
+                    const absolute = raw.search(/https?:\/\//i);
+                    if (absolute > 0 && /^[\w.:=({[,;]+$/.test(raw.slice(0, absolute))) raw = raw.slice(absolute);
+                    const value = media(raw, base) ?? media(raw.replace(/[);,]+$/, ''), base);
+                    if (!value || excluded.has(value.url)) continue;
+                    add(value.url, 'html', 3);
+                    if (++count >= 16) break;
+                }
+            };
+            for (let j = 0; j < Math.min(node.attributes.length, 12); j++) scan(node.attributes[j].value);
+            const textNode = node.firstChild;
+            if (node.tagName === 'SCRIPT' && textNode?.nodeType === 3)
+                scan(textNode.substringData(0, Math.min(budget, 16_384)));
+        }
+    };
+    visit(document, window, 0, []);
+    for (const url of restricted) {
+        const candidate = found.get(url);
+        if (candidate) candidate.capture = false;
+    }
+    return [...found.values()].sort((a, b) => b.score - a.score).slice(0, maxRows);
 }
 
-const snapshot = globalThis.ccclbSnapshot;
-globalThis.ccclbSnapshot = null;
-if (!snapshot || snapshot.token !== token || snapshot.href !== href ||
-    historyLength !== snapshot.historyLength || navigationKey !== snapshot.navigationKey ||
-    videos.length !== snapshot.entries.length) return null;
-const entry = snapshot.entries[selection];
-const video = entry?.element.deref();
-if (!video || video !== videos[selection]) return null;
-const media = locator(video);
-if (!media || media.url !== entry.media?.url || media.kind !== entry.media?.kind) return null;
-return { href, url: media.url, kind: media.kind };
+if (mode === 'confirm') {
+    const snapshot = root.mediaDiscoveryJob;
+    if (!snapshot || snapshot.token !== token) return null;
+    const entry = snapshot.entries[selection];
+    const valid = snapshot.identity.every((value, index) => value === identity[index]);
+    clear(snapshot);
+    if (!valid || !entry || !entry.capture) return null;
+    const [candidate] = inspect(false, entry);
+    return candidate?.capture ? { href, url: candidate.url, kind: candidate.kind } : null;
+}
+if (mode === 'summary') return { href, count: inspect(true).length };
+
+const slot = mode === 'capture' ? 'mediaDiscoveryJob' : 'mediaLinkJob';
+clear(root[slot]);
+const snapshot = { slot, token, identity, entries: [], expiry: null, cancelWait: null };
+root[slot] = snapshot;
+snapshot.expiry = setTimeout(() => clear(snapshot), mode === 'capture' ? 305_000 : 4_000);
+let entries = inspect(false);
+if (!entries.some(entry => entry.capture && entry.strong)) {
+    // Two bounded retries for a late player or playlist. No DOM/network hooks.
+    for (const delay of [350, 1_250]) {
+        await new Promise(resolve => {
+            const timer = setTimeout(resolve, delay);
+            snapshot.cancelWait = () => { clearTimeout(timer); resolve(); };
+        });
+        if (!current() || root[slot] !== snapshot) {
+            clear(snapshot);
+            return null;
+        }
+        entries = inspect(false);
+        if (entries.some(entry => entry.capture && entry.strong)) break;
+    }
+}
+if (mode === 'links') {
+    clear(snapshot);
+    return { href, urls: entries.map(entry => entry.url) };
+}
+const capturable = entries.filter(entry => entry.capture);
+if (!capturable.length) {
+    clear(snapshot);
+    return { href, status: document.readyState === 'loading' ? 'pending' : 'unsupported' };
+}
+snapshot.cancelWait = null;
+snapshot.entries = capturable.map(({ node, sourceNode, doc, chain, ...entry }) => ({
+    ...entry, node: node ? new WeakRef(node) : null, sourceNode: sourceNode ? new WeakRef(sourceNode) : null,
+    doc: new WeakRef(doc), chain: chain.map(frame => new WeakRef(frame))
+}));
+return { href, rows: capturable.map(({ kind, duration, width, height, evidence }, index) => ({
+    index, kind, duration, width, height, evidence
+})) };

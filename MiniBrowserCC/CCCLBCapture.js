@@ -38,18 +38,27 @@
         return true;
     }
 
+    const playerFailures = new Set(['protectedMedia', 'unsupportedMedia', 'mediaLoad', 'mediaDecode', 'notSeekable']);
+
     function check(end) {
         if (state.stop) fail('cancel');
-        if (protectedMedia || video.error || video.mediaKeys) fail('access');
+        if (protectedMedia || video.mediaKeys) fail('protectedMedia');
+        // MEDIA_ERR_SRC_NOT_SUPPORTED can also mean the request failed, e.g.
+        // an expired URL or a CORS-blocked response. WebKit exposes no detail.
+        if (video.error) fail(video.error.code === 3 ? 'mediaDecode' : 'mediaLoad');
         if (now() >= end) fail('deadline');
     }
 
-    async function openPlayer(url, end) {
+    async function openPlayer(url, kind, end) {
         const next = video.cloneNode(false);
         next.removeAttribute('src');
         releaseVideo();
         video.replaceWith(next);
         video = next;
+        const supported = kind === 'HLS'
+            ? video.canPlayType('application/vnd.apple.mpegurl') || video.canPlayType('application/x-mpegURL')
+            : video.canPlayType('video/mp4');
+        if (!supported) fail('unsupportedMedia');
         video.crossOrigin = 'anonymous';
         video.muted = true;
         video.disablePictureInPicture = true;
@@ -63,11 +72,15 @@
         video.load();
         video.play().catch(() => {});
         try {
-            while (video.readyState < 2 || !video.videoWidth) {
+            while (true) {
+                const hasVideo = video.readyState >= 2 && video.videoWidth > 0;
+                const seekable = Number.isFinite(video.duration) && video.duration > 0 && video.seekable.length > 0;
+                if (now() >= end && hasVideo && !seekable && !video.error && !protectedMedia && !state.stop)
+                    fail('notSeekable');
                 check(end);
+                if (hasVideo && seekable) break;
                 await sleep(100);
             }
-            check(end);
         } finally {
             video.pause();
         }
@@ -293,16 +306,15 @@
     }
 
     let started = false;
-    async function start(url, count, budgetMs) {
+    async function start(url, kind, count, budgetMs) {
         if (started || state.stop) return false;
         started = true;
         const began = now();
         const deadline = began + Math.min(240_000, budgetMs) - 2000;
         let stage = 'loading';
         try {
-            await openPlayer(url, Math.min(deadline, began + 15_000));
+            await openPlayer(url, kind, Math.min(deadline, began + 15_000));
             const duration = video.duration;
-            if (!Number.isFinite(duration) || duration <= 0 || !video.seekable.length) fail('access');
             const loaded = now();
             let recoveries = 0, failures = 0, playerReloaded = false;
             const recovered = () => { recoveries++; };
@@ -317,19 +329,19 @@
                     playerReloaded = true;
                     recovered();
                     try {
-                        await openPlayer(url, Math.min(deadline, now() + 15_000));
+                        await openPlayer(url, kind, Math.min(deadline, now() + 15_000));
                     } catch (exception) {
-                        if (exception.message === 'access') throw exception;
+                        if (playerFailures.has(exception.message)) throw exception;
                         break;
                     }
-                    if (Math.abs(video.duration - duration) > 0.5) fail('access');
+                    if (Math.abs(video.duration - duration) > 0.5) fail('mediaLoad');
                     failures = 0;
                 }
                 try {
                     state.shots[i] = await capture(target, Math.min(deadline, now() + 12_000), duration, recovered);
                     failures = 0;
                 } catch (exception) {
-                    if (state.stop || exception.name === 'SecurityError' || exception.message === 'access') throw exception;
+                    if (state.stop || exception.name === 'SecurityError' || playerFailures.has(exception.message)) throw exception;
                     state.shots[i] = { time: target, status: 'missing' };
                     failures++;
                 }
@@ -353,7 +365,8 @@
             emit('result', { jpeg, report: { duration, frames, loadMs: Math.round(loaded - began),
                 captureMs: Math.round(captured - loaded), composeMs: Math.round(now() - captured), recoveries } });
         } catch (exception) {
-            const code = exception.name === 'SecurityError' || exception.message === 'access' ? 'access' :
+            const code = exception.name === 'SecurityError' ? 'canvasAccess' :
+                playerFailures.has(exception.message) ? exception.message :
                 exception.message === 'deadline' ? (stage === 'loading' ? 'loadTimeout' : 'timeout') :
                 exception.message === 'noFrames' ? 'noFrames' :
                 stage === 'compose' ? 'invalidResult' : 'worker';
