@@ -376,6 +376,7 @@ struct CheckedOpenPrompt: Identifiable, Equatable {
     let id = UUID()
     let url: String
     let origin: UUID?
+    var requiresExact = false
 }
 
 enum FeedbackSurfaceID: Equatable {
@@ -1063,6 +1064,19 @@ final class BrowserStore: ObservableObject {
     private var resourceMetadata: [ExactResourceURL: SessionResourceMetadata] = [:]
     private var savedResources: [ExactResourceURL: SavedResource] = [:]
     private var usesCatalogSchema = false
+    private static let vaultSchemaVersion = 5
+    private var usesVaultSchema = false
+    private var vaultReservations: [UUID: VaultReservation] = [:]
+    private var vaultAssets: [UUID: VaultAsset] = [:]
+    private var vaultSnapshotCache: [VaultAsset] = []
+    private var pendingVault: PendingVault?
+    private var vaultBusy = false
+    private let vaultQueue = DispatchQueue(label: "local.minibrowser.cc.vault", qos: .utility)
+    private var vaultStorage: VaultStorage { VaultStorage(documents: documents) }
+
+    private func promotionPending(at url: ExactResourceURL) -> Bool {
+        pendingResourceSaves[url] != nil || pendingVault?.mutation.promotion?.url == url
+    }
     private var pendingResourceSaves: [ExactResourceURL: PendingResourceSave] = [:]
     private var metadataEpochs: [TabID: UUID] = [:]
     private var metadataLeases: [ExactResourceURL: Int] = [:]
@@ -1123,7 +1137,7 @@ final class BrowserStore: ObservableObject {
 
     private func pruneSessionMetadata(at url: ExactResourceURL) {
         guard let record = resourceMetadata[url], record.retainedBy.isEmpty,
-              urlIndex.byExact[url] == nil, metadataLeases[url] == nil, pendingResourceSaves[url] == nil,
+              urlIndex.byExact[url] == nil, metadataLeases[url] == nil, !promotionPending(at: url), !vaultRetainsMetadata(at: url),
               transientSession?.tab.exactResourceURL != url else { return }
         resourceMetadata[url] = nil
     }
@@ -1195,6 +1209,7 @@ final class BrowserStore: ObservableObject {
             return
         }
         let url = intent.url
+        guard pendingVault?.mutation.promotion?.url != url else { complete(.failure(.unavailable)); return }
         guard intent.submitted || (metadataEpochs[intent.source] == intent.epoch &&
                 !pendingDeletedIDs.contains(intent.source) && tab(withID: intent.source)?.exactResourceURL == url) else {
             complete(.failure(.staleIntent))
@@ -1667,6 +1682,7 @@ final class BrowserStore: ObservableObject {
     private var backgroundSaveCompletions: [() -> Void] = []
     private var persistedRevision: UInt64 = 0
     private let beforeSnapshotEncoding: (() -> Void)?
+    private let beforeVaultEncoding: (() throws -> Void)?
     private var isLoadingState = true
     @Published private(set) var recoveryRequired = false
     @Published private(set) var backupTabCount: Int?
@@ -1715,10 +1731,10 @@ final class BrowserStore: ObservableObject {
     }
 
     @discardableResult
-    func interceptCheckedOpen(_ url: String) -> Bool {
+    func interceptCheckedOpen(_ url: String, requiresExact: Bool = false) -> Bool {
         guard checkedEntry(for: url) != nil else { return false }
         guard blockCheckedContent else { return false }
-        checkedOpenPrompt = CheckedOpenPrompt(url: url, origin: presentedTabID)
+        checkedOpenPrompt = CheckedOpenPrompt(url: url, origin: presentedTabID, requiresExact: requiresExact)
         return true
     }
 
@@ -1734,7 +1750,8 @@ final class BrowserStore: ObservableObject {
               scheme == "http" || scheme == "https" else { return false }
         let key = URLNormalizer.normalize(prompt.url)
         if let existing = transientSession {
-            guard existing.initialKey == key else { return false }
+            guard existing.initialKey == key,
+                  !prompt.requiresExact || existing.tab.exactResourceURL == ExactResourceURL(prompt.url) else { return false }
             transientSession?.isPresented = true
         } else {
             transientSession = TransientSession(initialKey: key,
@@ -1823,10 +1840,12 @@ final class BrowserStore: ObservableObject {
     var duplicateTabCount: Int { urlIndex.duplicateCount }
 
     init(documents: URL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0],
-         diagnostics: Diagnostics = .shared, beforeSnapshotEncoding: (() -> Void)? = nil) {
+         diagnostics: Diagnostics = .shared, beforeVaultEncoding: (() throws -> Void)? = nil,
+         beforeSnapshotEncoding: (() -> Void)? = nil) {
         self.diagnostics = diagnostics
         self.documents = documents
         self.beforeSnapshotEncoding = beforeSnapshotEncoding
+        self.beforeVaultEncoding = beforeVaultEncoding
         loadState()
     }
 
@@ -3282,6 +3301,7 @@ final class BrowserStore: ObservableObject {
 
     func clearAllData() {
         guard !isLoadingState, !recoveryRequired else { return }
+        guard !vaultBusy else { clearBackupFailed = true; return }
         if !pendingResourceSaves.isEmpty {
             flushSaveState()
             guard !saveFailed else {
@@ -3362,6 +3382,8 @@ final class BrowserStore: ObservableObject {
         var tabMetadataVersion: Int?
         var sessionResourceMetadata: [SessionResourceMetadata]? = nil
         var savedResources: [SavedResource]? = nil
+        var vaultAssets: [VaultAsset]? = nil
+        var vaultReservations: [VaultReservation]? = nil
         var showTabMetadataIndicators: Bool?
         var trackClosedHistory: Bool?
         var closeTabJumpMode: CloseTabJumpMode?
@@ -3386,21 +3408,25 @@ final class BrowserStore: ObservableObject {
     }
 
     private func snapshot() -> Snapshot {
-        let catalogSchema = usesCatalogSchema || !pendingResourceSaves.isEmpty
+        let vaultSchema = usesVaultSchema || pendingVault != nil
+        let catalogSchema = vaultSchema || usesCatalogSchema || !pendingResourceSaves.isEmpty
+        let reservations = vaultSchema ? vaultSnapshotReservations() : []
+        let retainedURLs = Set(reservations.map(\.source))
         let extendedSession = catalogSchema || resourceMetadata.values.contains { record in
             record.retainedBy.contains { positions[$0] != nil } ||
                 (!record.value.alternateNotes.isEmpty && urlIndex.byExact[record.url] != nil)
         }
         let records: [SessionResourceMetadata] = extendedSession
             ? resourceMetadata.values.compactMap { record in
-                guard pendingResourceSaves[record.url] == nil else { return nil }
+                guard !promotionPending(at: record.url) else { return nil }
                 var record = record
                 record.retainedBy = record.retainedBy.filter { positions[$0] != nil }
-                return !record.retainedBy.isEmpty || urlIndex.byExact[record.url] != nil ? record : nil
+                return !record.retainedBy.isEmpty || urlIndex.byExact[record.url] != nil || retainedURLs.contains(record.url) ? record : nil
             }.sorted { $0.url.rawValue.utf8.lexicographicallyPrecedes($1.url.rawValue.utf8) }
             : []
         let catalog: [SavedResource]? = catalogSchema
-            ? (Array(savedResources.values) + pendingResourceSaves.values.map(\.candidate))
+            ? (Array(savedResources.values) + pendingResourceSaves.values.map(\.candidate)
+                + (pendingVault?.mutation.promotion.map { [$0] } ?? []))
                 .sorted { $0.url.rawValue.utf8.lexicographicallyPrecedes($1.url.rawValue.utf8) }
             : nil
         return Snapshot(
@@ -3414,9 +3440,11 @@ final class BrowserStore: ObservableObject {
             showMediaFloatingButton: showMediaFloatingButton,
             customGroups: nil,
             tagCatalog: tagCatalog,
-            tabMetadataVersion: catalogSchema ? 3 : (extendedSession ? 2 : 1),
+            tabMetadataVersion: vaultSchema ? Self.vaultSchemaVersion : (catalogSchema ? 3 : (extendedSession ? 2 : 1)),
             sessionResourceMetadata: records.isEmpty ? nil : records,
             savedResources: catalog,
+            vaultAssets: vaultSchema ? vaultSnapshotAssets() : nil,
+            vaultReservations: vaultSchema ? reservations : nil,
             showTabMetadataIndicators: showTabMetadataIndicators,
             trackClosedHistory: trackClosedHistory,
             closeTabJumpMode: closeTabJumpMode,
@@ -3461,8 +3489,10 @@ final class BrowserStore: ObservableObject {
             throw StateError.invalid
         }
         if let version = snap.tabMetadataVersion {
-            guard (1...3).contains(version), let catalog = snap.tagCatalog,
-                  (version == 3) == (snap.savedResources != nil),
+            guard ((1...3).contains(version) || version == vaultSchemaVersion), let catalog = snap.tagCatalog,
+                  (version >= 3) == (snap.savedResources != nil),
+                  (version == vaultSchemaVersion) == (snap.vaultAssets != nil),
+                  (version == vaultSchemaVersion) == (snap.vaultReservations != nil),
                   version != 1 || snap.sessionResourceMetadata == nil,
                   version != 2 || snap.sessionResourceMetadata?.isEmpty == false else {
                 throw StateError.unsupportedMetadata
@@ -3485,13 +3515,33 @@ final class BrowserStore: ObservableObject {
                           resourceIDs.insert(resource.id).inserted else { throw StateError.invalid }
                     try validateMembership(resource.metadata.tagIDs)
                 }
+                var reservedIDs: Set<UUID> = []
+                var reservedURLs: Set<ExactResourceURL> = []
+                for reservation in snap.vaultReservations ?? [] {
+                    guard reservedIDs.insert(reservation.id).inserted,
+                          VaultCapture.validSource(reservation.source),
+                          reservation.digest.count == VaultContainer.digestSize else { throw StateError.invalid }
+                    reservedURLs.insert(reservation.source)
+                }
+                if let assets = snap.vaultAssets, !assets.isEmpty {
+                    let urls = Dictionary(uniqueKeysWithValues: (snap.savedResources ?? []).map { ($0.id, $0.url) })
+                    var assetIDs: Set<UUID> = []
+                    var verifiedSources: Set<ResourceID> = []
+                    for asset in assets {
+                        guard asset.capture.hasValidFields, urls[asset.resourceID] == asset.capture.source,
+                              !reservedIDs.contains(asset.id), assetIDs.insert(asset.id).inserted else { throw StateError.invalid }
+                        if verifiedSources.insert(asset.resourceID).inserted, !asset.capture.hasValidSource {
+                            throw StateError.invalid
+                        }
+                    }
+                }
                 let records = snap.sessionResourceMetadata ?? []
                 let tabIDs = records.isEmpty ? [] : Set(snap.tabs.map(\.id))
                 let liveURLs = records.isEmpty ? [] : Set(snap.tabs.map(\.exactResourceURL))
                 for record in records {
                     guard seen.insert(record.url).inserted, !record.value.isEmpty,
                           record.retainedBy.isSubset(of: tabIDs),
-                          !record.retainedBy.isEmpty || liveURLs.contains(record.url) else {
+                          !record.retainedBy.isEmpty || liveURLs.contains(record.url) || reservedURLs.contains(record.url) else {
                         throw StateError.invalid
                     }
                     try validateMembership(record.value.tagIDs)
@@ -3499,7 +3549,7 @@ final class BrowserStore: ObservableObject {
             } else {
                 for tab in snap.tabs { try validateMembership(tab.tagIDs) }
             }
-        } else if snap.tagCatalog != nil || snap.sessionResourceMetadata != nil || snap.savedResources != nil ||
+        } else if snap.tagCatalog != nil || snap.sessionResourceMetadata != nil || snap.savedResources != nil || snap.vaultAssets != nil || snap.vaultReservations != nil ||
                     snap.tabs.contains(where: { $0.hasTags }) {
             throw StateError.unsupportedMetadata
         }
@@ -3739,7 +3789,7 @@ final class BrowserStore: ObservableObject {
         saveTicket += 1
     }
 
-    private func takeSave(_ operation: Diagnostics.Timing?) -> (Snapshot, UInt64)? {
+    private func takeSave(_ operation: Diagnostics.Timing?) -> (Snapshot, UInt64, Bool)? {
         cancelScheduledSave()
         saveDeadline = nil
         urgentSaveDeadline = nil
@@ -3750,13 +3800,18 @@ final class BrowserStore: ObservableObject {
         diagnostics.quantity(.saveSubmittedRevision, submittedRevision, in: operation)
         let metric = diagnostics.begin(in: operation)
         defer { diagnostics.end(.saveSnapshot, metric) }
-        return (snapshot(), dirtyRevision)
+        let vaultAssetCommit: Bool
+        switch pendingVault?.mutation {
+        case .save, .delete: vaultAssetCommit = true
+        case .reserve, nil: vaultAssetCommit = false
+        }
+        return (snapshot(), dirtyRevision, vaultAssetCommit)
     }
 
     private func enqueueSave() {
         guard !saveInFlight else { return }
         let operation = diagnostics.begin(operation: true)
-        guard let (snap, revision) = takeSave(operation) else {
+        guard let (snap, revision, vaultAssetCommit) = takeSave(operation) else {
             completeBackgroundSaves()
             return
         }
@@ -3764,12 +3819,12 @@ final class BrowserStore: ObservableObject {
         let queueWait = diagnostics.begin(in: operation)
         saveQueue.async { [self] in
             diagnostics.end(.saveQueueWait, queueWait)
-            let saved = write(snap, revision: revision, operation: operation)
+            let saved = write(snap, revision: revision, operation: operation, vaultAssetCommit: vaultAssetCommit)
             let durable = persistedRevision
             DispatchQueue.main.async {
                 self.saveInFlight = false
                 self.finishSave(revision, saved: saved, durable: durable)
-                if !self.pendingResourceSaves.isEmpty { self.enqueueSave() }
+                if !self.pendingResourceSaves.isEmpty || self.pendingVault != nil { self.enqueueSave() }
                 if !self.backgroundSaveCompletions.isEmpty {
                     if self.dirtyRevision > revision && self.dirtyRevision > self.acknowledgedRevision {
                         self.enqueueSave()
@@ -3822,9 +3877,9 @@ final class BrowserStore: ObservableObject {
     func flushSaveState() {
         let timing = diagnostics.begin(operation: true)
         defer { diagnostics.end(.saveFlush, timing) }
-        guard let (snap, revision) = takeSave(timing) else { return }
+        guard let (snap, revision, vaultAssetCommit) = takeSave(timing) else { return }
         let (saved, durable) = saveQueue.sync {
-            let saved = write(snap, revision: revision, operation: timing)
+            let saved = write(snap, revision: revision, operation: timing, vaultAssetCommit: vaultAssetCommit)
             return (saved, persistedRevision)
         }
         finishSave(revision, saved: saved, durable: durable)
@@ -3847,7 +3902,7 @@ final class BrowserStore: ObservableObject {
         enqueueSave()
     }
 
-    private static func catalogBackup(from previous: Data) throws -> Data {
+    private static func catalogBackup(from previous: Data, version: Int = 3) throws -> Data {
         var backup = try decode(previous)
         if backup.tabMetadataVersion == 1 {
             let records = legacyResourceMetadata(backup.tabs)
@@ -3858,13 +3913,19 @@ final class BrowserStore: ObservableObject {
             }
             backup.tabs = withoutMetadataProjections(backup.tabs)
         }
-        backup.tabMetadataVersion = 3
-        backup.savedResources = []
+        backup.tabMetadataVersion = version
+        if backup.savedResources == nil { backup.savedResources = [] }
+        if version == vaultSchemaVersion {
+            backup.vaultAssets = []
+            backup.vaultReservations = []
+        }
         try validate(backup)
-        return try JSONEncoder().encode(backup)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try encoder.encode(backup)
     }
 
-    private func write(_ snap: Snapshot, revision: UInt64, operation: Diagnostics.Timing?, rotateBackup: Bool = true) -> Bool {
+    private func write(_ snap: Snapshot, revision: UInt64, operation: Diagnostics.Timing?, rotateBackup: Bool = true, vaultAssetCommit: Bool = false) -> Bool {
         guard revision > persistedRevision else { return true }
         do {
             try Self.validate(snap)
@@ -3875,6 +3936,7 @@ final class BrowserStore: ObservableObject {
             let data: Data
             do {
                 defer { diagnostics.end(.saveEncode, timing) }
+                if vaultAssetCommit { try beforeVaultEncoding?() }
                 data = try encoder.encode(snap)
             }
             let writeTiming = diagnostics.begin(in: operation)
@@ -3886,14 +3948,20 @@ final class BrowserStore: ObservableObject {
                     try archiveBeforeTabMetadata(previous, name: "MiniCC-before-resource-metadata")
                 }
                 let enteringCatalog = snap.tabMetadataVersion == 3 && lastValidMetadataVersion != 3
+                let enteringVault = snap.tabMetadataVersion == Self.vaultSchemaVersion && lastValidMetadataVersion != Self.vaultSchemaVersion
+                if enteringVault, lastValidData == nil { throw StateError.changed }
                 if rotateBackup {
                     if let previous = lastValidData {
-                        if enteringCatalog {
-                            try archiveBeforeTabMetadata(previous, name: "MiniCC-before-sparse-resource-catalog")
-                            // Recovery in the old binary must also reject the normal backup.
-                            // This preimage contains only pre-commit data, even if primary replacement fails.
-                            let protectedBackup = try Self.catalogBackup(from: previous)
-                            try protectedBackup.write(to: backupURL, options: .atomic)
+                        if enteringCatalog || enteringVault {
+                            let archive = enteringVault ? "MiniCC-before-native-vault" : "MiniCC-before-sparse-resource-catalog"
+                            // Seal the ordinary recovery path before replacing the primary.
+                            // On retry the sealed preimage and its archive already exist.
+                            let protectedBackup = try Self.catalogBackup(from: previous, version: enteringVault ? Self.vaultSchemaVersion : 3)
+                            let sealedBackup = enteringVault ? try readIfPresent(backupURL) : nil
+                            if sealedBackup != protectedBackup {
+                                try archiveBeforeTabMetadata(previous, name: archive)
+                                try protectedBackup.write(to: backupURL, options: .atomic)
+                            }
                         } else {
                             try previous.write(to: backupURL, options: .atomic)
                         }
@@ -3922,6 +3990,7 @@ final class BrowserStore: ObservableObject {
         // callback arrives, even if the flush itself fails.
         acknowledgedRevision = max(acknowledgedRevision, durable)
         settleResourceSaves(through: acknowledgedRevision, attempted: revision)
+        settleVault(through: acknowledgedRevision, attempted: revision)
         guard revision == submittedRevision else { return }
         let failed = !saved && acknowledgedRevision < revision
         if saveFailed != failed { saveFailed = failed }
@@ -3985,7 +4054,7 @@ final class BrowserStore: ObservableObject {
                 }
                 apply(loaded)
             } else {
-                guard try readIfPresent(backupURL) == nil, !recoveryRequired else {
+                guard try readIfPresent(backupURL) == nil, !recoveryRequired, !vaultRootPresent() else {
                     throw StateError.invalid
                 }
                 bookmarks = Self.defaultBookmarks
@@ -4011,7 +4080,10 @@ final class BrowserStore: ObservableObject {
             diagnostics.point(.metadataRecoveryRequired, in: timing)
             recoveryRequired = true
             recoveryBackup = try? Data(contentsOf: backupURL)
-            backupTabCount = recoveryBackup.flatMap { try? Self.decode($0).tabs.count }
+            backupTabCount = recoveryBackup.flatMap { data in
+                guard let backup = try? Self.decode(data), !vaultFallbackBlocked(backup) else { return nil }
+                return backup.tabs.count
+            }
         }
     }
 
@@ -4020,8 +4092,8 @@ final class BrowserStore: ObservableObject {
     func restoreBackup() {
         guard recoveryRequired, let backup = recoveryBackup else { return }
         do {
-            _ = try Self.decode(backup)
-            guard try Data(contentsOf: backupURL) == backup else { throw StateError.changed }
+            let snapshot = try Self.decode(backup)
+            guard !vaultFallbackBlocked(snapshot), try Data(contentsOf: backupURL) == backup else { throw StateError.changed }
             let original = try readIfPresent(stateURL)
             if let current = original {
                 if (try? Self.decode(current)) != nil {
@@ -4044,7 +4116,11 @@ final class BrowserStore: ObservableObject {
 
     private func apply(_ snap: Snapshot) {
         tagCatalog = snap.tagCatalog ?? []
-        usesCatalogSchema = snap.tabMetadataVersion == 3
+        usesCatalogSchema = (snap.tabMetadataVersion ?? 0) >= 3
+        usesVaultSchema = snap.tabMetadataVersion == Self.vaultSchemaVersion
+        vaultReservations = Dictionary(uniqueKeysWithValues: (snap.vaultReservations ?? []).map { ($0.id, $0) })
+        vaultSnapshotCache = snap.vaultAssets ?? []
+        vaultAssets = Dictionary(uniqueKeysWithValues: vaultSnapshotCache.map { ($0.id, $0) })
         savedResources = Dictionary(uniqueKeysWithValues: (snap.savedResources ?? []).map { ($0.url, $0) })
         if (snap.tabMetadataVersion ?? 0) >= 2 {
             resourceMetadata = Dictionary(uniqueKeysWithValues: (snap.sessionResourceMetadata ?? []).map { ($0.url, $0) })
@@ -4555,7 +4631,7 @@ extension BrowserStore {
         diagnostics.point(event, in: timing)
         var updated = tabs
         var before: [OrganizerDelta] = []
-        guard resourceChanges.allSatisfy({ pendingResourceSaves[$0.url] == nil }) else {
+        guard resourceChanges.allSatisfy({ !promotionPending(at: $0.url) }) else {
             throw OrganizerError.resourceSavePending
         }
         let invalidates = catalog != tagCatalog || graphChanged || resourceChanges.contains {
@@ -4639,7 +4715,7 @@ extension BrowserStore {
                 catalog.insert(old, at: min(change.index, catalog.count))
             }
         }
-        guard undo.metadata.allSatisfy({ pendingResourceSaves[$0.url] == nil }) else {
+        guard undo.metadata.allSatisfy({ !promotionPending(at: $0.url) }) else {
             throw OrganizerError.resourceSavePending
         }
         guard undo.metadata.allSatisfy({ delta in
@@ -4699,7 +4775,7 @@ extension BrowserStore {
                     }
                     record.value = value
                     let hasOwner = !references.isEmpty || !record.retainedBy.isEmpty ||
-                        metadataLeases[url] != nil || transientSession?.tab.exactResourceURL == url
+                        metadataLeases[url] != nil || vaultRetainsMetadata(at: url) || transientSession?.tab.exactResourceURL == url
                     resourceMetadata[url] = value.isEmpty || !hasOwner ? nil : record
                 }
                 for id in references {
@@ -4942,6 +5018,451 @@ enum OrganizerDragPlanner {
                 return .noOp
             }
             return .valid(targets: session.targets, destination: .detach)
+        }
+    }
+}
+
+extension BrowserStore {
+    /// Produced only at the authorized source boundary. A lease retains the exact
+    /// URL's temporary metadata independently of navigation and tab lifetime.
+    final class VaultIntent {
+        let id: UUID
+        let source: ExactResourceURL
+        fileprivate weak var owner: BrowserStore?
+        fileprivate var completed = false
+        fileprivate var requested = false
+
+        fileprivate init(id: UUID, source: ExactResourceURL, owner: BrowserStore) {
+            self.id = id
+            self.source = source
+            self.owner = owner
+        }
+
+        deinit {
+            let url = source
+            DispatchQueue.main.async { [weak owner] in owner?.releaseTemporaryMetadata(at: url) }
+        }
+    }
+
+    /// A durable retention reference to the session owner, never a copy of its metadata.
+    private struct VaultReservation: Codable, Equatable {
+        let id: UUID
+        let source: ExactResourceURL
+        let digest: Data
+    }
+
+    private enum VaultMutation {
+        case reserve(VaultReservation)
+        case save(VaultAsset, SavedResource?)
+        case delete(UUID)
+
+        var promotion: SavedResource? {
+            if case .save(_, let resource) = self { return resource }
+            return nil
+        }
+    }
+
+    private struct PendingVault {
+        let mutation: VaultMutation
+        let revision: UInt64
+        let completion: (Bool) -> Void
+    }
+
+    struct VaultRow: Identifiable {
+        let asset: VaultAsset
+        let metadata: ResourceMetadata
+        var id: UUID { asset.id }
+    }
+
+    func vaultIntent(job: UUID, tab: TabID, source: ExactResourceURL) -> VaultIntent? {
+        precondition(Thread.isMainThread)
+        guard !isLoadingState, !recoveryRequired, !pendingDeletedIDs.contains(tab),
+              let current = self.tab(withID: tab), !current.isHome, current.exactResourceURL == source else { return nil }
+        retainTemporaryMetadata(at: source)
+        return VaultIntent(id: job, source: source, owner: self)
+    }
+
+    func vaultRows() -> [VaultRow] {
+        let timing = diagnostics.begin(operation: true)
+        defer { diagnostics.end(.vaultList, timing) }
+        let rows = vaultSnapshotCache.sorted { $0.capture.created > $1.capture.created }.compactMap { asset -> VaultRow? in
+            guard let resource = savedResources[asset.capture.source], resource.id == asset.resourceID else { return nil }
+            return VaultRow(asset: asset, metadata: resource.metadata)
+        }
+        diagnostics.quantity(.vaultAssetCount, UInt64(rows.count), in: timing)
+        diagnostics.quantity(.vaultBytes, rows.reduce(UInt64(0)) { $0 + UInt64($1.asset.capture.bytes) }, in: timing)
+        return rows
+    }
+
+    /// Keep browser dedup, adoption and group policies scoped to their existing callers.
+    @discardableResult
+    func openVaultSource(_ source: ExactResourceURL) -> Bool {
+        guard !recoveryRequired, !interceptCheckedOpen(source.rawValue, requiresExact: true) else { return false }
+        if let id = urlIndex.byExact[source]?.first(where: { !pendingDeletedIDs.contains($0) }), selectTab(id) { return true }
+        let tab = BrowserTab(urlString: source.rawValue, title: "Đang tải…")
+        prependTab(tab, activate: true)
+        _ = showSeenToastIfNeeded(for: source.rawValue)
+        return true
+    }
+
+    func readVaultImage(_ asset: VaultAsset) async throws -> Data {
+        let storage = vaultStorage
+        return try await withCheckedThrowingContinuation { continuation in
+            vaultQueue.async {
+                continuation.resume(with: Result { try storage.image(asset) })
+            }
+        }
+    }
+
+    func saveVault(_ intent: VaultIntent, capture: VaultCapture, jpeg: Data,
+                   completion: @escaping (Result<Void, VaultError>) -> Void) {
+        precondition(Thread.isMainThread)
+        diagnostics.count(.vaultSaveRequested)
+        guard intent.owner === self, capture.id == intent.id, capture.source == intent.source,
+              capture.isValid else { completion(.failure(.stale)); return }
+        if intent.completed { completion(.success(())); return }
+        if let existing = vaultAssets[capture.id] {
+            guard existing.capture == capture else { completion(.failure(.stale)); return }
+            intent.completed = true
+            completion(.success(()))
+            return
+        }
+        guard beginVault(completion) else { return }
+        if intent.requested { diagnostics.count(.vaultRetry) }
+        intent.requested = true
+        let storage = vaultStorage
+        let timing = diagnostics.begin(operation: true)
+        diagnostics.point(.vaultStarted, in: timing)
+        let finish = { (result: Result<Void, VaultError>) in
+            if case .success = result { intent.completed = true }
+            self.diagnostics.end(.vaultAcknowledgment, timing)
+            self.finishVault(result, completion: completion)
+        }
+        vaultQueue.async {
+            let stage = self.diagnostics.begin(in: timing)
+            let result = Result { try storage.stage(capture, jpeg: jpeg) }
+            self.diagnostics.end(.vaultStage, stage)
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let digest):
+                    self.reserveVault(VaultReservation(id: capture.id, source: capture.source, digest: digest),
+                                      completion: finish)
+                case .failure(let error): finish(.failure(error as? VaultError ?? .storage))
+                }
+            }
+        }
+    }
+
+    private func reserveVault(_ reservation: VaultReservation, completion: @escaping (Result<Void, VaultError>) -> Void) {
+        if let existing = vaultReservations[reservation.id] {
+            guard existing == reservation else { completion(.failure(.damaged)); return }
+            prepareVault(id: reservation.id, completion: completion)
+            return
+        }
+        commitVault(.reserve(reservation)) { saved in
+            guard saved else { completion(.failure(.catalog)); return }
+            self.prepareVault(id: reservation.id, completion: completion)
+        }
+    }
+
+    func deleteVault(_ asset: VaultAsset, completion: @escaping (Result<Void, VaultError>) -> Void) {
+        precondition(Thread.isMainThread)
+        let existing = vaultAssets[asset.id]
+        guard existing == nil || existing == asset else { completion(.failure(.stale)); return }
+        guard beginVault(completion) else { return }
+        diagnostics.count(.vaultDelete)
+        let storage = vaultStorage
+        vaultQueue.async {
+            let result = Result {
+                if existing != nil { try storage.stageDelete(asset.id) }
+                else { try storage.verifyDelete(asset.id) }
+            }
+            DispatchQueue.main.async {
+                let finish = { (result: Result<Void, VaultError>) in self.finishVault(result, completion: completion) }
+                switch result {
+                case .success: self.commitVaultDelete(asset.id, completion: finish)
+                case .failure(let error) where existing == nil && error as? VaultError == .missing:
+                    finish(.success(()))
+                case .failure(let error): finish(.failure(error as? VaultError ?? .storage))
+                }
+            }
+        }
+    }
+
+    /// Called on opening Vault, and on explicit retry. Only known accepted
+    /// journal entries may resume a commit. Keep ambiguous files on disk.
+    func recoverVault(completion: @escaping (Result<Void, VaultError>) -> Void) {
+        precondition(Thread.isMainThread)
+        guard beginVault(completion) else { return }
+        let storage = vaultStorage
+        let known = Set(vaultAssets.keys)
+        let reserved = Set(vaultReservations.keys)
+        vaultQueue.async {
+            let result = Result { try storage.inventory() }
+            DispatchQueue.main.async {
+                switch result {
+                case .failure(let error): self.finishVault(.failure(error as? VaultError ?? .storage), completion: completion)
+                case .success(let entries):
+                    var journals: [UUID: VaultStorage.Entry] = [:]
+                    var conflicts: Set<UUID> = []
+                    var warning: VaultError?
+                    for (id, entry) in entries {
+                        guard let id, let entry else { warning = .damaged; continue }
+                        switch entry {
+                        case .asset: break
+                        case .save, .delete:
+                            if journals.updateValue(entry, forKey: id) != nil { conflicts.insert(id) }
+                        }
+                    }
+                    if reserved.contains(where: { journals[$0] != .save }) { warning = .missing }
+                    if !conflicts.isEmpty || entries.contains(where: { id, entry in
+                        entry == .asset && id.map { !known.contains($0) && journals[$0] == nil } == true
+                    }) { warning = .damaged }
+                    let pending = journals.filter { !conflicts.contains($0.key) }
+                        .sorted { $0.key.uuidString < $1.key.uuidString }
+                    self.diagnostics.quantity(.vaultPending, UInt64(journals.count))
+                    self.replayVault(pending[...], warning: warning) { result in
+                        self.diagnostics.count(.vaultRecovery)
+                        self.finishVault(result, completion: completion)
+                    }
+                }
+            }
+        }
+    }
+
+    private func replayVault(_ pending: ArraySlice<(key: UUID, value: VaultStorage.Entry)>,
+                             warning: VaultError?, completion: @escaping (Result<Void, VaultError>) -> Void) {
+        guard let (id, entry) = pending.first else {
+            completion(warning.map { .failure($0) } ?? .success(()))
+            return
+        }
+        let next = { (result: Result<Void, VaultError>) in
+            let error: VaultError?
+            if case .failure(let problem) = result { error = problem } else { error = warning }
+            self.replayVault(pending.dropFirst(), warning: error, completion: completion)
+        }
+        switch entry {
+        case .save:
+            prepareVault(id: id, completion: next)
+        case .delete:
+            guard vaultReservations[id] == nil else { next(.failure(.damaged)); return }
+            let storage = vaultStorage
+            vaultQueue.async {
+                let result = Result { try storage.verifyDelete(id) }
+                DispatchQueue.main.async {
+                    switch result {
+                    case .success: self.commitVaultDelete(id, completion: next)
+                    case .failure(let error): next(.failure(error as? VaultError ?? .storage))
+                    }
+                }
+            }
+        case .asset: next(.failure(.damaged))
+        }
+    }
+
+    private func beginVault(_ completion: (Result<Void, VaultError>) -> Void) -> Bool {
+        guard !isLoadingState, !recoveryRequired, !savesSuspended else { completion(.failure(.unavailable)); return false }
+        guard !vaultBusy else { completion(.failure(.busy)); return false }
+        vaultBusy = true
+        return true
+    }
+
+    private func finishVault(_ result: Result<Void, VaultError>, completion: (Result<Void, VaultError>) -> Void) {
+        vaultBusy = false
+        switch result {
+        case .success: diagnostics.count(.vaultCompleted)
+        case .failure: diagnostics.count(.vaultFailed)
+        }
+        completion(result)
+    }
+
+    private func publishVault(_ id: UUID, reservation: VaultReservation?, existing: VaultAsset?) throws -> VaultCapture {
+        let verify = diagnostics.begin()
+        defer { diagnostics.end(.vaultIntegrity, verify) }
+        return try vaultStorage.publish(id, expectedDigest: reservation?.digest) { capture, jpeg in
+            guard reservation.map({ $0.source == capture.source }) ?? (existing?.capture == capture) else {
+                throw VaultError.damaged
+            }
+            #if canImport(ImageIO)
+            guard CCCLBImage.validatedJPEG(jpeg, width: capture.width, height: capture.height) else {
+                throw VaultError.damaged
+            }
+            #endif
+        }
+    }
+
+    private func prepareVault(id: UUID, completion: @escaping (Result<Void, VaultError>) -> Void) {
+        let reservation = vaultReservations[id]
+        let existing = vaultAssets[id]
+        guard reservation != nil || existing != nil else {
+            // Staging alone is not durable acceptance. Keep the payload for diagnosis.
+            completion(.failure(.stale))
+            return
+        }
+        vaultQueue.async {
+            let result = Result { try self.publishVault(id, reservation: reservation, existing: existing) }
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let capture): self.commitVaultSave(capture, completion: completion)
+                case .failure(let error): completion(.failure(error as? VaultError ?? .storage))
+                }
+            }
+        }
+    }
+
+    private func commitVaultSave(_ capture: VaultCapture, completion: @escaping (Result<Void, VaultError>) -> Void) {
+        if let existing = vaultAssets[capture.id] {
+            guard existing.capture == capture else { completion(.failure(.damaged)); return }
+            cleanupVaultSave(capture.id, reportCleanupFailure: true, completion: completion)
+            return
+        }
+        let url = capture.source
+        guard pendingResourceSaves[url] == nil else { completion(.failure(.busy)); return }
+        // The durable reservation keeps the session owner live. Read its current value. Existing
+        // owners can continue changing while the catalog write is in flight.
+        let promotion = savedResources[url] == nil
+            ? SavedResource(id: ResourceID(), url: url, metadata: metadata(for: url) ?? ResourceMetadata()) : nil
+        guard let resource = savedResources[url] ?? promotion else { completion(.failure(.stale)); return }
+        let asset = VaultAsset(resourceID: resource.id, capture: capture)
+        commitVault(.save(asset, promotion)) { saved in
+            guard saved else { completion(.failure(.catalog)); return }
+            self.cleanupVaultSave(asset.id, completion: completion)
+        }
+    }
+
+    private func cleanupVaultSave(_ id: UUID, reportCleanupFailure: Bool = false,
+                                  completion: @escaping (Result<Void, VaultError>) -> Void) {
+        let storage = vaultStorage
+        vaultQueue.async {
+            let result = Result { try storage.finishSave(id) }
+            DispatchQueue.main.async {
+                if case .failure = result {
+                    self.diagnostics.count(.vaultCleanupPending)
+                    if reportCleanupFailure { completion(.failure(.storage)); return }
+                }
+                // The record already committed. A leftover journal is idempotent.
+                completion(.success(()))
+            }
+        }
+    }
+
+    private func commitVaultDelete(_ id: UUID, completion: @escaping (Result<Void, VaultError>) -> Void) {
+        let cleanup = {
+            // Serialized with every catalog write. Keep the file if the normal
+            // backup cannot safely release its reference.
+            self.saveQueue.async {
+                let result = Result {
+                    try self.releaseVaultBackupReference(id)
+                    try self.vaultStorage.finishDelete(id)
+                }
+                DispatchQueue.main.async {
+                    if case .failure = result {
+                        self.diagnostics.count(.vaultCleanupPending)
+                        completion(.failure(.storage))
+                    } else {
+                        completion(.success(()))
+                    }
+                }
+            }
+        }
+        guard vaultAssets[id] != nil else { cleanup(); return }
+        commitVault(.delete(id)) { saved in
+            if saved { cleanup() } else { completion(.failure(.catalog)) }
+        }
+    }
+
+    private func commitVault(_ mutation: VaultMutation, completion: @escaping (Bool) -> Void) {
+        // An accepted foreground operation may finish after scene suspension.
+        guard !isLoadingState, !recoveryRequired, pendingVault == nil else { completion(false); return }
+        let timing = diagnostics.begin()
+        markStateDirty(urgent: true)
+        pendingVault = PendingVault(mutation: mutation, revision: dirtyRevision) { saved in
+            self.diagnostics.end(.vaultCatalogCommit, timing)
+            completion(saved)
+        }
+        enqueueSave()
+    }
+
+    private func vaultSnapshotAssets() -> [VaultAsset] {
+        switch pendingVault?.mutation {
+        case .save(let asset, _): return vaultSnapshotCache + [asset]
+        case .delete(let id): return vaultSnapshotCache.filter { $0.id != id }
+        case .reserve, nil: return vaultSnapshotCache
+        }
+    }
+
+    private func vaultRetainsMetadata(at url: ExactResourceURL) -> Bool {
+        if case .reserve(let reservation) = pendingVault?.mutation, reservation.source == url { return true }
+        return vaultReservations.values.contains { $0.source == url }
+    }
+
+    private func vaultSnapshotReservations() -> [VaultReservation] {
+        var reservations = vaultReservations
+        switch pendingVault?.mutation {
+        case .reserve(let reservation): reservations[reservation.id] = reservation
+        case .save(let asset, _): reservations[asset.id] = nil
+        case .delete, nil: break
+        }
+        return reservations.values.sorted { $0.id.uuidString < $1.id.uuidString }
+    }
+
+    private func settleVault(through durable: UInt64, attempted: UInt64) {
+        guard let pending = pendingVault, pending.revision <= max(durable, attempted) else { return }
+        pendingVault = nil
+        let saved = pending.revision <= durable
+        if saved {
+            usesVaultSchema = true
+            usesCatalogSchema = true
+            switch pending.mutation {
+            case .reserve(let reservation):
+                vaultReservations[reservation.id] = reservation
+            case .save(let asset, let promotion):
+                vaultReservations[asset.id] = nil
+                if let promotion {
+                    savedResources[promotion.url] = promotion
+                    resourceMetadata[promotion.url] = nil
+                }
+                vaultAssets[asset.id] = asset
+                vaultSnapshotCache.append(asset)
+            case .delete(let id):
+                vaultAssets[id] = nil
+                vaultSnapshotCache.removeAll { $0.id == id }
+            }
+        } else if case .reserve(let reservation) = pending.mutation {
+            pruneSessionMetadata(at: reservation.source)
+        }
+        DispatchQueue.main.async { pending.completion(saved) }
+    }
+
+    private func releaseVaultBackupReference(_ id: UUID) throws {
+        guard try readIfPresent(stateURL) == lastValidData else { throw StateError.changed }
+        guard let backup = try readIfPresent(backupURL) else { return }
+        var snapshot = try Self.decode(backup)
+        guard snapshot.vaultAssets?.contains(where: { $0.id == id }) == true else { return }
+        snapshot.vaultAssets?.removeAll { $0.id == id }
+        try Self.validate(snapshot)
+        let replacement = try JSONEncoder().encode(snapshot)
+        guard try readIfPresent(backupURL) == backup else { throw StateError.changed }
+        try replacement.write(to: backupURL, options: .atomic)
+    }
+
+    // The ordinary backup can predate a Vault commit. Block fallback when it
+    // cannot prove that it contains all acknowledged assets and deletions.
+    private func vaultFallbackBlocked(_ backup: Snapshot) -> Bool {
+        backup.tabMetadataVersion == Self.vaultSchemaVersion || vaultRootPresent()
+    }
+
+    private func vaultRootPresent() -> Bool {
+        let root = documents.appendingPathComponent(VaultStorage.directoryName)
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: root.path)
+            return true
+        } catch CocoaError.fileReadNoSuchFile {
+            return false
+        } catch CocoaError.fileNoSuchFile {
+            return false
+        } catch {
+            return true
         }
     }
 }

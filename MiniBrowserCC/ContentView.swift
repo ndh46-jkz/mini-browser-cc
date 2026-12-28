@@ -636,7 +636,10 @@ struct ContentView: View {
             PersonalToolsSheetHost(presentation: personalTools,
                                    currentSource: currentPersonalToolsSource,
                                    mountedView: webPool.mountedWebView(for:),
-                                   isPiPActive: { webPool.activePiPTabID != nil })
+                                   isPiPActive: { webPool.activePiPTabID != nil }, store: store,
+                                   openVaultSource: { source in
+                                       if store.openVaultSource(source) { home = nil }
+                                   })
         }
         .sheet(isPresented: Binding(
             get: { shareFileURL != nil },

@@ -11,14 +11,14 @@ struct CCCLBWorkspaceView: View {
 
     init(workspace: PersonalToolsWorkspace, presentation: PersonalToolsPresentation,
          currentSource: @escaping () -> PersonalToolsWorkspace.Source?, mountedView: @escaping (TabID) -> WKWebView?,
-         isPiPActive: @escaping () -> Bool, done: @escaping () -> Void) {
+         isPiPActive: @escaping () -> Bool, store: BrowserStore, done: @escaping () -> Void) {
         self.workspace = workspace
         self.done = done
         _controller = StateObject(wrappedValue: CCCLBController(
             workspace: workspace,
             source: CCCLBSourceReader(workspace: workspace, presentation: presentation,
                                       currentSource: currentSource, mountedView: mountedView),
-            isPiPActive: isPiPActive
+            isPiPActive: isPiPActive, store: store, workspaceIsCurrent: { presentation.workspace?.id == workspace.id }
         ))
     }
 
@@ -182,6 +182,22 @@ struct CCCLBWorkspaceView: View {
                 .resizable()
                 .scaledToFit()
                 .accessibilityLabel("Ảnh lưới khung hình video")
+            if controller.canSavePreview {
+                switch controller.saveState {
+                case .saving: ProgressView("Đang lưu vào Kho…")
+                case .saved: Label("Đã lưu vào Kho", systemImage: "checkmark.circle")
+                case .ready, .failed:
+                    if case .failed(let error) = controller.saveState {
+                        Text(error.message).font(.footnote)
+                    }
+                    Button(controller.saveState == .ready ? "Lưu ảnh vào Kho" : "Thử lưu lại") {
+                        controller.savePreview(jobID: preview.jobID)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            } else {
+                Text("Ảnh này chỉ có thể xem trong công cụ.").font(.footnote)
+            }
         }
     }
 

@@ -43,6 +43,10 @@ for ref in refs or ['WORKTREE']:
         (root/'Diagnostics.swift').write_text(source('Diagnostics'))
         cmd = ['swiftc', '-swift-version', '5', '-O', str(root/'Diagnostics.swift'),
                str(root/'Models.swift'), str(here/'Benchmark.swift'), '-o', str(root/'bench')]
+        if 'enum VaultMutation' in model:
+            for file in ['VaultStorage'] + ([] if linux else ['CCCLBImage']):
+                (root/(file + '.swift')).write_text(source(file))
+                cmd.append(str(root/(file + '.swift')))
         if linux:
             cmd.extend([str(here/'Linux.swift'), '-lcrypto'])
         if 'func editOrganizer(' not in model:

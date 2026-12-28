@@ -44,6 +44,9 @@ final class Diagnostics {
         case ccclbRecovery, ccclbCompose, ccclbTransferEstimate, ccclbDecode, ccclbCleanup, ccclbTotal, ccclbWorkers
         case ccclbValid, ccclbBlack, ccclbDuplicate, ccclbUnconfirmed, ccclbMissing
         case ccclbTimeout, ccclbMemory, ccclbBackground, ccclbTermination, ccclbCancelled, ccclbDismissed, ccclbFailed
+        case vaultSaveRequested, vaultStarted, vaultStage, vaultIntegrity, vaultCatalogCommit, vaultAcknowledgment
+        case vaultCompleted, vaultFailed, vaultRetry, vaultRecovery, vaultPending, vaultDelete, vaultCleanupPending
+        case vaultList, vaultAssetCount, vaultBytes, vaultDecode
     }
 
     enum HealthField: String, CaseIterable {
