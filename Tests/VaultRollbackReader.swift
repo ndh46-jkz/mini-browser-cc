@@ -7,9 +7,9 @@ struct ExactPhase06VaultRollback {
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let files = FileManager.default
         let v3 = try Data(contentsOf: root.appendingPathComponent("v3.json"))
-        let v4 = try Data(contentsOf: root.appendingPathComponent("v4.json"))
-        let backup = try Data(contentsOf: root.appendingPathComponent("v4.bak"))
-        for (name, primary) in [("v3", v3), ("v4", v4), ("corrupt", Data("broken".utf8)), ("missing", nil)] {
+        let v5 = try Data(contentsOf: root.appendingPathComponent("v5.json"))
+        let backup = try Data(contentsOf: root.appendingPathComponent("v5.bak"))
+        for (name, primary) in [("v3", v3), ("v5", v5), ("corrupt", Data("broken".utf8)), ("missing", nil)] {
             let dir = root.appendingPathComponent(name + "-old-reader")
             try files.createDirectory(at: dir, withIntermediateDirectories: true)
             defer { try? files.removeItem(at: dir) }
@@ -30,6 +30,6 @@ struct ExactPhase06VaultRollback {
                 precondition(store.recoveryRequired && actual == primary && actualBackup == backup)
             }
         }
-        print("Exact Phase 06 decoder: v3 open; v4, malformed and missing primary with protected backup fail closed")
+        print("Exact Phase 06 decoder: v3 open; v5, malformed and missing primary with protected backup fail closed")
     }
 }

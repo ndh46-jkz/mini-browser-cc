@@ -24,6 +24,10 @@ struct VaultCapture: Codable, Equatable, Identifiable {
     var isValid: Bool { hasValidSource && hasValidFields }
 
     var hasValidSource: Bool {
+        Self.validSource(source)
+    }
+
+    static func validSource(_ source: ExactResourceURL) -> Bool {
         source.rawValue.utf8.count <= 8192 &&
             URL(string: source.rawValue).map {
                 ["http", "https"].contains($0.scheme?.lowercased() ?? "") && $0.host?.isEmpty == false
@@ -57,7 +61,7 @@ enum VaultError: Error, Equatable {
         case .invalid, .stale: return "Kết quả này không còn đủ điều kiện lưu."
         case .missing: return "Thiếu tệp ảnh trong Kho."
         case .damaged: return "Tệp ảnh hoặc giao dịch trong Kho bị hỏng."
-        case .unsupported: return "Định dạng Kho này cần phiên bản MiniCC mới hơn."
+        case .unsupported: return "Phiên bản MiniCC này không hỗ trợ định dạng tệp Kho."
         case .storage: return "Không thể đọc hoặc ghi tệp Kho. Kiểm tra dung lượng rồi thử lại."
         case .catalog: return "Chưa xác nhận được thay đổi trong danh mục. Hãy thử lại."
         case .unavailable: return "Kho hiện không thể ghi. Hãy kiểm tra trạng thái dữ liệu MiniCC."
@@ -68,10 +72,11 @@ enum VaultError: Error, Equatable {
 /// The container masks compressed JPEG bytes for casual privacy. It is not encryption.
 enum VaultContainer {
     private static let magic: [UInt8] = [0x4d, 0x43, 0x56]
-    private static let version: UInt8 = 1
+    private static let version: UInt8 = 2
     private static let mask: UInt8 = 0xa7
     static let maxHeader = 65_536
-    static let maxSize = 8 + maxHeader + VaultCapture.maxBytes
+    static let digestSize = 32
+    static let maxSize = 8 + maxHeader + VaultCapture.maxBytes + digestSize
 
     static func encode(_ capture: VaultCapture, jpeg: Data) throws -> Data {
         guard capture.isValid, capture.matches(jpeg) else { throw VaultError.invalid }
@@ -80,23 +85,30 @@ enum VaultContainer {
         let metadata = try encoder.encode(capture)
         guard metadata.count <= maxHeader else { throw VaultError.invalid }
         var size = UInt32(metadata.count).bigEndian
-        var output = Data(capacity: 8 + metadata.count + jpeg.count)
+        var output = Data(capacity: 8 + metadata.count + jpeg.count + digestSize)
         output.append(contentsOf: magic)
         output.append(version)
         withUnsafeBytes(of: &size) { output.append(contentsOf: $0) }
         output.append(metadata)
         output.append(masked(jpeg))
+        // An unkeyed integrity checksum covers the original serialized bytes.
+        output.append(contentsOf: SHA256.hash(data: output))
         return output
     }
 
     static func decode(_ data: Data, id: UUID) throws -> (VaultCapture, Data) {
         guard (8...maxSize).contains(data.count), data.starts(with: magic) else { throw VaultError.damaged }
         guard data[3] == version else { throw VaultError.unsupported }
+        guard data.count > 8 + digestSize else { throw VaultError.damaged }
+        let end = data.count - digestSize
+        guard data.suffix(digestSize).elementsEqual(SHA256.hash(data: data.prefix(end))) else {
+            throw VaultError.damaged
+        }
         let size = data[4..<8].reduce(0) { ($0 << 8) | Int($1) }
-        guard (1...maxHeader).contains(size), 8 + size < data.count,
+        guard (1...maxHeader).contains(size), 8 + size < end,
               let capture = try? JSONDecoder().decode(VaultCapture.self, from: data[8..<(8 + size)]),
-              capture.id == id, capture.isValid, data.count - 8 - size == capture.bytes else { throw VaultError.damaged }
-        let jpeg = masked(data.suffix(capture.bytes))
+              capture.id == id, capture.isValid, end - 8 - size == capture.bytes else { throw VaultError.damaged }
+        let jpeg = masked(data[(8 + size)..<end])
         guard capture.matches(jpeg) else { throw VaultError.damaged }
         return (capture, jpeg)
     }
@@ -123,21 +135,26 @@ struct VaultStorage {
     private static let deleteVersion = Data([0x4d, 0x43, 0x44, 1])
     let documents: URL
 
-    func stage(_ capture: VaultCapture, jpeg: Data) throws {
+    @discardableResult
+    func stage(_ capture: VaultCapture, jpeg: Data) throws -> Data {
         try inRoot(create: true) { fd in
             let name = filename(capture.id, .save)
             let container = try VaultContainer.encode(capture, jpeg: jpeg)
             try putIfAbsent(container, name: name, in: fd)
             guard try read(name, limit: VaultContainer.maxSize, in: fd) == container else { throw VaultError.damaged }
+            return Data(container.suffix(VaultContainer.digestSize))
         }
     }
 
-    func publish(_ id: UUID, verify: (VaultCapture, Data) throws -> Void) throws -> VaultCapture {
+    func publish(_ id: UUID, expectedDigest: Data? = nil, verify: (VaultCapture, Data) throws -> Void) throws -> VaultCapture {
         try inRoot { fd in
             let staged = filename(id, .save)
             let published = filename(id, .asset)
             let bytes = try read(staged, limit: VaultContainer.maxSize, in: fd)
             let (capture, jpeg) = try VaultContainer.decode(bytes, id: id)
+            guard expectedDigest.map({ bytes.suffix(VaultContainer.digestSize).elementsEqual($0) }) ?? true else {
+                throw VaultError.damaged
+            }
             try verify(capture, jpeg)
             if linkat(fd, staged, fd, published, 0) != 0, errno != EEXIST { throw VaultError.storage }
             guard try read(published, limit: VaultContainer.maxSize, in: fd) == bytes else { throw VaultError.damaged }

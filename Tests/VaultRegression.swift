@@ -71,7 +71,7 @@ struct VaultRegression {
     static func main() throws {
         let args = CommandLine.arguments
         if args.count == 4, args[1] == "--kill-child" {
-            try killChild(in: URL(fileURLWithPath: args[2]), beforeCommit: args[3] == "before")
+            try killChild(in: URL(fileURLWithPath: args[2]), boundary: args[3])
             return
         }
         if args.count == 3, args[1] == "--limited-stage" {
@@ -91,6 +91,7 @@ struct VaultRegression {
         let fixture = try behavior(in: fresh(root, "v3"), output: CommandLine.arguments.dropFirst().first)
         try interruptions(in: root)
         try verifyTransient(in: fresh(root, "transient"))
+        try provenanceCorruption(in: root)
         try corruption(in: root)
         try processKill(in: root)
         try scaling(in: root, fixture: fixture)
@@ -150,7 +151,7 @@ struct VaultRegression {
         try result!.get()
         let protectedBackup = try Data(contentsOf: state(dir).appendingPathExtension("bak"))
         let preimage = try JSONSerialization.jsonObject(with: protectedBackup) as! [String: Any]
-        precondition(preimage["tabMetadataVersion"] as? Int == 4)
+        precondition(preimage["tabMetadataVersion"] as? Int == 5)
         precondition((preimage["vaultAssets"] as? [Any])?.isEmpty == true)
         precondition((preimage["savedResources"] as? [Any])?.count == 1)
         try wait { store.saveVault(intent, capture: first, jpeg: jpeg, completion: $0) }.get()
@@ -179,17 +180,17 @@ struct VaultRegression {
         precondition(CGImageSourceCreateWithURL(disguised as CFURL, nil)
             .flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) } == nil)
         #endif
-        let v4 = try Data(contentsOf: state(dir))
+        let v5 = try Data(contentsOf: state(dir))
         let archived = dir.appendingPathComponent("MiniCC-before-native-vault/minibrowser_state.json")
         try check(BrowserStore(documents: archived.deletingLastPathComponent()).resourceReference(for: exact)?.id == resource?.id)
-        let contents = String(decoding: v4, as: UTF8.self)
+        let contents = String(decoding: v5, as: UTF8.self)
         precondition(!contents.contains(jpeg.base64EncodedString()))
         if let output {
             let destination = URL(fileURLWithPath: output, isDirectory: true)
             try fm.createDirectory(at: destination, withIntermediateDirectories: true)
             try v3.write(to: destination.appendingPathComponent("v3.json"))
-            try v4.write(to: destination.appendingPathComponent("v4.json"))
-            try protectedBackup.write(to: destination.appendingPathComponent("v4.bak"))
+            try v5.write(to: destination.appendingPathComponent("v5.json"))
+            try protectedBackup.write(to: destination.appendingPathComponent("v5.bak"))
         }
         // Close the exact tab, then reopen A with B still present in the same navigation bucket.
         if let close = reopen.requestTabClose(source.id) { precondition(reopen.confirmTabClose(close, choice: .dissolve)) }
@@ -206,8 +207,8 @@ struct VaultRegression {
         let after = BrowserStore(documents: dir)
         precondition(after.vaultRows().isEmpty && after.resourceReference(for: exact)?.id == resource?.id)
         precondition(after.metadata(for: exact)?.note == "updated during commit" && after.metadata(for: exact)?.tagIDs == [tag])
-        print("Vault exact provenance, v3→v4, mixed graph, metadata and asset-only delete passed")
-        return v4
+        print("Vault exact provenance, v3→v5, mixed graph, metadata and asset-only delete passed")
+        return v5
     }
 
     private static func interruptions(in root: URL) throws {
@@ -236,9 +237,16 @@ struct VaultRegression {
         // A recreated last journal represents the post-commit, pre-cleanup state.
         try storage.stage(first, jpeg: jpeg)
         let second = capture("https://vault.example/page?v=2#B")
-        try storage.stage(second, jpeg: jpeg)
+        let secondDigest = try storage.stage(second, jpeg: jpeg)
         let third = capture(b)
-        try storage.stage(third, jpeg: jpeg)
+        let thirdDigest = try storage.stage(third, jpeg: jpeg)
+        // Filesystem fixture for previously accepted transactions on either side of binary publication.
+        var fixture = try JSONSerialization.jsonObject(with: Data(contentsOf: state(dir))) as! [String: Any]
+        fixture["vaultReservations"] = [(second, secondDigest), (third, thirdDigest)].map { capture, digest in
+            ["id": capture.id.uuidString, "source": ["rawValue": capture.source.rawValue],
+             "digest": digest.base64EncodedString()]
+        }
+        try JSONSerialization.data(withJSONObject: fixture).write(to: state(dir), options: .atomic)
         _ = try storage.publish(third.id) { _, _ in }
         // A real backup failure after staging and binary publication.
         let backup = state(dir).appendingPathExtension("bak")
@@ -290,6 +298,53 @@ struct VaultRegression {
         print("Vault temporary preview cannot obtain save authority")
     }
 
+    private static func provenanceCorruption(in root: URL) throws {
+        let dir = try fresh(root, "provenance")
+        let store = BrowserStore(documents: dir, beforeVaultEncoding: { throw VaultError.catalog })
+        let tab = store.openNewTab(urlString: a)
+        store.flushSaveState()
+        let item = capture()
+        let intent = store.vaultIntent(job: item.id, tab: tab.id, source: item.source)!
+        failure(.catalog) { try wait { store.saveVault(intent, capture: item, jpeg: jpeg, completion: $0) }.get() }
+        let stateBytes = try Data(contentsOf: state(dir))
+        let journal = file(dir, item.id, "save")
+        let published = file(dir, item.id, "asset")
+        let original = try Data(contentsOf: journal)
+        for (needle, replacement) in [("#A", UInt8(66)), ("\"validFrames\":8", UInt8(57)), ("\"width\":16", UInt8(55))] {
+            var corrupted = original
+            let span = corrupted.range(of: Data(needle.utf8))!
+            corrupted[span.upperBound - 1] = replacement
+            failure(.damaged) { try VaultContainer.decode(corrupted, id: item.id) }
+            // Updating the same inode changes both paths. Their byte equality offers no integrity evidence.
+            let handle = try FileHandle(forWritingTo: journal)
+            try handle.write(contentsOf: corrupted)
+            try handle.close()
+            try check(Data(contentsOf: published) == corrupted)
+            let reader = BrowserStore(documents: dir)
+            failure(.damaged) { try wait(reader.recoverVault).get() }
+            failure(.damaged) { try wait(reader.recoverVault).get() }
+            precondition(reader.vaultRows().isEmpty && reader.resourceReference(for: ExactResourceURL(b)) == nil)
+            try check(Data(contentsOf: state(dir)) == stateBytes)
+            try check(Data(contentsOf: journal) == corrupted && Data(contentsOf: published) == corrupted)
+        }
+        // Even a syntactically valid, freshly checksummed replacement disagrees with the writer's accepted digest.
+        let replacement = try VaultContainer.encode(capture(b, id: item.id), jpeg: jpeg)
+        let handle = try FileHandle(forWritingTo: journal)
+        try handle.write(contentsOf: replacement)
+        try handle.close()
+        let reader = BrowserStore(documents: dir)
+        failure(.damaged) { try wait(reader.recoverVault).get() }
+        try check(Data(contentsOf: state(dir)) == stateBytes)
+        try check(Data(contentsOf: journal) == replacement)
+
+        // An unexpected delete marker cannot reclaim a reserved, published payload.
+        try fm.removeItem(at: journal)
+        try VaultStorage(documents: dir).stageDelete(item.id)
+        failure(.damaged) { try wait(reader.recoverVault).get() }
+        try check(Data(contentsOf: state(dir)) == stateBytes && Data(contentsOf: published) == replacement)
+        print("R01: mutated provenance/capture fields, shared inode and independent catalog digest passed")
+    }
+
     private static func corruption(in root: URL) throws {
         let dir = try fresh(root, "corrupt")
         let store = BrowserStore(documents: dir)
@@ -297,6 +352,13 @@ struct VaultRegression {
         store.flushSaveState()
         let item = capture()
         let storage = VaultStorage(documents: dir)
+        let unaccepted = capture()
+        try storage.stage(unaccepted, jpeg: jpeg)
+        let before = try Data(contentsOf: state(dir))
+        failure(.stale) { try wait(store.recoverVault).get() }
+        try check(Data(contentsOf: state(dir)) == before && store.vaultRows().isEmpty)
+        try check(fm.fileExists(atPath: file(dir, unaccepted.id, "save").path))
+        try storage.finishSave(unaccepted.id)
         let encoded = try VaultContainer.encode(item, jpeg: jpeg)
         try check(VaultContainer.decode(encoded, id: item.id).1 == jpeg)
         failure(.invalid) { try VaultContainer.encode(capture(width: 4096, height: 4096), jpeg: jpeg) }
@@ -305,13 +367,14 @@ struct VaultRegression {
         failure(.damaged) { try VaultContainer.decode(encoded.dropLast(), id: item.id) }
         failure(.damaged) { try VaultContainer.decode(encoded, id: UUID()) }
         var broken = encoded
-        broken[broken.count - 5] ^= 1
+        broken[broken.count - VaultContainer.digestSize - 5] ^= 1
         failure(.damaged) { try VaultContainer.decode(broken, id: item.id) }
         broken = encoded
-        broken[3] = 2
+        broken[3] = 1
         failure(.unsupported) { try VaultContainer.decode(broken, id: item.id) }
 
         let vaultRoot = dir.appendingPathComponent(VaultStorage.directoryName)
+        try fm.removeItem(at: vaultRoot)
         try fm.createSymbolicLink(at: vaultRoot, withDestinationURL: root)
         failure(.storage) { try storage.stage(item, jpeg: jpeg) }
         try fm.removeItem(at: vaultRoot)
@@ -333,7 +396,11 @@ struct VaultRegression {
         try encoded.write(to: orphan)
         failure(.damaged) { try wait(store.recoverVault).get() }
         precondition(fm.fileExists(atPath: unknown.path) && fm.fileExists(atPath: orphan.path))
-        for bytes in [Data("broken snapshot".utf8), Data("{\"tabMetadataVersion\":99}".utf8)] {
+        var rejectedV4 = try JSONSerialization.jsonObject(with: Data(contentsOf: state(dir))) as! [String: Any]
+        rejectedV4["tabMetadataVersion"] = 4
+        rejectedV4["vaultReservations"] = nil
+        for bytes in [Data("broken snapshot".utf8), Data("{\"tabMetadataVersion\":99}".utf8),
+                      try JSONSerialization.data(withJSONObject: rejectedV4)] {
             try bytes.write(to: state(dir))
             let blocked = BrowserStore(documents: dir)
             precondition(blocked.recoveryRequired && blocked.backupTabCount == nil)
@@ -351,7 +418,7 @@ struct VaultRegression {
     private static func processKill(in root: URL) throws {
         let executable = URL(fileURLWithPath: CommandLine.arguments[0], relativeTo: URL(fileURLWithPath: fm.currentDirectoryPath))
             .standardizedFileURL
-        for boundary in ["before", "after"] {
+        for boundary in ["before", "after", "metadata", "edited", "promoted"] {
             let dir = try fresh(root, "kill-" + boundary)
             let marker = dir.appendingPathComponent("encoding")
             let child = Process()
@@ -363,18 +430,35 @@ struct VaultRegression {
             spin {
                 guard child.isRunning else { preconditionFailure("Vault child exited before kill") }
                 guard fm.fileExists(atPath: marker.path) else { return false }
-                return boundary == "before" ||
-                    (try? String(contentsOf: state(dir), encoding: .utf8))?.contains(id.uuidString) == true
+                if boundary != "after" { return true }
+                guard let bytes = try? Data(contentsOf: state(dir)),
+                      let json = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any] else { return false }
+                return (json["vaultAssets"] as? [Any])?.count == 1
             }
             precondition(kill(child.processIdentifier, SIGKILL) == 0)
             child.waitUntilExit()
             precondition(child.terminationReason == .uncaughtSignal)
             let loaded = BrowserStore(documents: dir)
-            precondition(loaded.vaultRows().count == (boundary == "before" ? 0 : 1))
+            precondition(loaded.vaultRows().count == (boundary == "after" ? 1 : 0))
+            if ["metadata", "edited", "promoted"].contains(boundary) {
+                precondition(!loaded.tabs.contains { $0.exactResourceURL == ExactResourceURL(a) })
+            }
             try wait(loaded.recoverVault).get()
             try wait(loaded.recoverVault).get()
             precondition(loaded.vaultRows().map(\.id) == [id])
+            let metadata = loaded.vaultRows()[0].metadata
+            switch boundary {
+            case "metadata":
+                precondition(metadata.note == "accepted" && metadata.tagIDs == loaded.tagCatalog.map(\.id))
+            case "edited":
+                precondition(metadata.note == nil && metadata.tagIDs == nil && loaded.tagCatalog.isEmpty)
+            case "promoted":
+                precondition(metadata.note == "new Resource owner" && loaded.tagCatalog.map(\.name) == ["renamed"])
+                precondition(metadata.tagIDs == loaded.tagCatalog.map(\.id))
+            default: break
+            }
         }
+        print("R02: SIGKILL after accepted save and last tab close, tag deletion and newer Resource owner passed")
         let dir = try fresh(root, "limited-stage")
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -385,25 +469,57 @@ struct VaultRegression {
         print("Vault subprocess SIGKILL before and after catalog replacement; partial staging via OS write limit passed")
     }
 
-    private static func killChild(in dir: URL, beforeCommit: Bool) throws {
+    private static func killChild(in dir: URL, boundary: String) throws {
+        let compound = ["metadata", "edited", "promoted"].contains(boundary)
         let encoderEntered = DispatchSemaphore(value: 0)
         let resume = DispatchSemaphore(value: 0)
         let store = BrowserStore(documents: dir, beforeVaultEncoding: {
+            if compound { throw VaultError.catalog }
             try Data([1]).write(to: dir.appendingPathComponent("encoding"))
             encoderEntered.signal()
             resume.wait()
         })
         let tab = store.openNewTab(urlString: a)
+        if compound {
+            _ = try store.saveTabNote("accepted", on: tab.id, at: store.organizerRevision)
+            _ = try store.editOrganizer(.createTag("original", assigningTo: tab.id), at: store.organizerRevision)
+        }
         store.flushSaveState()
         let item = capture(id: UUID(uuidString: "f89198cf-d479-4bb2-928b-51f84aa0ce2e")!)
         let intent = store.vaultIntent(job: item.id, tab: tab.id, source: item.source)!
+        if compound {
+            failure(.catalog) { try wait { store.saveVault(intent, capture: item, jpeg: jpeg, completion: $0) }.get() }
+            // A failed final encode leaves an acknowledged reservation and both binary links.
+            if boundary == "edited" {
+                _ = try store.saveTabNote("", on: tab.id, at: store.organizerRevision)
+            }
+            if boundary == "promoted" {
+                let promote = store.resourceSaveIntent(for: tab.id)!
+                var saved = false
+                store.saveResource(promote) { result in
+                    precondition((try? result.get()) != nil)
+                    saved = true
+                }
+                spin { saved }
+                _ = try store.saveTabNote("new Resource owner", on: tab.id, at: store.organizerRevision)
+                _ = try store.editOrganizer(.renameTag(store.tagCatalog[0].id, "renamed"), at: store.organizerRevision)
+            }
+            _ = store.requestTabClose(tab.id)
+            if boundary == "edited" {
+                _ = try store.editOrganizer(.deleteTag(store.tagCatalog[0].id), at: store.organizerRevision)
+            }
+            store.finishTabClosesAndFlush()
+            try Data([1]).write(to: dir.appendingPathComponent("encoding"))
+            DispatchSemaphore(value: 0).wait()
+            return
+        }
         store.saveVault(intent, capture: item, jpeg: jpeg) { _ in preconditionFailure("Early UI acknowledgment") }
         var entered = false
         spin {
             if !entered { entered = encoderEntered.wait(timeout: .now()) == .success }
             return entered
         }
-        if !beforeCommit { resume.signal() }
+        if boundary == "after" { resume.signal() }
         DispatchSemaphore(value: 0).wait()
     }
 
