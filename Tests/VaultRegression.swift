@@ -74,6 +74,32 @@ struct VaultRegression {
             try killChild(in: URL(fileURLWithPath: args[2]), boundary: args[3])
             return
         }
+        if args.count == 5, args[1] == "--kill-restore" {
+            try killRestoreChild(in: URL(fileURLWithPath: args[2]), backup: URL(fileURLWithPath: args[3]),
+                                 boundary: args[4])
+            return
+        }
+        if args.count == 3, args[1] == "--kill-migration" {
+            _ = BrowserStore(documents: URL(fileURLWithPath: args[2]), beforeSnapshotEncoding: {
+                try! Data([1]).write(to: URL(fileURLWithPath: args[2]).appendingPathComponent("encoding"))
+                DispatchSemaphore(value: 0).wait()
+            })
+            return
+        }
+        if args.count == 3, args[1] == "--historical" {
+            try historicalMigration(URL(fileURLWithPath: args[2]))
+            return
+        }
+        if args.count == 3, args[1] == "--limited-backup" {
+            let store = BrowserStore(documents: URL(fileURLWithPath: args[2]))
+            do {
+                _ = try backup(store)
+                preconditionFailure("Expected backup write bound")
+            } catch {
+                precondition(store.localDataBackups().isEmpty)
+            }
+            return
+        }
         if args.count == 3, args[1] == "--limited-stage" {
             let dir = URL(fileURLWithPath: args[2])
             let payload = jpeg.dropLast(2) + Data(repeating: 0x21, count: 20_000) + jpeg.suffix(2)
@@ -94,6 +120,7 @@ struct VaultRegression {
         try provenanceCorruption(in: root)
         try corruption(in: root)
         try processKill(in: root)
+        try backupRestore(in: root)
         try scaling(in: root, fixture: fixture)
         print("Vault transaction, identity, migration, recovery, concealment and scaling passed")
     }
@@ -418,7 +445,7 @@ struct VaultRegression {
     private static func processKill(in root: URL) throws {
         let executable = URL(fileURLWithPath: CommandLine.arguments[0], relativeTo: URL(fileURLWithPath: fm.currentDirectoryPath))
             .standardizedFileURL
-        for boundary in ["before", "after", "metadata", "edited", "promoted"] {
+        for boundary in ["before", "after", "metadata", "edited", "promoted", "clear"] {
             let dir = try fresh(root, "kill-" + boundary)
             let marker = dir.appendingPathComponent("encoding")
             let child = Process()
@@ -440,7 +467,7 @@ struct VaultRegression {
             precondition(child.terminationReason == .uncaughtSignal)
             let loaded = BrowserStore(documents: dir)
             precondition(loaded.vaultRows().count == (boundary == "after" ? 1 : 0))
-            if ["metadata", "edited", "promoted"].contains(boundary) {
+            if ["metadata", "edited", "promoted", "clear"].contains(boundary) {
                 precondition(!loaded.tabs.contains { $0.exactResourceURL == ExactResourceURL(a) })
             }
             try wait(loaded.recoverVault).get()
@@ -448,7 +475,7 @@ struct VaultRegression {
             precondition(loaded.vaultRows().map(\.id) == [id])
             let metadata = loaded.vaultRows()[0].metadata
             switch boundary {
-            case "metadata":
+            case "metadata", "clear":
                 precondition(metadata.note == "accepted" && metadata.tagIDs == loaded.tagCatalog.map(\.id))
             case "edited":
                 precondition(metadata.note == nil && metadata.tagIDs == nil && loaded.tagCatalog.isEmpty)
@@ -456,6 +483,12 @@ struct VaultRegression {
                 precondition(metadata.note == "new Resource owner" && loaded.tagCatalog.map(\.name) == ["renamed"])
                 precondition(metadata.tagIDs == loaded.tagCatalog.map(\.id))
             default: break
+            }
+            if boundary == "clear" {
+                loaded.clearAllData()
+                precondition(!loaded.clearNeedsVaultRecovery && !loaded.clearBackupFailed)
+                precondition(loaded.vaultRows().map(\.id) == [id])
+                loaded.flushSaveState()
             }
         }
         print("R02: SIGKILL after accepted save and last tab close, tag deletion and newer Resource owner passed")
@@ -470,7 +503,7 @@ struct VaultRegression {
     }
 
     private static func killChild(in dir: URL, boundary: String) throws {
-        let compound = ["metadata", "edited", "promoted"].contains(boundary)
+        let compound = ["metadata", "edited", "promoted", "clear"].contains(boundary)
         let encoderEntered = DispatchSemaphore(value: 0)
         let resume = DispatchSemaphore(value: 0)
         let store = BrowserStore(documents: dir, beforeVaultEncoding: {
@@ -503,6 +536,16 @@ struct VaultRegression {
                 spin { saved }
                 _ = try store.saveTabNote("new Resource owner", on: tab.id, at: store.organizerRevision)
                 _ = try store.editOrganizer(.renameTag(store.tagCatalog[0].id, "renamed"), at: store.organizerRevision)
+            }
+            if boundary == "clear" {
+                mustFail { try backup(store) }
+                mustFail {
+                    try waitData { try store.prepareDataRestore(from: dir, completion: $0) }
+                }
+                store.clearAllData()
+                precondition(store.clearNeedsVaultRecovery && store.tab(withID: tab.id) != nil)
+                precondition(!FileManager.default.fileExists(atPath:
+                    dir.appendingPathComponent("minibrowser_state.json.before-clear").path))
             }
             _ = store.requestTabClose(tab.id)
             if boundary == "edited" {
@@ -557,7 +600,33 @@ struct VaultRegression {
             let write = ProcessInfo.processInfo.systemUptime
             store.flushSaveState()
             precondition(!store.saveFailed)
-            print("Vault catalog \(tabs) tabs / \(assets) assets / \(bytes.count) B restore \(restore) ms, 10 projections \(lists) ms, write \(ms(write)) ms")
+            let writeTime = ms(write)
+            let storage = VaultStorage(documents: dir)
+            if assets > 0 {
+                let target = dir.appendingPathComponent(VaultStorage.directoryName)
+                try fm.createDirectory(at: target, withIntermediateDirectories: false)
+                for row in store.vaultRows() {
+                    let bytes = try VaultContainer.encode(row.asset.capture, jpeg: jpeg)
+                    try bytes.write(to: file(dir, row.id, "asset"))
+                }
+                try check(storage.inventory().count == assets)
+            }
+            let backupStart = ProcessInfo.processInfo.systemUptime
+            let pack = try backup(store)
+            let backupTime = ms(backupStart)
+            let validationStart = ProcessInfo.processInfo.systemUptime
+            let prepared = try waitData { try store.prepareDataRestore(from: pack, completion: $0) }
+            let validationTime = ms(validationStart)
+            let commitStart = ProcessInfo.processInfo.systemUptime
+            try store.commitDataRestore(prepared.id)
+            let commitTime = ms(commitStart)
+            let coldStart = ProcessInfo.processInfo.systemUptime
+            let restored = BrowserStore(documents: dir)
+            let coldTime = ms(coldStart)
+            precondition(restored.tabs == store.tabs && restored.vaultRows().count == assets)
+            let packSize = try pack.resourceValues(forKeys: [.fileSizeKey]).fileSize!
+            print("P08 \(tabs) tabs / \(assets) assets / \(packSize) B, backup+verify \(backupTime) ms, stage+validate \(validationTime) ms, commit \(commitTime) ms, cold \(coldTime) ms")
+            print("Vault catalog \(tabs) tabs / \(assets) assets / \(bytes.count) B restore \(restore) ms, 10 projections \(lists) ms, write \(writeTime) ms")
         }
         let payload = jpeg.dropLast(2) + Data(repeating: 0x21, count: 1_490_000) + jpeg.suffix(2)
         let record = capture(data: payload)
@@ -567,5 +636,325 @@ struct VaultRegression {
             try check(VaultContainer.decode(stored, id: record.id).1 == payload)
         }
         print(String(format: "Vault container near limit: 10 encode/decode pairs %.2f ms (synthetic payload, no image decode)", (ProcessInfo.processInfo.systemUptime - start) * 1000))
+    }
+}
+
+extension VaultRegression {
+    private static func waitData<T>(_ start: (@escaping (Result<T, Error>) -> Void) throws -> DataOperationCancellation,
+                                    cancel: Bool = false) throws -> T {
+        var result: Result<T, Error>?
+        let operation = try start { value in precondition(result == nil); result = value }
+        if cancel { operation.cancel() }
+        spin { result != nil }
+        return try result!.get()
+    }
+
+    private static func backup(_ store: BrowserStore, cancel: Bool = false) throws -> URL {
+        try waitData({ try store.createDataBackup(version: "1.4.5.5", build: "1040506", completion: $0) },
+                     cancel: cancel)
+    }
+
+    private static func mustFail<T>(_ operation: () throws -> T) {
+        do { _ = try operation(); preconditionFailure("Expected failure") }
+        catch {}
+    }
+
+    private static func packageWithManifest(_ bytes: Data, change: (inout [String: Any]) -> Void) throws -> Data {
+        let count = bytes.suffix(8).reduce(0) { ($0 << 8) | Int($1) }
+        let end = bytes.count - 40
+        var manifest = try JSONSerialization.jsonObject(with: bytes[(end - count)..<end]) as! [String: Any]
+        change(&manifest)
+        let serialized = try JSONSerialization.data(withJSONObject: manifest)
+        var result = Data(bytes.prefix(end - count))
+        result.append(serialized)
+        result.append(contentsOf: SHA256.hash(data: serialized))
+        var length = UInt64(serialized.count).bigEndian
+        withUnsafeBytes(of: &length) { result.append(contentsOf: $0) }
+        return result
+    }
+
+    private static func childProcess(_ args: [String]) throws -> Process {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+        process.arguments = args
+        try process.run()
+        return process
+    }
+
+    private static func killAfter(_ marker: URL, child: Process) {
+        spin {
+            precondition(child.isRunning)
+            return fm.fileExists(atPath: marker.path)
+        }
+        precondition(kill(child.processIdentifier, SIGKILL) == 0)
+        child.waitUntilExit()
+        precondition(child.terminationReason == .uncaughtSignal && child.terminationStatus == SIGKILL)
+    }
+
+    private static func backupRestore(in root: URL) throws {
+        let writerRoot = try fresh(root, "busy-writer")
+        let started = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        var hold = false
+        let writerBusy = BrowserStore(documents: writerRoot, beforeSnapshotEncoding: {
+            if hold {
+                started.signal()
+                precondition(resume.wait(timeout: .now() + 10) == .success)
+            }
+        })
+        writerBusy.flushSaveState()
+        hold = true
+        _ = writerBusy.openNewTab(urlString: "https://writer.example/")
+        writerBusy.retrySave()
+        precondition(started.wait(timeout: .now() + 5) == .success)
+        mustFail { try backup(writerBusy) }
+        resume.signal()
+        spin { (try? backup(writerBusy)) != nil }
+
+        let origin = try fresh(root, "backup-origin")
+        let source = BrowserStore(documents: origin)
+        mustFail { try backup(source) } // Dirty initial revision.
+        source.flushSaveState()
+        _ = try backup(source) // Default (Home-only) dataset.
+        let tab = source.openNewTab(urlString: a)
+        source.flushSaveState()
+        _ = try backup(source) // Browser-only.
+        _ = source.requestTabClose(tab.id, staged: true)
+        source.flushSaveState()
+        mustFail { try backup(source) }
+        source.undoPendingTabClose()
+        source.flushSaveState()
+        _ = try source.saveTabNote("portable note", on: tab.id, at: source.organizerRevision)
+        _ = try source.editOrganizer(.createTag("Portable", assigningTo: tab.id), at: source.organizerRevision)
+        source.flushSaveState()
+        let asset = capture()
+        let intent = source.vaultIntent(job: asset.id, tab: tab.id, source: asset.source)!
+        try wait { source.saveVault(intent, capture: asset, jpeg: jpeg, completion: $0) }.get()
+        let healthy = try waitData(source.inspectData)
+        precondition(healthy.pending == 0 && healthy.problem == nil)
+
+        let storeBeforeBackup = try Data(contentsOf: state(origin))
+        let pack = try backup(source)
+        let bytes = try Data(contentsOf: pack)
+        try check(bytes.range(of: jpeg) == nil)
+        try check(bytes.range(of: try Data(contentsOf: file(origin, asset.id, "asset"))) != nil)
+        let containerFixture = root.appendingPathComponent("portable.mcv")
+        try Data(contentsOf: file(origin, asset.id, "asset")).write(to: containerFixture)
+        if let output = CommandLine.arguments.dropFirst().first {
+            let fixtureOutput = URL(fileURLWithPath: output)
+            try Data(contentsOf: containerFixture).write(to: fixtureOutput.appendingPathComponent("portable.mcv"))
+            try jpeg.write(to: fixtureOutput.appendingPathComponent("expected.jpg"))
+            try storeBeforeBackup.write(to: fixtureOutput.appendingPathComponent("portable-state.json"))
+        }
+        let count = source.localDataBackups().count
+        mustFail { try backup(source, cancel: true) }
+        precondition(source.localDataBackups().count == count)
+
+        let storage = VaultStorage(documents: origin)
+        try storage.stageDelete(asset.id)
+        let pending = try waitData(source.inspectData)
+        precondition(pending.pending == 1 && pending.problem as? DataManagementError == .pending)
+        mustFail { try backup(source) }
+        try fm.removeItem(at: file(origin, asset.id, "delete"))
+        let hidden = root.appendingPathComponent("missing-binary")
+        try fm.moveItem(at: file(origin, asset.id, "asset"), to: hidden)
+        mustFail { try backup(source) }
+        try fm.moveItem(at: hidden, to: file(origin, asset.id, "asset"))
+        let original = try Data(contentsOf: file(origin, asset.id, "asset"))
+        var corrupt = original
+        corrupt[8] ^= 1
+        try corrupt.write(to: file(origin, asset.id, "asset"))
+        mustFail { try backup(source) }
+        try original.write(to: file(origin, asset.id, "asset"))
+        try check(Data(contentsOf: state(origin)) == storeBeforeBackup)
+
+        let limited = try fresh(root, "limited-backup")
+        let largeStore = BrowserStore(documents: limited)
+        for index in 0..<32 { _ = largeStore.openNewTab(urlString: "https://limited.example/\(index)") }
+        largeStore.flushSaveState()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", #"trap '' XFSZ; ulimit -f 1; exec "$1" --limited-backup "$2""#,
+                             "backup-fault", URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path,
+                             limited.path]
+        try process.run()
+        process.waitUntilExit()
+        precondition(process.terminationStatus == 0)
+
+        let destination = try fresh(root, "backup-destination")
+        let live = BrowserStore(documents: destination)
+        let oldTab = live.openNewTab(urlString: "https://preimage.example/")
+        live.flushSaveState()
+        let preimage = try Data(contentsOf: state(destination))
+        precondition(live.acquireCCCLBDataLease())
+        mustFail { try waitData { try live.prepareDataRestore(from: pack, completion: $0) } }
+        live.releaseCCCLBDataLease()
+
+        let invalid = root.appendingPathComponent("invalid.miniccbackup")
+        var payloadCorruption = bytes
+        payloadCorruption[12] ^= 1
+        var manifestCorruption = bytes
+        manifestCorruption[bytes.count - 20] ^= 1
+        let bad = [
+            bytes.dropLast(13), payloadCorruption, manifestCorruption,
+            try packageWithManifest(bytes) { $0["version"] = 2 },
+            try packageWithManifest(bytes) { $0["browserSchema"] = 99 },
+            try packageWithManifest(bytes) { $0["mcvVersion"] = 1 },
+            try packageWithManifest(bytes) { $0["inventory"] = [] },
+            try packageWithManifest(bytes) {
+                let inventory = $0["inventory"] as! [[String: Any]]
+                $0["inventory"] = inventory + [inventory[1]]
+            },
+            try packageWithManifest(bytes) {
+                var inventory = $0["inventory"] as! [[String: Any]]
+                inventory[1]["asset"] = "../escaped"
+                $0["inventory"] = inventory
+            },
+            try packageWithManifest(bytes) {
+                var inventory = $0["inventory"] as! [[String: Any]]
+                inventory[0]["bytes"] = Int.max
+                $0["inventory"] = inventory
+            }
+        ]
+        for invalidBytes in bad {
+            try invalidBytes.write(to: invalid)
+            mustFail { try waitData { try live.prepareDataRestore(from: invalid, completion: $0) } }
+            try check(Data(contentsOf: state(destination)) == preimage)
+        }
+        let future = try fresh(root, "future-browser")
+        let prior = BrowserStore(documents: future)
+        prior.flushSaveState()
+        let valid = try Data(contentsOf: state(future))
+        try valid.write(to: state(future).appendingPathExtension("bak"))
+        var unknown = try JSONSerialization.jsonObject(with: valid) as! [String: Any]
+        unknown["tabMetadataVersion"] = 99
+        let unknownBytes = try JSONSerialization.data(withJSONObject: unknown)
+        try unknownBytes.write(to: state(future))
+        let futureStore = BrowserStore(documents: future)
+        precondition(futureStore.recoveryRequired && futureStore.unsupportedStateFormat)
+        futureStore.restoreBackup()
+        mustFail { try waitData { try futureStore.prepareDataRestore(from: pack, completion: $0) } }
+        try check(Data(contentsOf: state(future)) == unknownBytes)
+        let link = root.appendingPathComponent("linked.miniccbackup")
+        try fm.createSymbolicLink(at: link, withDestinationURL: pack)
+        mustFail { try waitData { try live.prepareDataRestore(from: link, completion: $0) } }
+
+        let first = try waitData { try live.prepareDataRestore(from: pack, completion: $0) }
+        live.discardDataRestore()
+        mustFail { try live.commitDataRestore(first.id) }
+        let prepared = try waitData { try live.prepareDataRestore(from: pack, completion: $0) }
+        live.openNewTab(urlString: "https://preimage.example/edit")
+        live.flushSaveState()
+        mustFail { try live.commitDataRestore(prepared.id) }
+        let finalPreimage = try Data(contentsOf: state(destination))
+        let ready = try waitData { try live.prepareDataRestore(from: pack, completion: $0) }
+        try live.commitDataRestore(ready.id)
+        precondition(live.dataRestartRequired)
+        _ = live.selectTab(oldTab.id) // Model callback from the old runtime.
+        live.resumeSaving()
+        live.flushSaveState()
+        live.clearAllData()
+        try check(Data(contentsOf: state(destination)) == finalPreimage)
+        let reloaded = BrowserStore(documents: destination)
+        precondition(reloaded.tabs.map(\.id) == source.tabs.map(\.id) && reloaded.vaultRows().map(\.id) == [asset.id])
+        precondition(reloaded.vaultRows()[0].metadata.note == "portable note")
+        try check(VaultStorage(documents: ready.root).image(reloaded.vaultRows()[0].asset) == jpeg)
+        try check(Data(contentsOf: file(ready.root, asset.id, "asset")) == original)
+        // Offline rollback to the original generation in an isolated fixture.
+        try fm.removeItem(at: destination.appendingPathComponent(".minicc-active-dataset"))
+        let rolledBack = BrowserStore(documents: destination)
+        precondition(rolledBack.tab(withID: oldTab.id) != nil && rolledBack.vaultRows().isEmpty)
+        try check(Data(contentsOf: file(ready.root, asset.id, "asset")) == original)
+
+        for boundary in ["before-staging", "staging", "ready", "committing", "after-commit"] {
+            let target = try fresh(root, "restore-kill-" + boundary)
+            let initial = BrowserStore(documents: target)
+            let initialTab = initial.openNewTab(urlString: "https://restore-crash.example/")
+            initial.flushSaveState()
+            let oldBytes = try Data(contentsOf: state(target))
+            let child = try childProcess(["--kill-restore", target.path, pack.path, boundary])
+            killAfter(target.appendingPathComponent("boundary"), child: child)
+            for _ in 0..<2 {
+                let recovered = BrowserStore(documents: target)
+                if boundary == "after-commit" {
+                    precondition(recovered.vaultRows().map(\.id) == [asset.id] && recovered.activeTabID == source.activeTabID)
+                } else {
+                    precondition(recovered.vaultRows().isEmpty && recovered.activeTabID == initialTab.id)
+                }
+                try check(Data(contentsOf: state(target)) == oldBytes)
+            }
+        }
+        print("P08 snapshot publication, invalid data containment, staged confirmation, old callbacks and restore SIGKILL passed")
+    }
+
+    private static func killRestoreChild(in dir: URL, backup: URL, boundary: String) throws {
+        let live = BrowserStore(documents: dir)
+        if boundary == "staging" {
+            // A process interrupted after partial staging has no selected generation.
+            let generation = try DataGenerations(base: dir).createStaging(UUID())
+            try Data("partial".utf8).write(to: state(generation))
+        } else if boundary != "before-staging" {
+            let prepared = try waitData { try live.prepareDataRestore(from: backup, completion: $0) }
+            if boundary == "after-commit" { try live.commitDataRestore(prepared.id) }
+            if boundary == "committing" {
+                try live.commitDataRestore(prepared.id) {
+                    try! Data([1]).write(to: dir.appendingPathComponent("boundary"))
+                    DispatchSemaphore(value: 0).wait()
+                }
+            }
+        }
+        try Data([1]).write(to: dir.appendingPathComponent("boundary"))
+        DispatchSemaphore(value: 0).wait()
+    }
+
+    private static func historicalMigration(_ root: URL) throws {
+        let temporary = try fresh(fm.temporaryDirectory, "minicc-history-" + UUID().uuidString)
+        defer { try? fm.removeItem(at: temporary) }
+        let input = try Data(contentsOf: state(root))
+        let legacy = try JSONSerialization.jsonObject(with: input) as! NSDictionary
+        let history = root.appendingPathComponent("seen_closed_hashes.json")
+        let rawHistory = try Data(contentsOf: history)
+        let fallback = try Data(contentsOf: state(root).appendingPathExtension("bak"))
+        for scenario in ["direct", "interrupted", "corrupt", "missing"] {
+            let dir = try fresh(temporary, scenario)
+            if scenario != "missing" {
+                try (scenario == "corrupt" ? Data([0]) : input).write(to: state(dir))
+            }
+            try fallback.write(to: state(dir).appendingPathExtension("bak"))
+            try rawHistory.write(to: dir.appendingPathComponent(history.lastPathComponent))
+            if scenario == "interrupted" {
+                let child = try childProcess(["--kill-migration", dir.path])
+                killAfter(dir.appendingPathComponent("encoding"), child: child)
+                try check(Data(contentsOf: state(dir)) == input)
+            }
+            let store = BrowserStore(documents: dir)
+            if scenario == "corrupt" || scenario == "missing" {
+                precondition(store.recoveryRequired && store.backupTabCount != nil)
+                store.restoreBackup()
+            }
+            precondition(!store.recoveryRequired)
+            store.flushSaveState()
+            let migrated = try Data(contentsOf: state(dir))
+            let json = try JSONSerialization.jsonObject(with: migrated) as! NSDictionary
+            let historicalValue = (scenario == "corrupt" || scenario == "missing")
+                ? try JSONSerialization.jsonObject(with: fallback) as! NSDictionary : legacy
+            for key in ["activeTabID", "checkedEntries", "bookmarks", "trackClosedHistory", "autoPiPOnFullscreen",
+                        "showMediaFloatingButton", "searchEngine"] {
+                precondition(NSDictionary(dictionary: [key: json[key]!]).isEqual(to: [key: historicalValue[key]!]))
+            }
+            let oldTabs = historicalValue["tabs"] as! [[String: Any]]
+            let newTabs = json["tabs"] as! [[String: Any]]
+            precondition(oldTabs.map { $0["id"] as! String } == newTabs.map { $0["id"] as! String })
+            precondition(oldTabs.map { $0["groupRootID"] as? String } == newTabs.map { $0["groupRootID"] as? String })
+            precondition(store.tagCatalog.map(\.name).contains("Historical group"))
+            precondition((json["visitedHashes"] as! [String: Any]).count == 1)
+            precondition(store.vaultRows().isEmpty)
+            let reopened = BrowserStore(documents: dir)
+            reopened.flushSaveState()
+            try check(Data(contentsOf: state(dir)) == migrated)
+            try check(Data(contentsOf: dir.appendingPathComponent(history.lastPathComponent)) == rawHistory)
+            _ = try backup(reopened)
+        }
+        print("Exact 1.4.0.5 primary/fallback, migration SIGKILL/repeat, metadata and settings passed")
     }
 }

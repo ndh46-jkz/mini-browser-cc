@@ -46,6 +46,10 @@ final class Diagnostics {
         case ccclbTimeout, ccclbMemory, ccclbBackground, ccclbTermination, ccclbCancelled, ccclbDismissed, ccclbFailed
         case vaultSaveRequested, vaultStarted, vaultStage, vaultIntegrity, vaultCatalogCommit, vaultAcknowledgment
         case vaultCompleted, vaultFailed, vaultRetry, vaultRecovery, vaultPending, vaultDelete, vaultCleanupPending
+        case dataClearBlocked, dataBackupStarted, dataBackupCompleted, dataBackupFailed, dataBackupBytes
+        case dataRestoreValidated, dataRestoreCommitted, dataRestoreFailed, dataValidation
+        case dataMigrationCompleted, dataMigrationFailed, dataCancelled, dataPendingRecovery
+        case dataAssetMissing, dataInvalid, dataUnsupported, dataStorageFailure
         case vaultList, vaultAssetCount, vaultBytes, vaultDecode
     }
 

@@ -94,12 +94,12 @@ jobs:
 
       - name: Test browser state
         run: |
-          swiftc -O MiniBrowserCC/Diagnostics.swift MiniBrowserCC/Models.swift MiniBrowserCC/VaultStorage.swift MiniBrowserCC/CCCLBImage.swift Tests/StateRegression.swift -o "$RUNNER_TEMP/state-tests"
+          swiftc -O MiniBrowserCC/Diagnostics.swift MiniBrowserCC/Models.swift MiniBrowserCC/VaultStorage.swift MiniBrowserCC/DataBackup.swift MiniBrowserCC/CCCLBImage.swift Tests/StateRegression.swift -o "$RUNNER_TEMP/state-tests"
           "$RUNNER_TEMP/state-tests" "$RUNNER_TEMP/state.json"
 
       - name: Test Personal Tools workspace
         run: |
-          swiftc -O MiniBrowserCC/Diagnostics.swift MiniBrowserCC/Models.swift MiniBrowserCC/VaultStorage.swift MiniBrowserCC/CCCLBImage.swift MiniBrowserCC/PersonalToolsWorkspace.swift Tests/PersonalToolsRegression.swift -o "$RUNNER_TEMP/personal-tools-tests"
+          swiftc -O MiniBrowserCC/Diagnostics.swift MiniBrowserCC/Models.swift MiniBrowserCC/VaultStorage.swift MiniBrowserCC/DataBackup.swift MiniBrowserCC/CCCLBImage.swift MiniBrowserCC/PersonalToolsWorkspace.swift Tests/PersonalToolsRegression.swift -o "$RUNNER_TEMP/personal-tools-tests"
           "$RUNNER_TEMP/personal-tools-tests"
           node Tests/PersonalToolsRoutingRegression.js
 
@@ -111,8 +111,34 @@ jobs:
 
       - name: Test Vault transaction and recovery
         run: |
-          swiftc -O MiniBrowserCC/Diagnostics.swift MiniBrowserCC/Models.swift MiniBrowserCC/VaultStorage.swift MiniBrowserCC/CCCLBImage.swift Tests/VaultRegression.swift -o "$RUNNER_TEMP/vault-tests"
+          swiftc -O MiniBrowserCC/Diagnostics.swift MiniBrowserCC/Models.swift MiniBrowserCC/VaultStorage.swift MiniBrowserCC/DataBackup.swift MiniBrowserCC/CCCLBImage.swift Tests/VaultRegression.swift -o "$RUNNER_TEMP/vault-tests"
           "$RUNNER_TEMP/vault-tests" "$RUNNER_TEMP/vault-fixtures"
+
+      - name: Check out exact Phase 02 rollback reader
+        uses: actions/checkout@v5
+        with:
+          ref: 039cc7bca72cb424140c07389724869e1fe3fe67
+          path: phase02
+          persist-credentials: false
+          sparse-checkout: MiniBrowserCC
+
+      - name: Check out exact Phase 03 rollback reader
+        uses: actions/checkout@v5
+        with:
+          ref: d39bc497c2001bfc4579fe8d082a4510ac2bba76
+          path: phase03
+          persist-credentials: false
+          sparse-checkout: MiniBrowserCC
+
+      - name: Verify older Resource and Catalog readers
+        run: |
+          mkdir -p "$RUNNER_TEMP/resource-fixtures" "$RUNNER_TEMP/catalog-fixtures"
+          "$RUNNER_TEMP/state-tests" --resource-fixtures "$RUNNER_TEMP/resource-fixtures"
+          "$RUNNER_TEMP/state-tests" --catalog-fixtures "$RUNNER_TEMP/catalog-fixtures"
+          swiftc -O phase02/MiniBrowserCC/{Diagnostics,Models}.swift Tests/ResourceRollbackReader.swift -o "$RUNNER_TEMP/resource-rollback"
+          "$RUNNER_TEMP/resource-rollback" "$RUNNER_TEMP/resource-fixtures"
+          swiftc -O phase03/MiniBrowserCC/{Diagnostics,Models}.swift Tests/CatalogRollbackReader.swift -o "$RUNNER_TEMP/catalog-rollback"
+          "$RUNNER_TEMP/catalog-rollback" "$RUNNER_TEMP/catalog-fixtures"
 
       - name: Check out exact Phase 06 Vault rollback reader
         uses: actions/checkout@v5
@@ -126,6 +152,50 @@ jobs:
         run: |
           swiftc -O phase06/MiniBrowserCC/Diagnostics.swift phase06/MiniBrowserCC/Models.swift Tests/VaultRollbackReader.swift -o "$RUNNER_TEMP/vault-rollback"
           "$RUNNER_TEMP/vault-rollback" "$RUNNER_TEMP/vault-fixtures"
+
+      - name: Check out rejected Phase 07 v4 rollback reader
+        uses: actions/checkout@v5
+        with:
+          ref: 89947e4d787bc8ce6e3feba3246088e0dca47b91
+          path: phase07-v4
+          persist-credentials: false
+          sparse-checkout: MiniBrowserCC
+
+      - name: Verify Phase 07 v4 rejects Vault v5 primary and fallback
+        run: |
+          swiftc -O phase07-v4/MiniBrowserCC/{Diagnostics,Models,VaultStorage,CCCLBImage}.swift Tests/VaultRollbackReader.swift -o "$RUNNER_TEMP/v4-rollback"
+          "$RUNNER_TEMP/v4-rollback" "$RUNNER_TEMP/vault-fixtures"
+
+      - name: Check out exact final Phase 07 v5 reader
+        uses: actions/checkout@v5
+        with:
+          ref: 04c86d5b718ac8375241cbdc2fb41a72cdb329b7
+          path: phase07-final
+          persist-credentials: false
+          sparse-checkout: MiniBrowserCC
+
+      - name: Verify final Phase 07 reader reads portable P08 state and MCV2
+        run: |
+          swiftc -O phase07-final/MiniBrowserCC/{Diagnostics,Models,VaultStorage,CCCLBImage}.swift Tests/Phase07Reader.swift -o "$RUNNER_TEMP/v5-reader"
+          "$RUNNER_TEMP/v5-reader" "$RUNNER_TEMP/vault-fixtures"
+
+      - name: Check out exact MiniCC 1.4.0.5 writer and reader
+        uses: actions/checkout@v5
+        with:
+          ref: 52880ce476f9cbdc13f93ad5c892d56b26d7aba2
+          path: stable-1405
+          persist-credentials: false
+          sparse-checkout: MiniBrowserCC
+
+      - name: Verify historical writer migration, downgrade and portable MCV2 decoder
+        run: |
+          swiftc -O stable-1405/MiniBrowserCC/{Models,Diagnostics}.swift Tests/Historical1405.swift -o "$RUNNER_TEMP/stable-1405"
+          "$RUNNER_TEMP/stable-1405" fixture "$RUNNER_TEMP/historical"
+          "$RUNNER_TEMP/vault-tests" --historical "$RUNNER_TEMP/historical"
+          "$RUNNER_TEMP/stable-1405" downgrade "$RUNNER_TEMP/downgrade" "$RUNNER_TEMP/vault-fixtures/v5.json"
+          python3 Tools/decode_mcv2.py "$RUNNER_TEMP/vault-fixtures/portable.mcv" "$RUNNER_TEMP/decoded.jpg"
+          cmp "$RUNNER_TEMP/decoded.jpg" "$RUNNER_TEMP/vault-fixtures/expected.jpg"
+          if python3 Tools/decode_mcv2.py "$RUNNER_TEMP/vault-fixtures/portable.mcv" "$RUNNER_TEMP/decoded.jpg"; then exit 1; fi
 
       - name: Test diagnostics bounds and WebView scripts
         run: |

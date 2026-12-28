@@ -223,6 +223,19 @@ struct SettingsSheet: View {
                 }
 
                 Section {
+                    NavigationLink("Quản lý dữ liệu") { DataManagementView(store: store) }
+                    if store.clearNeedsVaultRecovery {
+                        Text("Chưa xóa tab. Kho còn giao dịch đang xử lý hoặc cần phục hồi.")
+                            .foregroundColor(.red)
+                        Button("Thử phục hồi Kho") {
+                            store.recoverVault { result in
+                                switch result {
+                                case .success: statusMsg = "Đã kiểm tra và phục hồi giao dịch Kho."
+                                case .failure(let error): statusMsg = error.message
+                                }
+                            }
+                        }
+                    }
                     Button("Xóa cache & dữ liệu web", role: .destructive) {
                         showClearWebDataConfirm = true
                     }

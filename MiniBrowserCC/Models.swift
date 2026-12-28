@@ -1204,7 +1204,7 @@ final class BrowserStore: ObservableObject {
             DispatchQueue.main.async { completion(result) }
         }
         guard intent.owner === self else { complete(.failure(.staleIntent)); return }
-        guard !isLoadingState, !recoveryRequired, !savesSuspended else {
+        guard !dataRestartRequired, !isLoadingState, !recoveryRequired, !savesSuspended else {
             complete(.failure(.unavailable))
             return
         }
@@ -1685,14 +1685,22 @@ final class BrowserStore: ObservableObject {
     private let beforeVaultEncoding: (() throws -> Void)?
     private var isLoadingState = true
     @Published private(set) var recoveryRequired = false
+    @Published private(set) var unsupportedStateFormat = false
     @Published private(set) var backupTabCount: Int?
     @Published private(set) var saveFailed = false
     private let documents: URL
+    private let dataGenerations: DataGenerations
+    private let generationReadable: Bool
+    @Published private(set) var dataRestartRequired = false
+    private var dataOperation: DataOperationCancellation?
+    private var preparedRestore: DataBackup.Prepared?
+    private var ccclbDataLease = false
     // Only accessed during startup/recovery and on the serial save queue.
     private var lastValidData: Data?
     private var lastValidMetadataVersion: Int?
     private var recoveryBackup: Data?
     @Published private(set) var clearBackupFailed = false
+    @Published private(set) var clearNeedsVaultRecovery = false
     private var backupURL: URL { stateURL.appendingPathExtension("bak") }
     private let basecoreBookmarkKey = "minicc_basecore_folder_bookmark"
 
@@ -1843,7 +1851,11 @@ final class BrowserStore: ObservableObject {
          diagnostics: Diagnostics = .shared, beforeVaultEncoding: (() throws -> Void)? = nil,
          beforeSnapshotEncoding: (() -> Void)? = nil) {
         self.diagnostics = diagnostics
-        self.documents = documents
+        let generations = DataGenerations(base: documents)
+        let selected = try? generations.current()
+        self.documents = selected ?? documents
+        self.dataGenerations = generations
+        self.generationReadable = selected != nil
         self.beforeSnapshotEncoding = beforeSnapshotEncoding
         self.beforeVaultEncoding = beforeVaultEncoding
         loadState()
@@ -3300,8 +3312,12 @@ final class BrowserStore: ObservableObject {
     }
 
     func clearAllData() {
-        guard !isLoadingState, !recoveryRequired else { return }
-        guard !vaultBusy else { clearBackupFailed = true; return }
+        guard !dataRestartRequired, !isLoadingState, !recoveryRequired else { return }
+        clearNeedsVaultRecovery = vaultBusy || !vaultReservations.isEmpty
+        if clearNeedsVaultRecovery {
+            diagnostics.count(.dataClearBlocked)
+            return
+        }
         if !pendingResourceSaves.isEmpty {
             flushSaveState()
             guard !saveFailed else {
@@ -3793,7 +3809,7 @@ final class BrowserStore: ObservableObject {
         cancelScheduledSave()
         saveDeadline = nil
         urgentSaveDeadline = nil
-        guard !isLoadingState, !recoveryRequired, dirtyRevision > acknowledgedRevision else { return nil }
+        guard !dataRestartRequired, !isLoadingState, !recoveryRequired, dirtyRevision > acknowledgedRevision else { return nil }
         diagnostics.quantity(.saveBacklog, dirtyRevision - acknowledgedRevision)
         diagnostics.quantity(.saveCoalesced, dirtyRevision > submittedRevision ? dirtyRevision - submittedRevision - 1 : 0)
         submittedRevision = dirtyRevision
@@ -3858,7 +3874,7 @@ final class BrowserStore: ObservableObject {
     }
 
     func resumeSaving() {
-        guard savesSuspended else { return }
+        guard savesSuspended, !dataRestartRequired else { return }
         savesSuspended = false
         retryAvailable = true
         if !saveInFlight, dirtyRevision > acknowledgedRevision { enqueueSave() }
@@ -3997,7 +4013,7 @@ final class BrowserStore: ObservableObject {
     }
 
     func retryLoad() {
-        guard recoveryRequired else { return }
+        guard recoveryRequired, !dataRestartRequired, generationReadable, dataOperation == nil else { return }
         loadState()
     }
 
@@ -4006,6 +4022,10 @@ final class BrowserStore: ObservableObject {
         defer { finishTabListUpdate() }
         let timing = diagnostics.begin(operation: true)
         defer { diagnostics.end(.stateRestore, timing) }
+        guard generationReadable else {
+            recoveryRequired = true
+            return
+        }
         do {
             var legacySource: Data?
             if let data = try readIfPresent(stateURL) {
@@ -4047,14 +4067,18 @@ final class BrowserStore: ObservableObject {
                     let migrated = saveQueue.sync {
                         write(loaded, revision: revision, operation: timing, rotateBackup: false)
                     }
-                    guard migrated else { throw StateError.changed }
+                    guard migrated else {
+                        diagnostics.count(.dataMigrationFailed)
+                        throw StateError.changed
+                    }
+                    diagnostics.count(.dataMigrationCompleted)
                     dirtyRevision = revision
                     submittedRevision = revision
                     acknowledgedRevision = revision
                 }
                 apply(loaded)
             } else {
-                guard try readIfPresent(backupURL) == nil, !recoveryRequired, !vaultRootPresent() else {
+                guard documents == dataGenerations.base, try readIfPresent(backupURL) == nil, !recoveryRequired, !vaultRootPresent() else {
                     throw StateError.invalid
                 }
                 bookmarks = Self.defaultBookmarks
@@ -4066,6 +4090,7 @@ final class BrowserStore: ObservableObject {
             basecoreBookmarkName = resolveBasecoreFolderURL()?.lastPathComponent
             isLoadingState = false
             recoveryRequired = false
+            unsupportedStateFormat = false
             backupTabCount = nil
             recoveryBackup = nil
             if lastValidData == nil || migratedHistory ||
@@ -4079,7 +4104,8 @@ final class BrowserStore: ObservableObject {
             }
             diagnostics.point(.metadataRecoveryRequired, in: timing)
             recoveryRequired = true
-            recoveryBackup = try? Data(contentsOf: backupURL)
+            if case StateError.unsupportedMetadata = error { unsupportedStateFormat = true }
+            recoveryBackup = unsupportedStateFormat ? nil : try? Data(contentsOf: backupURL)
             backupTabCount = recoveryBackup.flatMap { data in
                 guard let backup = try? Self.decode(data), !vaultFallbackBlocked(backup) else { return nil }
                 return backup.tabs.count
@@ -4090,7 +4116,7 @@ final class BrowserStore: ObservableObject {
     @Published private(set) var restoreFailed = false
 
     func restoreBackup() {
-        guard recoveryRequired, let backup = recoveryBackup else { return }
+        guard !dataRestartRequired, dataOperation == nil, !unsupportedStateFormat, recoveryRequired, let backup = recoveryBackup else { return }
         do {
             let snapshot = try Self.decode(backup)
             guard !vaultFallbackBlocked(snapshot), try Data(contentsOf: backupURL) == backup else { throw StateError.changed }
@@ -5262,13 +5288,14 @@ extension BrowserStore {
 
     private func beginVault(_ completion: (Result<Void, VaultError>) -> Void) -> Bool {
         guard !isLoadingState, !recoveryRequired, !savesSuspended else { completion(.failure(.unavailable)); return false }
-        guard !vaultBusy else { completion(.failure(.busy)); return false }
+        guard !vaultBusy, dataOperation == nil else { completion(.failure(.busy)); return false }
         vaultBusy = true
         return true
     }
 
     private func finishVault(_ result: Result<Void, VaultError>, completion: (Result<Void, VaultError>) -> Void) {
         vaultBusy = false
+        clearNeedsVaultRecovery = !vaultReservations.isEmpty && clearNeedsVaultRecovery
         switch result {
         case .success: diagnostics.count(.vaultCompleted)
         case .failure: diagnostics.count(.vaultFailed)
@@ -5464,5 +5491,284 @@ extension BrowserStore {
         } catch {
             return true
         }
+    }
+}
+
+
+extension BrowserStore {
+    struct DataSummary {
+        let tabs: Int
+        let bookmarks: Int
+        let resources: Int
+        let assets: Int
+        let jpegBytes: Int
+        let reservations: Int
+    }
+
+    func dataSummary() -> DataSummary {
+        DataSummary(tabs: tabs.count, bookmarks: bookmarks.count, resources: savedResources.count,
+                    assets: vaultSnapshotCache.count,
+                    jpegBytes: vaultSnapshotCache.reduce(0) { $0 + $1.capture.bytes },
+                    reservations: vaultReservations.count)
+    }
+
+    func acquireCCCLBDataLease() -> Bool {
+        guard !ccclbDataLease, dataOperation == nil, !dataRestartRequired else { return false }
+        ccclbDataLease = true
+        return true
+    }
+
+    func releaseCCCLBDataLease() { ccclbDataLease = false }
+
+    private static func backupCatalog(_ data: Data) throws -> DataBackup.Catalog {
+        let snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
+        do { try validate(snapshot) }
+        catch StateError.unsupportedMetadata { throw DataManagementError.unsupported }
+        guard let schema = snapshot.tabMetadataVersion, snapshot.visitedHashes != nil,
+              snapshot.pendingTabCloses?.isEmpty != false, snapshot.vaultReservations?.isEmpty != false else {
+            throw DataManagementError.invalid
+        }
+        let folders = snapshot.bookmarkFolders ?? []
+        let items = snapshot.bookmarks ?? []
+        let clean = sanitizeBookmarkTree(folders: folders, bookmarks: items)
+        guard Set(folders.map(\.id)).count == folders.count,
+              clean.0 == folders, clean.1 == items else { throw DataManagementError.invalid }
+        return DataBackup.Catalog(schema: schema, tabs: snapshot.tabs.count,
+                                  bookmarks: items.count, resources: snapshot.savedResources?.count ?? 0,
+                                  assets: snapshot.vaultAssets ?? [])
+    }
+
+    private var localBackupFolder: URL {
+        dataGenerations.base.appendingPathComponent("MiniCC-Backups", isDirectory: true)
+    }
+
+    func localDataBackups() -> [URL] {
+        let files = try? FileManager.default.contentsOfDirectory(at: localBackupFolder,
+                                                                includingPropertiesForKeys: nil,
+                                                                options: .skipsHiddenFiles)
+        return (files ?? []).filter { $0.pathExtension == "miniccbackup" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    private func beginDataOperation(requireDurable: Bool, restoring: Bool = false, inspecting: Bool = false) throws -> DataOperationCancellation {
+        guard !dataRestartRequired else { throw DataManagementError.restart }
+        guard !unsupportedStateFormat else { throw DataManagementError.unsupported }
+        if recoveryRequired || closedHistoryReadFailed {
+            // An unreadable Vault catalog could own accepted reservations
+            // that are absent from the journal. Keep it in recovery.
+            guard restoring, generationReadable, !vaultRootPresent(),
+                  !recoveryRequired || backupTabCount != nil else { throw DataManagementError.storage }
+        }
+        guard dataOperation == nil, !vaultBusy, !ccclbDataLease else { throw DataManagementError.busy }
+        guard inspecting || vaultReservations.isEmpty else { throw DataManagementError.pending }
+        if requireDurable, !recoveryRequired { try requireQuiescentDataset() }
+        let token = DataOperationCancellation()
+        dataOperation = token
+        return token
+    }
+
+    private func requireQuiescentDataset() throws {
+        guard pendingTabCloses.isEmpty, undoActions.isEmpty, pendingResourceSaves.isEmpty, pendingVault == nil,
+              !saveInFlight, !saveFailed, lastValidData != nil,
+              dirtyRevision == acknowledgedRevision, submittedRevision == acknowledgedRevision else {
+            throw DataManagementError.busy
+        }
+    }
+
+    private static func checkVaultInventory(_ entries: [(UUID?, VaultStorage.Entry?)], expected: Set<UUID>,
+                                            allowMissing: Bool = false) throws {
+        var found: Set<UUID> = []
+        for (id, type) in entries {
+            guard let type, let id else { throw VaultError.damaged }
+            guard type == .asset else { throw DataManagementError.pending }
+            guard expected.contains(id), found.insert(id).inserted else { throw VaultError.damaged }
+        }
+        if !allowMissing, expected != found { throw VaultError.missing }
+    }
+
+    struct DataInspection {
+        let pending: Int
+        let problem: Error?
+    }
+
+    func inspectData(completion: @escaping (Result<DataInspection, Error>) -> Void) throws -> DataOperationCancellation {
+        let token = try beginDataOperation(requireDurable: false, inspecting: true)
+        let storage = vaultStorage
+        let assets = vaultSnapshotCache
+        let accepted = Set(vaultReservations.keys)
+        let timing = diagnostics.begin()
+        vaultQueue.async {
+            let result = Result {
+                let entries = try storage.inventory()
+                let journals = entries.compactMap { id, type in type == .save || type == .delete ? id : nil }
+                let pending = accepted.union(journals).count
+                do {
+                    try token.check()
+                    guard pending == 0 else { throw DataManagementError.pending }
+                    try Self.checkVaultInventory(entries, expected: Set(assets.map(\.id)))
+                    for asset in assets {
+                        try token.check()
+                        try DataBackup.verify(storage.containerBytes(asset.id), asset: asset)
+                    }
+                    return DataInspection(pending: pending, problem: nil)
+                } catch {
+                    return DataInspection(pending: pending, problem: error)
+                }
+            }
+            DispatchQueue.main.async {
+                self.dataOperation = nil
+                self.diagnostics.end(.dataValidation, timing)
+                switch result {
+                case .success(let report):
+                    if let error = report.problem { self.recordDataFailure(error) }
+                case .failure(let error):
+                    self.recordDataFailure(error)
+                }
+                completion(result)
+            }
+        }
+        return token
+    }
+
+    private func recordDataFailure(_ error: Error) {
+        switch error {
+        case is CancellationError: diagnostics.count(.dataCancelled)
+        case DataManagementError.pending: diagnostics.count(.dataPendingRecovery)
+        case VaultError.missing: diagnostics.count(.dataAssetMissing)
+        case VaultError.damaged, DataManagementError.invalid, is DecodingError: diagnostics.count(.dataInvalid)
+        case VaultError.unsupported, DataManagementError.unsupported: diagnostics.count(.dataUnsupported)
+        default: diagnostics.count(.dataStorageFailure)
+        }
+    }
+
+    func createDataBackup(version: String, build: String,
+                          completion: @escaping (Result<URL, Error>) -> Void) throws -> DataOperationCancellation {
+        let token = try beginDataOperation(requireDurable: true)
+        let state = lastValidData!
+        let storage = vaultStorage
+        let folder = localBackupFolder
+        let timing = diagnostics.begin()
+        diagnostics.count(.dataBackupStarted)
+        vaultQueue.async {
+            let result = Result {
+                let catalog = try Self.backupCatalog(state)
+                try Self.checkVaultInventory(storage.inventory(), expected: Set(catalog.assets.map(\.id)))
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let id = UUID().uuidString.lowercased()
+                let partial = folder.appendingPathComponent(".partial-" + id)
+                let final = folder.appendingPathComponent("MiniCC-" + id + ".miniccbackup")
+                defer { try? FileManager.default.removeItem(at: partial) }
+                let bytes = try DataBackup.create(at: partial, state: state, catalog: catalog, source: storage,
+                                                  version: version, build: build, cancellation: token,
+                                                  decode: Self.backupCatalog)
+                try FileManager.default.moveItem(at: partial, to: final)
+                self.diagnostics.quantity(.dataBackupBytes, bytes)
+                return final
+            }
+            DispatchQueue.main.async {
+                self.dataOperation = nil
+                self.diagnostics.end(.dataValidation, timing)
+                switch result {
+                case .success: self.diagnostics.count(.dataBackupCompleted)
+                case .failure(let error):
+                    self.diagnostics.count(.dataBackupFailed)
+                    self.recordDataFailure(error)
+                }
+                completion(result)
+            }
+        }
+        return token
+    }
+
+    func prepareDataRestore(from url: URL,
+                            completion: @escaping (Result<DataBackup.Prepared, Error>) -> Void) throws -> DataOperationCancellation {
+        let token = try beginDataOperation(requireDurable: true, restoring: true)
+        let generations = dataGenerations
+        let storage = vaultStorage
+        let previousRoot = documents
+        let previousState = lastValidData
+        let previousAssets = vaultSnapshotCache
+        let revision = acknowledgedRevision
+        let timing = diagnostics.begin()
+        let accessing = url.startAccessingSecurityScopedResource()
+        vaultQueue.async {
+            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+            let result = Result {
+                try token.check()
+                try Self.checkVaultInventory(storage.inventory(), expected: Set(previousAssets.map(\.id)), allowMissing: true)
+                var previousVaultVerified = true
+                for asset in previousAssets {
+                    try token.check()
+                    do { try DataBackup.verify(storage.containerBytes(asset.id), asset: asset) }
+                    catch VaultError.missing { previousVaultVerified = false }
+                    catch VaultError.damaged { previousVaultVerified = false }
+                    catch VaultError.unsupported { previousVaultVerified = false }
+                }
+                let id = UUID()
+                let folder = try generations.createStaging(id)
+                do {
+                    let (manifest, catalog) = try DataBackup.coordinatedRead(url) { source in
+                        try DataBackup.inspect(source, staging: folder, cancellation: token, decode: Self.backupCatalog)
+                    }
+                    try generations.preparePreimage(selected: previousRoot, expectedState: previousState,
+                                                     vaultVerified: previousVaultVerified, in: folder,
+                                                     backupID: manifest.snapshotID)
+                    try token.check()
+                    return DataBackup.Prepared(id: id, root: folder, manifest: manifest, catalog: catalog,
+                                               revision: revision)
+                } catch {
+                    try? FileManager.default.removeItem(at: folder)
+                    throw error
+                }
+            }
+            DispatchQueue.main.async {
+                self.diagnostics.end(.dataValidation, timing)
+                if case .success(let prepared) = result, (try? token.check()) == nil {
+                    self.dataOperation = nil
+                    self.vaultQueue.async { try? FileManager.default.removeItem(at: prepared.root) }
+                    completion(.failure(CancellationError()))
+                    return
+                }
+                switch result {
+                case .success(let prepared):
+                    self.preparedRestore = prepared
+                    self.diagnostics.count(.dataRestoreValidated)
+                case .failure(let error):
+                    self.dataOperation = nil
+                    self.diagnostics.count(.dataRestoreFailed)
+                    self.recordDataFailure(error)
+                }
+                completion(result)
+            }
+        }
+        return token
+    }
+
+    func discardDataRestore() {
+        guard let preparedRestore else { return }
+        self.preparedRestore = nil
+        dataOperation = nil
+        vaultQueue.async { try? FileManager.default.removeItem(at: preparedRestore.root) }
+    }
+
+    func commitDataRestore(_ id: UUID, afterSelectorStaged: (() -> Void)? = nil) throws {
+        guard let preparedRestore, preparedRestore.id == id, let dataOperation else {
+            throw DataManagementError.invalid
+        }
+        try dataOperation.check()
+        if !recoveryRequired { try requireQuiescentDataset() }
+        guard preparedRestore.revision == acknowledgedRevision else {
+            discardDataRestore()
+            throw DataManagementError.staleRestore
+        }
+        // All writes already acknowledged. The old generation is the preimage:
+        // neither the pointer swap nor the new store writes into its directory.
+        try dataGenerations.commit(id, replacing: documents, afterSelectorStaged: afterSelectorStaged)
+        dataRestartRequired = true
+        savesSuspended = true
+        cancelScheduledSave()
+        self.preparedRestore = nil
+        self.dataOperation = nil
+        diagnostics.count(.dataRestoreCommitted)
     }
 }
