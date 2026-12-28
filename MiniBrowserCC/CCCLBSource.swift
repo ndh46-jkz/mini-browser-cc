@@ -7,6 +7,7 @@ struct CCCLBCandidate: Decodable, Identifiable {
     let duration: Double
     let width: Int
     let height: Int
+    let evidence: String
 
     var id: Int { index }
     var available: Bool { kind == "MP4" || kind == "HLS" }
@@ -14,44 +15,51 @@ struct CCCLBCandidate: Decodable, Identifiable {
 
 struct CCCLBSourceList {
     let rows: [CCCLBCandidate]
-    let hasFrames: Bool
 }
 
 struct CCCLBInput {
     let ticket: CCCLBLifecycle.Ticket
     let sourcePage: ExactResourceURL
     let sourceTab: TabID
-    let document: PersonalToolsWorkspace.DocumentIdentity
     let preset: CCCLBPreset
     let mediaURL: String
     let kind: String
+    let allowsSavingPage: Bool
 }
 
 @MainActor
 final class CCCLBSourceReader {
     private struct Response: Decodable {
         let href: String
-        let tooMany: Bool?
+        let status: String?
         let rows: [CCCLBCandidate]?
-        let hasFrames: Bool?
         let url: String?
         let kind: String?
     }
 
-    private static let world = WKContentWorld.world(name: "MiniCC.CCCLB.Source")
     private let workspace: PersonalToolsWorkspace
     private let presentation: PersonalToolsPresentation
     private let currentSource: () -> PersonalToolsWorkspace.Source?
+    private let blockedPatterns: () -> [String]
     private let mountedView: (TabID) -> WKWebView?
     private weak var inspectedView: WKWebView?
 
     init(workspace: PersonalToolsWorkspace, presentation: PersonalToolsPresentation,
          currentSource: @escaping () -> PersonalToolsWorkspace.Source?,
+         blockedPatterns: @escaping () -> [String],
          mountedView: @escaping (TabID) -> WKWebView?) {
         self.workspace = workspace
         self.presentation = presentation
         self.currentSource = currentSource
+        self.blockedPatterns = blockedPatterns
         self.mountedView = mountedView
+    }
+
+    func discardDiscovery(ticket: CCCLBLifecycle.Ticket) {
+        if let view = inspectedView {
+            MediaDiscovery.read(in: view, mode: "clear", token: ticket.job.uuidString) { _ in }
+        }
+        inspectedView = nil
     }
 
     func releaseAuthority() {
@@ -63,11 +71,11 @@ final class CCCLBSourceReader {
                   completion: @escaping (Result<CCCLBSourceList, CCCLBStop>) -> Void) {
         read(ticket: ticket, selection: -1, authority: authority) { result in
             completion(result.flatMap { response, _ in
-                if response.tooMany == true { return .failure(.tooMany) }
+                if response.status == "pending" { return .failure(.sourcePending) }
                 guard let rows = response.rows, rows.count <= 16, rows.contains(where: \.available) else {
                     return .failure(.unsupported)
                 }
-                return .success(.init(rows: rows, hasFrames: response.hasFrames == true))
+                return .success(.init(rows: rows))
             })
         }
     }
@@ -77,39 +85,51 @@ final class CCCLBSourceReader {
                  completion: @escaping (Result<CCCLBInput, CCCLBStop>) -> Void) {
         read(ticket: ticket, selection: candidate.index, authority: authority) { result in
             completion(result.flatMap { response, source in
-                guard let document = source.document, let raw = response.url, raw.utf8.count <= 4096,
-                      let parts = URLComponents(string: raw), let scheme = parts.scheme,
-                      ["https", "http"].contains(scheme), parts.host?.isEmpty == false,
-                      parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+                guard let raw = response.url, MediaDiscovery.httpURL(raw) != nil,
                       let kind = response.kind, kind == candidate.kind else { return .failure(.staleSource) }
+                // A directly opened locator can carry an opaque signature in
+                // its path. Only a distinct source page is durable provenance.
+                let isMediaPage = source.document?.directMediaType != nil || candidate.evidence == "direct" ||
+                    ExactResourceURL(raw) == source.pageURL
                 return .success(.init(ticket: ticket, sourcePage: source.pageURL, sourceTab: source.tabID,
-                                      document: document, preset: preset, mediaURL: raw, kind: kind))
+                                      preset: preset, mediaURL: raw, kind: kind,
+                                      allowsSavingPage: !isMediaPage))
             })
         }
     }
 
     private func read(ticket: CCCLBLifecycle.Ticket, selection: Int, authority: @escaping () -> Bool,
                       completion: @escaping (Result<(Response, PersonalToolsWorkspace.Source), CCCLBStop>) -> Void) {
-        guard ticket.workspace == workspace.id, authority(),
-              let source = presentation.validatedSource(for: workspace.id, against: currentSource()),
+        guard ticket.workspace == workspace.id, presentation.workspace?.id == workspace.id, authority() else {
+            completion(.failure(.staleSource))
+            return
+        }
+        let current = currentSource()
+        if selection == -1, let original = workspace.source, original.document == nil,
+           current?.tabID == original.tabID, current?.pageURL == original.pageURL {
+            completion(.failure(.sourcePending))
+            return
+        }
+        guard let source = presentation.validatedSource(for: workspace.id, against: current),
               let view = mountedView(source.tabID), selection == -1 || inspectedView === view else {
             completion(.failure(.staleSource))
             return
         }
-        guard let scriptURL = Bundle.main.url(forResource: "CCCLBDiscovery", withExtension: "js"),
-              let script = try? String(contentsOf: scriptURL, encoding: .utf8) else {
-            completion(.failure(.worker))
-            return
-        }
         if selection == -1 { inspectedView = view }
-        view.callAsyncJavaScript(script, arguments: ["token": ticket.job.uuidString, "selection": selection],
-                                 in: nil, in: Self.world,
-                                 completionHandler: { [weak self, weak view] (result: Result<Any, Error>) in
+        MediaDiscovery.read(in: view, mode: selection == -1 ? "capture" : "confirm",
+                            directType: source.document?.directMediaType,
+                            token: ticket.job.uuidString, selection: selection, blockedPatterns: blockedPatterns()) { [weak self, weak view] result in
             guard let self, authority() else { return }
             guard let view, self.mountedView(source.tabID) === view,
-                  self.presentation.validatedSource(for: self.workspace.id, against: self.currentSource()) == source,
-                  case .success(let value) = result,
-                  let dictionary = value as? [String: Any],
+                  self.presentation.validatedSource(for: self.workspace.id, against: self.currentSource()) == source else {
+                completion(.failure(.staleSource))
+                return
+            }
+            guard case .success(let value) = result else {
+                completion(.failure(.worker))
+                return
+            }
+            guard let dictionary = value as? [String: Any],
                   JSONSerialization.isValidJSONObject(dictionary),
                   let data = try? JSONSerialization.data(withJSONObject: dictionary), data.count <= 16_384,
                   let response = try? JSONDecoder().decode(Response.self, from: data),
@@ -117,8 +137,7 @@ final class CCCLBSourceReader {
                 completion(.failure(.staleSource))
                 return
             }
-            if selection != -1 { self.inspectedView = nil }
             completion(.success((response, source)))
-        })
+        }
     }
 }

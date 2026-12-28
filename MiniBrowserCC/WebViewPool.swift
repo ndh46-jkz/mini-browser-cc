@@ -416,6 +416,11 @@ final class WebViewPool: ObservableObject {
         publishPiPOwner()
     }
 
+    func directMediaType(for tabID: UUID, in view: WKWebView) -> String? {
+        guard mountedWebView(for: tabID) === view else { return nil }
+        return coordinators[tabID]?.directMediaType(in: view)
+    }
+
     func watchToolSource(for tabID: UUID) -> (() -> Void)? {
         guard let view = entries[tabID] else { return nil }
         return coordinators[tabID]?.watchToolSource(in: view)

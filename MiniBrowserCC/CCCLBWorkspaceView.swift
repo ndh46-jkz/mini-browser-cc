@@ -17,7 +17,8 @@ struct CCCLBWorkspaceView: View {
         _controller = StateObject(wrappedValue: CCCLBController(
             workspace: workspace,
             source: CCCLBSourceReader(workspace: workspace, presentation: presentation,
-                                      currentSource: currentSource, mountedView: mountedView),
+                                      currentSource: currentSource, blockedPatterns: { store.blockedMediaPatterns },
+                                      mountedView: mountedView),
             isPiPActive: isPiPActive, store: store, workspaceIsCurrent: { presentation.workspace?.id == workspace.id }
         ))
     }
@@ -81,7 +82,7 @@ struct CCCLBWorkspaceView: View {
                     Text(reason.message)
                     if controller.sourceReleased {
                         Text("Mở lại Công cụ cá nhân để chạy lần khác.").font(.footnote)
-                    } else if reason != .staleSource && reason != .unsupported && reason != .tooMany {
+                    } else if reason != .staleSource && reason != .sourcePending {
                         Button("Thử lại") {
                             candidate = nil
                             controller.start()
@@ -111,7 +112,7 @@ struct CCCLBWorkspaceView: View {
     private var selection: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let list = controller.candidates {
-                Text(list.rows.count > 1 ? "Video theo thứ tự trên trang" : "Chọn video").font(.headline)
+                Text("Chọn video").font(.headline)
                 ForEach(list.rows) { row in
                     Button {
                         candidate = row.index
@@ -119,9 +120,6 @@ struct CCCLBWorkspaceView: View {
                         Label(candidateTitle(row), systemImage: selected == row.index ? "largecircle.fill.circle" : "circle")
                     }
                     .disabled(!row.available)
-                }
-                if list.hasFrames {
-                    Text("CCCLB chỉ đọc video ở trang chính.").font(.footnote)
                 }
                 Picker("Số khung", selection: $preset) {
                     ForEach(CCCLBPreset.allCases, id: \.self) { preset in
@@ -140,14 +138,22 @@ struct CCCLBWorkspaceView: View {
 
     private var selected: Int? {
         if let candidate { return candidate }
-        if let rows = controller.candidates?.rows, rows.count == 1, rows[0].available { return rows[0].index }
+        if let row = controller.candidates?.rows.first, row.available { return row.index }
         return nil
     }
 
     private func candidateTitle(_ row: CCCLBCandidate) -> String {
         let title = "Video \(row.index + 1)"
         guard row.available else { return title + " · Không hỗ trợ" }
-        var detail = [title, row.kind]
+        let origin: String
+        switch row.evidence {
+        case "direct": origin = "Trang video"
+        case "timing": origin = "Tài nguyên đã tải"
+        case "html": origin = "HTML"
+        case "iframe": origin = "Khung nhúng"
+        default: origin = "Trình phát"
+        }
+        var detail = [title, row.kind, origin]
         if row.width > 0 && row.height > 0 { detail.append("\(row.width)×\(row.height)") }
         if row.duration > 0 && row.duration < Double(Int32.max) {
             detail.append(clock(row.duration))

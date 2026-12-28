@@ -47,12 +47,12 @@ private struct PersonalToolsSheet: View {
                     } label: {
                         Label("CCCLB", systemImage: "film")
                     }
-                    .disabled(workspace.source?.document == nil)
+                    .disabled(workspace.source == nil)
                 } footer: {
                     if workspace.source == nil {
                         Text("Mở Công cụ cá nhân từ trang chứa video.")
                     } else if workspace.source?.document == nil {
-                        Text("Trang nguồn chưa sẵn sàng. Hãy tải lại trang rồi thử lại.")
+                        Text("Trang nguồn đang tải hoặc chưa được WebKit xác nhận.")
                     }
                 }
                 NavigationLink {

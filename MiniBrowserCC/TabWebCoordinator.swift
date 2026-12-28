@@ -52,7 +52,20 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
     private(set) var pageEpoch = CallbackEpoch()
     private weak var committedNavigation: WKNavigation?
     private var finishedPageEpoch: UUID?
+    private var pendingMediaResponse: (url: ExactResourceURL, type: String)?
+    private var committedMedia: (epoch: UUID, type: String)?
     private var toolSourceWatch: (id: UUID, location: UUID)?
+
+    private func responseLocation(_ url: URL) -> ExactResourceURL {
+        // HTTP response URLs can omit the fragment of the document URL.
+        ExactResourceURL(String(url.absoluteString.prefix { $0 != "#" }))
+    }
+
+    func directMediaType(in view: WKWebView) -> String? {
+        guard observes(view), provisionalNavigation == nil, let committedMedia,
+              committedMedia.epoch == pageEpoch.value else { return nil }
+        return committedMedia.type
+    }
 
     func watchToolSource(in view: WKWebView) -> (() -> Void)? {
         guard observes(view) else { return nil }
@@ -73,9 +86,12 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
     }
 
     func readableToolDocument(in view: WKWebView) -> (epoch: UUID, location: UUID)? {
-        guard observes(view), finishedPageEpoch == pageEpoch.value,
-              currentNavigation == nil, provisionalNavigation == nil, !view.isLoading,
-              view.backForwardList.currentItem != nil, let toolSourceWatch else { return nil }
+        guard observes(view), provisionalNavigation == nil, let toolSourceWatch else { return nil }
+        let finished = finishedPageEpoch == pageEpoch.value && currentNavigation == nil &&
+            !view.isLoading && view.backForwardList.currentItem != nil
+        // A committed main-frame media response can keep loading video data.
+        // Its navigation epoch and exact URL still apply before didFinish.
+        guard finished || directMediaType(in: view) != nil else { return nil }
         return (pageEpoch.value, toolSourceWatch.location)
     }
 
@@ -130,6 +146,8 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
 
     func invalidateObservers() {
         observedView = nil
+        pendingMediaResponse = nil
+        committedMedia = nil
         processRetry?.cancel()
         processRetry = nil
         imageGesture = nil
@@ -144,7 +162,15 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         invalidateObservers()
         observedView = webView
         observations = [
-            webView.observe(\.url) { [weak self] view, _ in self?.scheduleSnapshot(view, metadata: true) },
+            webView.observe(\.url, options: [.old, .new]) { [weak self] view, change in
+                guard let self else { return }
+                if self.committedMedia != nil {
+                    let old = (change.oldValue ?? nil)?.absoluteString ?? ""
+                    let new = (change.newValue ?? nil)?.absoluteString ?? ""
+                    if !old.utf8.elementsEqual(new.utf8) { self.committedMedia = nil }
+                }
+                self.scheduleSnapshot(view, metadata: true)
+            },
             webView.observe(\.title) { [weak self] view, _ in self?.scheduleSnapshot(view, metadata: true) },
             webView.observe(\.canGoBack) { [weak self] view, _ in self?.scheduleSnapshot(view) },
             webView.observe(\.estimatedProgress) { [weak self] view, _ in self?.scheduleSnapshot(view) },
@@ -180,6 +206,8 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
               restoring: Bool = false) -> WKNavigation? {
         guard observes(view) else { return nil }
         pageEpoch.invalidate()
+        pendingMediaResponse = nil
+        committedMedia = nil
         imageGesture = nil
         suppressMetadata = true
         provisionalNavigation = nil
@@ -311,6 +339,8 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         restoredTarget = nil
         linkGesture = nil
         committedNavigation = nil
+        pendingMediaResponse = nil
+        committedMedia = nil
         navigationTiming = Diagnostics.shared.begin(operation: true)
         Diagnostics.shared.point(.navigationStart, in: navigationTiming)
         commitTiming = nil
@@ -339,6 +369,13 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
         if currentNavigation != nil, navigationResponse.isForMainFrame,
            let http = navigationResponse.response as? HTTPURLResponse {
+            pendingMediaResponse = nil
+            if (200..<300).contains(http.statusCode), navigationResponse.canShowMIMEType,
+               let url = http.url, let mime = http.mimeType?.lowercased(),
+               ["video/mp4", "application/vnd.apple.mpegurl", "application/x-mpegurl",
+                "audio/mpegurl", "audio/x-mpegurl"].contains(mime) {
+                pendingMediaResponse = (responseLocation(url), mime)
+            }
             if let ctrl = selectedController(for: webView), ctrl.lastHTTPStatus != http.statusCode {
                 ctrl.lastHTTPStatus = http.statusCode
             }
@@ -380,6 +417,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         guard observedView === webView, let navigation, currentNavigation === navigation else { return }
+        pendingMediaResponse = nil
         provisionalNavigation = nil
         currentNavigation = nil
         promotion = nil
@@ -400,6 +438,8 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         guard observedView === webView, let navigation, currentNavigation === navigation else { return }
+        committedMedia = nil
+        pendingMediaResponse = nil
         provisionalNavigation = nil
         currentNavigation = nil
         promotion = nil
@@ -423,6 +463,10 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         scheduleSnapshot(webView, metadata: true)
         Diagnostics.shared.end(.navigationCommit, navigationTiming)
         committedNavigation = navigation
+        if let response = pendingMediaResponse, let url = webView.url, responseLocation(url) == response.url {
+            committedMedia = (pageEpoch.value, response.type)
+        }
+        pendingMediaResponse = nil
         commitTiming = Diagnostics.shared.begin(in: navigationTiming)
         bridge?.invalidateDocument()
         selectedController(for: webView)?.cancelStallTimer()
@@ -434,6 +478,8 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard observedView === webView else { return }
         Diagnostics.shared.count(.webContentTermination)
+        pendingMediaResponse = nil
+        committedMedia = nil
         imageGesture = nil
         pageEpoch.invalidate()
         provisionalNavigation = nil
@@ -550,7 +596,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
                 ctrl.lastNavStartAt = nil
             }
             if bridge?.store?.showMediaFloatingButton == true {
-                ctrl.scanMedia(blockedPatterns: bridge?.store?.blockedMediaPatterns ?? [])
+                ctrl.scanMedia(directType: directMediaType(in: webView), blockedPatterns: bridge?.store?.blockedMediaPatterns ?? [])
             }
         }
         if let store = bridge?.store, (!store.blockedAdDomains.isEmpty || !store.blockedMediaPatterns.isEmpty) {

@@ -52,6 +52,20 @@ struct PersonalToolsRegression {
             presentation.workspace = nil
             precondition(presentation.validatedSource(for: workspace.id, against: captured) == nil)
         }
+        // The same data lease and intent used while preparing a preview are
+        // read-only. In particular, an intent alone cannot create a Vault asset.
+        for _ in 0..<3 {
+            precondition(store.acquireCCCLBDataLease())
+            precondition(!store.acquireCCCLBDataLease())
+            do {
+                let intent = store.vaultIntent(job: UUID(), tab: source.id, source: source.exactResourceURL)
+                precondition(intent != nil && store.vaultRows().isEmpty)
+            }
+            store.releaseCCCLBDataLease()
+        }
+        let summary = store.dataSummary()
+        precondition(summary.resources == 0 && summary.assets == 0 && summary.reservations == 0)
+        precondition(!FileManager.default.fileExists(atPath: directory.appendingPathComponent(VaultStorage.directoryName).path))
         #if canImport(Combine)
         precondition(browserNotifications == 0)
         observation.cancel()
@@ -73,6 +87,21 @@ struct PersonalToolsRegression {
         let afterCoalescing = store.personalToolsSource(tabID: source.id, livePageURL: pageURL,
                                                        documentEpoch: epoch, webLocationRevision: UUID())
         precondition(presentation.validatedSource(for: observedID, against: afterCoalescing) == nil)
+        presentation.workspace = nil
+
+        // MIME provenance is bound to the same document and raw URL as the
+        // workspace. A response for a different location cannot supply it.
+        let direct = store.personalToolsSource(tabID: source.id, livePageURL: pageURL,
+                                               documentEpoch: epoch, webLocationRevision: observed,
+                                               selectionRevision: observed, directMediaType: "video/mp4")!
+        presentation.open(source: direct)
+        let directID = presentation.workspace!.id
+        precondition(presentation.validatedSource(for: directID, against: direct) == direct)
+        let reselected = store.personalToolsSource(tabID: source.id, livePageURL: pageURL,
+                                                   documentEpoch: epoch, webLocationRevision: observed,
+                                                   selectionRevision: UUID(), directMediaType: "video/mp4")
+        precondition(presentation.validatedSource(for: directID, against: reselected) == nil)
+        precondition(presentation.validatedSource(for: directID, against: currentSource(url: pageURL, epoch: UUID())) == nil)
         presentation.workspace = nil
 
         var releasedWatches = 0
