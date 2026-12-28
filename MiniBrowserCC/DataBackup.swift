@@ -47,8 +47,8 @@ final class DataOperationCancellation {
 enum DataBackup {
     static let stateName = "minibrowser_state.json"
     private static let magic = Data("MINICCB1".utf8)
-    private static let stateLimit = 64 * 1024 * 1024
-    private static let manifestLimit = 4 * 1024 * 1024
+    static let stateLimit = 64 * 1024 * 1024
+    static let manifestLimit = 4 * 1024 * 1024
     private static let fileLimit = 20_001
     private static let totalLimit: UInt64 = 32 * 1024 * 1024 * 1024
     static let scope = "MiniCC browser snapshot and committed MCV assets"
@@ -58,7 +58,7 @@ enum DataBackup {
         "Legacy Basecore, diagnostics, caches, transaction journals and older snapshots"
     ]
 
-    struct Member: Codable {
+    struct Member: Codable, Equatable {
         let asset: UUID?
         let bytes: Int
         let sha256: Data
@@ -91,6 +91,11 @@ enum DataBackup {
         let manifest: Manifest
         let catalog: Catalog
         let revision: UInt64
+        let selection: DataGenerations.Selection
+        let identity: DataGenerations.DirectoryIdentity
+        let preimage: DataGenerations.Preimage
+
+        var damagedPreimage: Bool { !preimage.browserVerified || !preimage.vaultVerified }
     }
 
     private static func uint64(_ value: UInt64) -> Data {
@@ -122,6 +127,22 @@ enum DataBackup {
         #else
         return try body(url)
         #endif
+    }
+
+    static func digest(_ data: Data) -> Data { Data(SHA256.hash(data: data)) }
+
+    static func boundedBytes(at url: URL, limit: Int) throws -> Data? {
+        guard let before = try DataGenerations.FileStamp.read(url, kind: mode_t(S_IFREG)) else { return nil }
+        let file = try regularFile(url)
+        defer { try? file.close() }
+        let length = try file.seekToEnd()
+        guard length <= limit else { throw DataManagementError.invalid }
+        try file.seek(toOffset: 0)
+        let bytes = try read(file, Int(length))
+        guard try DataGenerations.FileStamp.read(url, kind: mode_t(S_IFREG)) == before else {
+            throw DataManagementError.invalid
+        }
+        return bytes
     }
 
     static func regularFile(_ url: URL) throws -> FileHandle {
@@ -214,23 +235,7 @@ enum DataBackup {
         return length
     }
 
-    static func inspect(_ url: URL, staging: URL?, cancellation: DataOperationCancellation,
-                        decode: (Data) throws -> Catalog) throws -> (Manifest, Catalog) {
-        let file = try regularFile(url)
-        defer { try? file.close() }
-        let length = try file.seekToEnd()
-        guard length > 48, length <= totalLimit else { throw DataManagementError.invalid }
-        try file.seek(toOffset: length - 8)
-        let manifestBytes = try read(file, 8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
-        guard manifestBytes > 0, manifestBytes <= manifestLimit, manifestBytes <= length - 48 else {
-            throw DataManagementError.invalid
-        }
-        let manifestOffset = length - 40 - manifestBytes
-        try file.seek(toOffset: manifestOffset)
-        let bytes = try read(file, Int(manifestBytes))
-        let checksum = try read(file, 32)
-        guard checksum.elementsEqual(SHA256.hash(data: bytes)) else { throw DataManagementError.invalid }
-        let manifest = try JSONDecoder().decode(Manifest.self, from: bytes)
+    static func validateInventory(_ manifest: Manifest) throws -> (Set<UUID>, UInt64) {
         guard manifest.version == 1, manifest.mcvVersion == 2,
               [1, 2, 3, 5].contains(manifest.browserSchema) else { throw DataManagementError.unsupported }
         guard manifest.scope == scope, manifest.exclusions == exclusions,
@@ -249,6 +254,34 @@ enum DataBackup {
             payloadBytes += UInt64(entry.bytes)
             guard payloadBytes <= totalLimit else { throw DataManagementError.invalid }
         }
+        return (ids, payloadBytes)
+    }
+
+    static func verifiedMember(_ bytes: Data?, _ member: Member) throws -> Data {
+        guard let bytes, bytes.count == member.bytes, digest(bytes) == member.sha256 else {
+            throw DataManagementError.invalid
+        }
+        return bytes
+    }
+
+    static func inspect(_ url: URL, staging: URL?, cancellation: DataOperationCancellation,
+                        decode: (Data) throws -> Catalog) throws -> (Manifest, Catalog) {
+        let file = try regularFile(url)
+        defer { try? file.close() }
+        let length = try file.seekToEnd()
+        guard length > 48, length <= totalLimit else { throw DataManagementError.invalid }
+        try file.seek(toOffset: length - 8)
+        let manifestBytes = try read(file, 8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        guard manifestBytes > 0, manifestBytes <= manifestLimit, manifestBytes <= length - 48 else {
+            throw DataManagementError.invalid
+        }
+        let manifestOffset = length - 40 - manifestBytes
+        try file.seek(toOffset: manifestOffset)
+        let bytes = try read(file, Int(manifestBytes))
+        let checksum = try read(file, 32)
+        guard checksum.elementsEqual(SHA256.hash(data: bytes)) else { throw DataManagementError.invalid }
+        let manifest = try JSONDecoder().decode(Manifest.self, from: bytes)
+        let (ids, payloadBytes) = try validateInventory(manifest)
         guard payloadBytes + 8 == manifestOffset else { throw DataManagementError.invalid }
         if let staging { try enoughSpace(payloadBytes, at: staging) }
         try file.seek(toOffset: 0)
@@ -288,76 +321,142 @@ enum DataBackup {
     }
 }
 
-/// Only this small file selects a live generation. Incomplete staging and
-/// previously live roots are never selected implicitly or reclaimed here.
+/// A selected restore stays pending until its sealed contents pass validation
+/// on the next launch. A live selector refers to a mutable dataset thereafter.
 struct DataGenerations {
     let base: URL
     private var selector: URL { base.appendingPathComponent(".minicc-active-dataset") }
     var directory: URL { base.appendingPathComponent(".minicc-datasets", isDirectory: true) }
+    static let receiptName = ".restore-receipt"
+    static let sealName = ".restore-seal"
 
-    func root(_ id: UUID) -> URL {
-        directory.appendingPathComponent(id.uuidString.lowercased(), isDirectory: true)
+    struct Selection: Equatable {
+        let id: UUID?
+        let pendingDigest: Data?
+
+        var bytes: Data {
+            var bytes = Data(id?.uuidString.lowercased().utf8 ?? "".utf8)
+            if let pendingDigest {
+                bytes.append(0x0a)
+                bytes.append(pendingDigest)
+            }
+            return bytes
+        }
     }
 
-    func current() throws -> URL {
-        var info = stat()
-        if lstat(selector.path, &info) != 0 {
-            guard errno == ENOENT else { throw DataManagementError.storage }
-            return base
+    struct DirectoryIdentity: Equatable {
+        let device: UInt64
+        let inode: UInt64
+    }
+
+    struct FileStamp: Equatable {
+        let identity: DirectoryIdentity
+        let size: Int64
+        let modifiedSeconds: Int
+        let modifiedNanos: Int
+        let changedSeconds: Int
+        let changedNanos: Int
+
+        static func read(_ url: URL, kind: mode_t) throws -> Self? {
+            var info = stat()
+            if lstat(url.path, &info) != 0 {
+                if errno == ENOENT { return nil }
+                throw DataManagementError.storage
+            }
+            guard info.st_mode & mode_t(S_IFMT) == kind else { throw DataManagementError.invalid }
+            #if canImport(Darwin)
+            let modified = info.st_mtimespec
+            let changed = info.st_ctimespec
+            #else
+            let modified = info.st_mtim
+            let changed = info.st_ctim
+            #endif
+            return Self(identity: DirectoryIdentity(device: UInt64(truncatingIfNeeded: info.st_dev),
+                                                    inode: UInt64(truncatingIfNeeded: info.st_ino)),
+                        size: Int64(info.st_size), modifiedSeconds: modified.tv_sec,
+                        modifiedNanos: modified.tv_nsec, changedSeconds: changed.tv_sec, changedNanos: changed.tv_nsec)
         }
-        let file = try DataBackup.regularFile(selector)
-        defer { try? file.close() }
-        guard let bytes = try file.read(upToCount: 37), bytes.count == 36,
-              let text = String(data: bytes, encoding: .utf8), let id = UUID(uuidString: text),
-              text == id.uuidString.lowercased() else { throw DataManagementError.invalid }
-        let selected = root(id)
-        guard lstat(directory.path, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
-              lstat(selected.path, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
-              lstat(selected.appendingPathComponent(DataBackup.stateName).path, &info) == 0,
-              info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw DataManagementError.invalid }
-        return selected
+    }
+
+    struct PathCheck {
+        let url: URL
+        let kind: mode_t
+        let stamp: FileStamp?
+
+        init(_ url: URL, directory: Bool = false) throws {
+            self.url = url
+            self.kind = directory ? mode_t(S_IFDIR) : mode_t(S_IFREG)
+            self.stamp = try FileStamp.read(url, kind: kind)
+        }
+
+        func verify() throws {
+            guard try FileStamp.read(url, kind: kind) == stamp else { throw DataManagementError.staleRestore }
+        }
+    }
+
+    struct Preimage: Codable, Equatable {
+        let browserSHA256: Data?
+        let backupSHA256: Data?
+        let historySHA256: Data?
+        let assets: [DataBackup.Member]
+        let browserVerified: Bool
+        let vaultVerified: Bool
     }
 
     struct RestoreReceipt: Codable {
         let backupID: UUID
         let previousGeneration: UUID?
-        let previousBrowserSHA256: Data?
-        let previousVaultVerified: Bool
+        let preimage: Preimage
     }
 
-    func preparePreimage(selected: URL, expectedState: Data?, vaultVerified: Bool,
-                         in staged: URL, backupID: UUID) throws {
-        guard try current() == selected else { throw DataManagementError.storage }
-        let state = selected.appendingPathComponent(DataBackup.stateName)
-        var info = stat()
-        let previousDigest: Data?
-        if lstat(state.path, &info) == 0 {
-            let file = try DataBackup.regularFile(state)
-            defer { try? file.close() }
-            let length = try file.seekToEnd()
-            // A damaged browser-only root can be preserved as an opaque preimage.
-            guard length <= 64 * 1024 * 1024 else { throw DataManagementError.invalid }
-            try file.seek(toOffset: 0)
-            let bytes = try file.read(upToCount: Int(length) + 1) ?? Data()
-            guard bytes.count == length, expectedState.map({ $0 == bytes }) ?? true else {
-                throw DataManagementError.storage
-            }
-            previousDigest = Data(SHA256.hash(data: bytes))
-        } else {
-            guard errno == ENOENT, expectedState == nil else { throw DataManagementError.storage }
-            previousDigest = nil
+    private struct Seal: Codable {
+        let generation: UUID
+        let manifest: DataBackup.Manifest
+        let receiptSHA256: Data
+    }
+
+    struct VerifiedStage {
+        let state: Data
+        let checks: [PathCheck]
+        let assetChecks: [PathCheck]
+    }
+
+    func root(_ id: UUID) -> URL {
+        directory.appendingPathComponent(id.uuidString.lowercased(), isDirectory: true)
+    }
+
+    func root(for selection: Selection) -> URL { selection.id.map(root) ?? base }
+
+    func selection() throws -> Selection {
+        guard let bytes = try DataBackup.boundedBytes(at: selector, limit: 69) else {
+            return Selection(id: nil, pendingDigest: nil)
         }
-        let receipt = RestoreReceipt(backupID: backupID,
-                                     previousGeneration: selected == base ? nil : UUID(uuidString: selected.lastPathComponent),
-                                     previousBrowserSHA256: previousDigest,
-                                     previousVaultVerified: vaultVerified)
-        try DataBackup.writeFile(JSONEncoder().encode(receipt), to: staged.appendingPathComponent(".restore-receipt"))
+        guard bytes.count == 36 || (bytes.count == 69 && bytes[36] == 0x0a),
+              let text = String(data: bytes.prefix(36), encoding: .utf8),
+              let id = UUID(uuidString: text), text == id.uuidString.lowercased() else {
+            throw DataManagementError.invalid
+        }
+        _ = try identity(of: id)
+        let pending = bytes.count == 69 ? Data(bytes.suffix(32)) : nil
+        if pending == nil {
+            guard try FileStamp.read(root(id).appendingPathComponent(DataBackup.stateName), kind: mode_t(S_IFREG)) != nil else {
+                throw DataManagementError.invalid
+            }
+        }
+        return Selection(id: id, pendingDigest: pending)
+    }
+
+    func identity(of id: UUID) throws -> DirectoryIdentity {
+        guard try FileStamp.read(directory, kind: mode_t(S_IFDIR)) != nil,
+              let stamp = try FileStamp.read(root(id), kind: mode_t(S_IFDIR)) else {
+            throw DataManagementError.invalid
+        }
+        return stamp.identity
     }
 
     func createStaging(_ id: UUID) throws -> URL {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        var info = stat()
-        guard lstat(directory.path, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
+        guard try FileStamp.read(directory, kind: mode_t(S_IFDIR)) != nil else {
             throw DataManagementError.storage
         }
         let folder = root(id)
@@ -365,15 +464,98 @@ struct DataGenerations {
         return folder
     }
 
-    func commit(_ id: UUID, replacing expected: URL, afterSelectorStaged: (() -> Void)? = nil) throws {
-        guard try current() == expected else { throw DataManagementError.storage }
-        let next = root(id).appendingPathComponent(DataBackup.stateName)
-        let file = try DataBackup.regularFile(next)
-        try file.close()
-        let stagedSelector = directory.appendingPathComponent(".switch-" + id.uuidString.lowercased())
-        try DataBackup.writeFile(Data(id.uuidString.lowercased().utf8), to: stagedSelector)
-        defer { try? FileManager.default.removeItem(at: stagedSelector) }
+    func discard(_ staged: URL, id: UUID, identity: DirectoryIdentity) {
+        // Remove only the directory this operation created.
+        guard (try? self.identity(of: id)) == identity else { return }
+        try? FileManager.default.removeItem(at: staged)
+    }
+
+    func writeSeal(id: UUID, manifest: DataBackup.Manifest, receipt: RestoreReceipt) throws -> Selection {
+        let stage = root(id)
+        let receiptBytes = try JSONEncoder().encode(receipt)
+        let seal = Seal(generation: id, manifest: manifest, receiptSHA256: DataBackup.digest(receiptBytes))
+        let sealBytes = try JSONEncoder().encode(seal)
+        guard receiptBytes.count <= DataBackup.manifestLimit, sealBytes.count <= DataBackup.manifestLimit else {
+            throw DataManagementError.invalid
+        }
+        try DataBackup.writeFile(receiptBytes, to: stage.appendingPathComponent(Self.receiptName))
+        try DataBackup.writeFile(sealBytes, to: stage.appendingPathComponent(Self.sealName))
+        return Selection(id: id, pendingDigest: DataBackup.digest(sealBytes))
+    }
+
+    func validateStage(_ selected: Selection, cancellation: DataOperationCancellation,
+                       decode: (Data) throws -> DataBackup.Catalog) throws -> VerifiedStage {
+        guard let id = selected.id, let digest = selected.pendingDigest else { throw DataManagementError.invalid }
+        _ = try identity(of: id)
+        let folder = root(id)
+        let vault = folder.appendingPathComponent(VaultStorage.directoryName)
+        let sealURL = folder.appendingPathComponent(Self.sealName)
+        let receiptURL = folder.appendingPathComponent(Self.receiptName)
+        let stateURL = folder.appendingPathComponent(DataBackup.stateName)
+        let checks = try [PathCheck(directory, directory: true), PathCheck(folder, directory: true),
+                          PathCheck(vault, directory: true), PathCheck(sealURL), PathCheck(receiptURL), PathCheck(stateURL)]
+        try cancellation.check()
+        guard let sealBytes = try DataBackup.boundedBytes(at: sealURL, limit: DataBackup.manifestLimit),
+              DataBackup.digest(sealBytes) == digest,
+              let receiptBytes = try DataBackup.boundedBytes(at: receiptURL, limit: DataBackup.manifestLimit) else {
+            throw DataManagementError.invalid
+        }
+        let seal = try JSONDecoder().decode(Seal.self, from: sealBytes)
+        guard seal.generation == id, DataBackup.digest(receiptBytes) == seal.receiptSHA256 else {
+            throw DataManagementError.invalid
+        }
+        let receipt = try JSONDecoder().decode(RestoreReceipt.self, from: receiptBytes)
+        guard receipt.backupID == seal.manifest.snapshotID, receipt.previousGeneration != id else {
+            throw DataManagementError.invalid
+        }
+        let (ids, _) = try DataBackup.validateInventory(seal.manifest)
+        var names = Set([Self.sealName, Self.receiptName, DataBackup.stateName])
+        if !ids.isEmpty { names.insert(VaultStorage.directoryName) }
+        guard try Set(FileManager.default.contentsOfDirectory(atPath: folder.path)) == names else {
+            throw DataManagementError.invalid
+        }
+        let state = try DataBackup.verifiedMember(DataBackup.boundedBytes(at: stateURL, limit: DataBackup.stateLimit),
+                                                  seal.manifest.inventory[0])
+        let catalog = try decode(state)
+        guard catalog.schema == seal.manifest.browserSchema, Set(catalog.assets.map(\.id)) == ids else {
+            throw DataManagementError.invalid
+        }
+        let storage = VaultStorage(documents: folder)
+        let entries = try storage.inventory()
+        guard entries.count == ids.count, entries.allSatisfy({ id, kind in kind == .asset && id.map(ids.contains) == true }) else {
+            throw DataManagementError.invalid
+        }
+        let assets = Dictionary(uniqueKeysWithValues: catalog.assets.map { ($0.id, $0) })
+        var assetChecks: [PathCheck] = []
+        for member in seal.manifest.inventory.dropFirst() {
+            try cancellation.check()
+            guard let id = member.asset, let asset = assets[id] else { throw DataManagementError.invalid }
+            let assetURL = vault.appendingPathComponent(id.uuidString.lowercased() + ".asset")
+            let check = try PathCheck(assetURL)
+            let bytes = try DataBackup.verifiedMember(storage.containerBytes(id), member)
+            try DataBackup.verify(bytes, asset: asset)
+            assetChecks.append(check)
+        }
+        try checks.forEach { try $0.verify() }
+        try cancellation.check()
+        return VerifiedStage(state: state, checks: checks, assetChecks: assetChecks)
+    }
+
+    func switchSelection(to next: Selection, replacing expected: Selection, checks: [PathCheck],
+                         cancellation: DataOperationCancellation? = nil,
+                         afterSelectorStaged: (() -> Void)? = nil) throws {
+        let temporary = base.appendingPathComponent(".switch-" + UUID().uuidString.lowercased())
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        try DataBackup.writeFile(next.bytes, to: temporary)
         afterSelectorStaged?()
-        guard rename(stagedSelector.path, selector.path) == 0 else { throw DataManagementError.storage }
+        // A constant-sized path/metadata check on main follows background hashing.
+        // A second full verification precedes activation of a pending selection.
+        guard try selection() == expected else { throw DataManagementError.staleRestore }
+        try checks.forEach { try $0.verify() }
+        guard try DataBackup.boundedBytes(at: temporary, limit: 69) == next.bytes else {
+            throw DataManagementError.invalid
+        }
+        try cancellation?.check()
+        guard rename(temporary.path, selector.path) == 0 else { throw DataManagementError.storage }
     }
 }

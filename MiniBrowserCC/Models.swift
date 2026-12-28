@@ -1690,10 +1690,14 @@ final class BrowserStore: ObservableObject {
     @Published private(set) var saveFailed = false
     private let documents: URL
     private let dataGenerations: DataGenerations
-    private let generationReadable: Bool
+    private var selectedGeneration: DataGenerations.Selection?
+    private let beforeGenerationActivation: (() -> Void)?
+    @Published private(set) var dataActivating = false
+    var pendingDataActivation: Bool { selectedGeneration?.pendingDigest != nil }
     @Published private(set) var dataRestartRequired = false
     private var dataOperation: DataOperationCancellation?
     private var preparedRestore: DataBackup.Prepared?
+    private var validatingRestoreCommit = false
     private var ccclbDataLease = false
     // Only accessed during startup/recovery and on the serial save queue.
     private var lastValidData: Data?
@@ -1849,16 +1853,21 @@ final class BrowserStore: ObservableObject {
 
     init(documents: URL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0],
          diagnostics: Diagnostics = .shared, beforeVaultEncoding: (() throws -> Void)? = nil,
-         beforeSnapshotEncoding: (() -> Void)? = nil) {
+         beforeGenerationActivation: (() -> Void)? = nil, beforeSnapshotEncoding: (() -> Void)? = nil) {
         self.diagnostics = diagnostics
         let generations = DataGenerations(base: documents)
-        let selected = try? generations.current()
-        self.documents = selected ?? documents
+        let selected = try? generations.selection()
+        self.documents = selected.map(generations.root(for:)) ?? documents
         self.dataGenerations = generations
-        self.generationReadable = selected != nil
+        self.selectedGeneration = selected
+        self.beforeGenerationActivation = beforeGenerationActivation
         self.beforeSnapshotEncoding = beforeSnapshotEncoding
         self.beforeVaultEncoding = beforeVaultEncoding
-        loadState()
+        if let selected, selected.pendingDigest != nil {
+            activateRestoredData(selected)
+        } else {
+            loadState()
+        }
     }
 
     private static let defaultBookmarks = [
@@ -4013,22 +4022,54 @@ final class BrowserStore: ObservableObject {
     }
 
     func retryLoad() {
-        guard recoveryRequired, !dataRestartRequired, generationReadable, dataOperation == nil else { return }
-        loadState()
+        guard recoveryRequired, !dataRestartRequired, !dataActivating, let selectedGeneration,
+              dataOperation == nil else { return }
+        if selectedGeneration.pendingDigest != nil {
+            activateRestoredData(selectedGeneration)
+        } else {
+            loadState()
+        }
     }
 
-    private func loadState() {
+    private func activateRestoredData(_ pending: DataGenerations.Selection) {
+        dataActivating = true
+        let generations = dataGenerations
+        let beforeActivation = beforeGenerationActivation
+        vaultQueue.async {
+            let verified = Result {
+                let stage = try generations.validateStage(pending, cancellation: DataOperationCancellation(), decode: Self.backupCatalog)
+                beforeActivation?()
+                try stage.assetChecks.forEach { try $0.verify() }
+                return stage
+            }
+            DispatchQueue.main.async {
+                defer { self.dataActivating = false }
+                do {
+                    let stage = try verified.get()
+                    let live = DataGenerations.Selection(id: pending.id, pendingDigest: nil)
+                    try generations.switchSelection(to: live, replacing: pending, checks: stage.checks)
+                    self.selectedGeneration = live
+                    self.loadState(verifiedPrimary: stage.state)
+                } catch {
+                    self.recoveryRequired = true
+                    self.recordDataFailure(error)
+                }
+            }
+        }
+    }
+
+    private func loadState(verifiedPrimary: Data? = nil) {
         listMutationDepth += 1
         defer { finishTabListUpdate() }
         let timing = diagnostics.begin(operation: true)
         defer { diagnostics.end(.stateRestore, timing) }
-        guard generationReadable else {
+        guard let selectedGeneration, selectedGeneration.pendingDigest == nil else {
             recoveryRequired = true
             return
         }
         do {
             var legacySource: Data?
-            if let data = try readIfPresent(stateURL) {
+            if let data = try verifiedPrimary ?? readIfPresent(stateURL) {
                 var (loaded, decodedWithRepair) = try Self.decodeWithBookmarkRepair(data)
                 lastValidMetadataVersion = loaded.tabMetadataVersion
                 let rawFoldersCount = loaded.bookmarkFolders?.count ?? 0
@@ -5552,11 +5593,14 @@ extension BrowserStore {
 
     private func beginDataOperation(requireDurable: Bool, restoring: Bool = false, inspecting: Bool = false) throws -> DataOperationCancellation {
         guard !dataRestartRequired else { throw DataManagementError.restart }
-        guard !unsupportedStateFormat else { throw DataManagementError.unsupported }
-        if recoveryRequired || closedHistoryReadFailed {
+        guard let selectedGeneration, selectedGeneration.pendingDigest == nil, !dataActivating else {
+            throw DataManagementError.storage
+        }
+        guard inspecting || !unsupportedStateFormat else { throw DataManagementError.unsupported }
+        if !inspecting && (recoveryRequired || closedHistoryReadFailed) {
             // An unreadable Vault catalog could own accepted reservations
             // that are absent from the journal. Keep it in recovery.
-            guard restoring, generationReadable, !vaultRootPresent(),
+            guard restoring, !vaultRootPresent(),
                   !recoveryRequired || backupTabCount != nil else { throw DataManagementError.storage }
         }
         guard dataOperation == nil, !vaultBusy, !ccclbDataLease else { throw DataManagementError.busy }
@@ -5586,9 +5630,71 @@ extension BrowserStore {
         if !allowMissing, expected != found { throw VaultError.missing }
     }
 
+    enum BrowserIntegrity {
+        case verified, missing, corrupt, unexpected, unsupported, storage, historyUnreadable, checkAgain
+
+        var message: String {
+            switch self {
+            case .verified: return "Bản đã ghi khớp với dữ liệu trình duyệt đã xác nhận."
+            case .missing: return "Chưa có tệp dữ liệu trình duyệt trên đĩa."
+            case .corrupt: return "Tệp dữ liệu trình duyệt bị hỏng."
+            case .unexpected: return "Tệp dữ liệu trình duyệt đã thay đổi bên ngoài trình ghi."
+            case .unsupported: return "Phiên bản dữ liệu trình duyệt không được hỗ trợ."
+            case .storage: return "Không thể đọc tệp dữ liệu trình duyệt."
+            case .historyUnreadable: return "Không thể đọc lịch sử Đã mở cũ."
+            case .checkAgain: return "Trình duyệt đã ghi thêm dữ liệu trong lúc kiểm tra. Hãy kiểm tra lại."
+            }
+        }
+    }
+
+    enum BrowserSaveState {
+        case saved, unsaved, writing, failed, recovery
+
+        var message: String {
+            switch self {
+            case .saved: return "Trình ghi đã xác nhận các thay đổi trong phiên."
+            case .unsaved: return "Còn thay đổi trình duyệt chưa được ghi."
+            case .writing: return "Đang ghi thay đổi trình duyệt."
+            case .failed: return "Lần ghi dữ liệu trình duyệt gần nhất thất bại."
+            case .recovery: return "Trình ghi đang dừng để phục hồi."
+            }
+        }
+    }
+
     struct DataInspection {
-        let pending: Int
-        let problem: Error?
+        let browser: BrowserIntegrity
+        let writer: BrowserSaveState
+        let pending: Int?
+        let vaultProblem: Error?
+    }
+
+    private var browserSaveState: BrowserSaveState {
+        if recoveryRequired { return .recovery }
+        if saveFailed { return .failed }
+        if saveInFlight || submittedRevision > acknowledgedRevision { return .writing }
+        return dirtyRevision > acknowledgedRevision ? .unsaved : .saved
+    }
+
+    private static func inspectBrowserPrimary(at url: URL, expected: Data?, historyUnreadable: Bool) -> BrowserIntegrity {
+        do {
+            guard let bytes = try DataBackup.boundedBytes(at: url, limit: DataBackup.stateLimit) else { return .missing }
+            let snap = try JSONDecoder().decode(Snapshot.self, from: bytes)
+            try validate(snap)
+            let folders = snap.bookmarkFolders ?? []
+            let items = snap.bookmarks ?? []
+            let clean = sanitizeBookmarkTree(folders: folders, bookmarks: items)
+            guard clean.0 == folders, clean.1 == items else { return .corrupt }
+            guard bytes == expected else { return .unexpected }
+            return historyUnreadable ? .historyUnreadable : .verified
+        } catch StateError.unsupportedMetadata {
+            return .unsupported
+        } catch DataManagementError.storage {
+            return .storage
+        } catch is CocoaError {
+            return .storage
+        } catch {
+            return .corrupt
+        }
     }
 
     func inspectData(completion: @escaping (Result<DataInspection, Error>) -> Void) throws -> DataOperationCancellation {
@@ -5596,35 +5702,46 @@ extension BrowserStore {
         let storage = vaultStorage
         let assets = vaultSnapshotCache
         let accepted = Set(vaultReservations.keys)
+        let recovery = recoveryRequired
+        let historyUnreadable = closedHistoryReadFailed
+        let stateURL = self.stateURL
         let timing = diagnostics.begin()
-        vaultQueue.async {
-            let result = Result {
-                let entries = try storage.inventory()
-                let journals = entries.compactMap { id, type in type == .save || type == .delete ? id : nil }
-                let pending = accepted.union(journals).count
+        saveQueue.async {
+            let browser = Self.inspectBrowserPrimary(at: stateURL, expected: self.lastValidData, historyUnreadable: historyUnreadable)
+            let durable = self.persistedRevision
+            self.vaultQueue.async {
+                var pending: Int?
+                var vaultProblem: Error?
                 do {
                     try token.check()
+                    guard !recovery else { throw VaultError.unavailable }
+                    let entries = try storage.inventory()
+                    let journals = entries.compactMap { id, type in type == .save || type == .delete ? id : nil }
+                    pending = accepted.union(journals).count
                     guard pending == 0 else { throw DataManagementError.pending }
                     try Self.checkVaultInventory(entries, expected: Set(assets.map(\.id)))
                     for asset in assets {
                         try token.check()
                         try DataBackup.verify(storage.containerBytes(asset.id), asset: asset)
                     }
-                    return DataInspection(pending: pending, problem: nil)
                 } catch {
-                    return DataInspection(pending: pending, problem: error)
+                    vaultProblem = error
                 }
-            }
-            DispatchQueue.main.async {
-                self.dataOperation = nil
-                self.diagnostics.end(.dataValidation, timing)
-                switch result {
-                case .success(let report):
-                    if let error = report.problem { self.recordDataFailure(error) }
-                case .failure(let error):
-                    self.recordDataFailure(error)
+                let inspectedPending = pending
+                let inspectedVaultProblem = vaultProblem
+                DispatchQueue.main.async {
+                    self.dataOperation = nil
+                    self.diagnostics.end(.dataValidation, timing)
+                    if let error = inspectedVaultProblem { self.recordDataFailure(error) }
+                    let result = Result {
+                        try token.check()
+                        let integrity: BrowserIntegrity = browser == .verified && durable != self.acknowledgedRevision
+                            ? .checkAgain : browser
+                        return DataInspection(browser: integrity, writer: self.browserSaveState,
+                                              pending: inspectedPending, vaultProblem: inspectedVaultProblem)
+                    }
+                    completion(result)
                 }
-                completion(result)
             }
         }
         return token
@@ -5680,14 +5797,65 @@ extension BrowserStore {
         return token
     }
 
+    private struct CapturedPreimage {
+        let receipt: DataGenerations.Preimage
+        let checks: [DataGenerations.PathCheck]
+        let assetChecks: [DataGenerations.PathCheck]
+    }
+
+    private static func capturePreimage(in root: URL, assets: [VaultAsset], expectedPrimary: Data?,
+                                        browserVerified: Bool, matching expected: DataGenerations.Preimage? = nil,
+                                        cancellation: DataOperationCancellation) throws -> CapturedPreimage {
+        let primary = root.appendingPathComponent(DataBackup.stateName)
+        let fallback = primary.appendingPathExtension("bak")
+        let history = root.appendingPathComponent("seen_closed_hashes.json")
+        let vault = root.appendingPathComponent(VaultStorage.directoryName)
+        let storage = VaultStorage(documents: root)
+        let checks = try [DataGenerations.PathCheck(primary), DataGenerations.PathCheck(fallback),
+                          DataGenerations.PathCheck(history), DataGenerations.PathCheck(vault, directory: true)]
+        let state = try DataBackup.boundedBytes(at: primary, limit: DataBackup.stateLimit)
+        guard expectedPrimary.map({ $0 == state }) ?? true else { throw DataManagementError.staleRestore }
+        let backupHash = try DataBackup.boundedBytes(at: fallback, limit: DataBackup.stateLimit).map(DataBackup.digest)
+        let historyHash = try DataBackup.boundedBytes(at: history, limit: DataBackup.stateLimit).map(DataBackup.digest)
+        try checkVaultInventory(storage.inventory(), expected: Set(assets.map(\.id)), allowMissing: true)
+        var vaultVerified = expected?.vaultVerified ?? true
+        var members: [DataBackup.Member] = []
+        var assetChecks: [DataGenerations.PathCheck] = []
+        for asset in assets.sorted(by: { $0.id.uuidString < $1.id.uuidString }) {
+            try cancellation.check()
+            let assetURL = vault.appendingPathComponent(asset.id.uuidString.lowercased() + ".asset")
+            assetChecks.append(try DataGenerations.PathCheck(assetURL))
+            do {
+                let bytes = try storage.containerBytes(asset.id)
+                members.append(DataBackup.Member(asset: asset.id, bytes: bytes.count, sha256: DataBackup.digest(bytes)))
+                if expected == nil { try DataBackup.verify(bytes, asset: asset) }
+            } catch VaultError.missing {
+                vaultVerified = false
+            } catch VaultError.damaged {
+                // Only bounded readable files can be fingerprinted as damaged evidence.
+                guard members.last?.asset == asset.id else { throw VaultError.damaged }
+                vaultVerified = false
+            } catch VaultError.unsupported {
+                vaultVerified = false
+            }
+        }
+        let receipt = DataGenerations.Preimage(browserSHA256: state.map(DataBackup.digest), backupSHA256: backupHash,
+                                              historySHA256: historyHash, assets: members,
+                                              browserVerified: browserVerified, vaultVerified: vaultVerified)
+        try checks.forEach { try $0.verify() }
+        if let expected, expected != receipt { throw DataManagementError.staleRestore }
+        return CapturedPreimage(receipt: receipt, checks: checks, assetChecks: assetChecks)
+    }
+
     func prepareDataRestore(from url: URL,
                             completion: @escaping (Result<DataBackup.Prepared, Error>) -> Void) throws -> DataOperationCancellation {
         let token = try beginDataOperation(requireDurable: true, restoring: true)
         let generations = dataGenerations
-        let storage = vaultStorage
         let previousRoot = documents
         let previousState = lastValidData
         let previousAssets = vaultSnapshotCache
+        let previousSelection = selectedGeneration!
+        let browserVerified = !recoveryRequired && !closedHistoryReadFailed
         let revision = acknowledgedRevision
         let timing = diagnostics.begin()
         let accessing = url.startAccessingSecurityScopedResource()
@@ -5695,42 +5863,41 @@ extension BrowserStore {
             defer { if accessing { url.stopAccessingSecurityScopedResource() } }
             let result = Result {
                 try token.check()
-                try Self.checkVaultInventory(storage.inventory(), expected: Set(previousAssets.map(\.id)), allowMissing: true)
-                var previousVaultVerified = true
-                for asset in previousAssets {
-                    try token.check()
-                    do { try DataBackup.verify(storage.containerBytes(asset.id), asset: asset) }
-                    catch VaultError.missing { previousVaultVerified = false }
-                    catch VaultError.damaged { previousVaultVerified = false }
-                    catch VaultError.unsupported { previousVaultVerified = false }
-                }
+                guard try generations.selection() == previousSelection else { throw DataManagementError.staleRestore }
+                let preimage = try Self.capturePreimage(in: previousRoot, assets: previousAssets,
+                                                       expectedPrimary: previousState, browserVerified: browserVerified,
+                                                       cancellation: token)
+                try preimage.assetChecks.forEach { try $0.verify() }
                 let id = UUID()
                 let folder = try generations.createStaging(id)
+                let identity = try generations.identity(of: id)
                 do {
                     let (manifest, catalog) = try DataBackup.coordinatedRead(url) { source in
                         try DataBackup.inspect(source, staging: folder, cancellation: token, decode: Self.backupCatalog)
                     }
-                    try generations.preparePreimage(selected: previousRoot, expectedState: previousState,
-                                                     vaultVerified: previousVaultVerified, in: folder,
-                                                     backupID: manifest.snapshotID)
+                    guard try generations.identity(of: id) == identity else { throw DataManagementError.staleRestore }
+                    let receipt = DataGenerations.RestoreReceipt(backupID: manifest.snapshotID,
+                                                                 previousGeneration: previousSelection.id,
+                                                                 preimage: preimage.receipt)
+                    let selection = try generations.writeSeal(id: id, manifest: manifest, receipt: receipt)
                     try token.check()
-                    return DataBackup.Prepared(id: id, root: folder, manifest: manifest, catalog: catalog,
-                                               revision: revision)
+                    return DataBackup.Prepared(id: id, root: folder, manifest: manifest, catalog: catalog, revision: revision,
+                                               selection: selection, identity: identity, preimage: preimage.receipt)
                 } catch {
-                    try? FileManager.default.removeItem(at: folder)
+                    generations.discard(folder, id: id, identity: identity)
                     throw error
                 }
             }
             DispatchQueue.main.async {
                 self.diagnostics.end(.dataValidation, timing)
-                if case .success(let prepared) = result, (try? token.check()) == nil {
-                    self.dataOperation = nil
-                    self.vaultQueue.async { try? FileManager.default.removeItem(at: prepared.root) }
-                    completion(.failure(CancellationError()))
-                    return
-                }
                 switch result {
                 case .success(let prepared):
+                    if (try? token.check()) == nil {
+                        self.removeStaging(prepared)
+                        self.dataOperation = nil
+                        completion(.failure(CancellationError()))
+                        return
+                    }
                     self.preparedRestore = prepared
                     self.diagnostics.count(.dataRestoreValidated)
                 case .failure(let error):
@@ -5744,31 +5911,82 @@ extension BrowserStore {
         return token
     }
 
-    func discardDataRestore() {
-        guard let preparedRestore else { return }
-        self.preparedRestore = nil
-        dataOperation = nil
-        vaultQueue.async { try? FileManager.default.removeItem(at: preparedRestore.root) }
+    private func removeStaging(_ prepared: DataBackup.Prepared) {
+        let generations = dataGenerations
+        vaultQueue.async { generations.discard(prepared.root, id: prepared.id, identity: prepared.identity) }
     }
 
-    func commitDataRestore(_ id: UUID, afterSelectorStaged: (() -> Void)? = nil) throws {
-        guard let preparedRestore, preparedRestore.id == id, let dataOperation else {
+    func discardDataRestore() {
+        guard let preparedRestore else { return }
+        dataOperation?.cancel()
+        if validatingRestoreCommit { return }
+        self.preparedRestore = nil
+        dataOperation = nil
+        removeStaging(preparedRestore)
+    }
+
+    @discardableResult
+    func commitDataRestore(_ id: UUID, duringRevalidation: (() -> Void)? = nil,
+                           afterSelectorStaged: (() -> Void)? = nil,
+                           completion: @escaping (Result<Void, Error>) -> Void) throws -> DataOperationCancellation {
+        guard let prepared = preparedRestore, prepared.id == id, let token = dataOperation,
+              let previousSelection = selectedGeneration, !validatingRestoreCommit else {
             throw DataManagementError.invalid
         }
-        try dataOperation.check()
-        if !recoveryRequired { try requireQuiescentDataset() }
-        guard preparedRestore.revision == acknowledgedRevision else {
-            discardDataRestore()
-            throw DataManagementError.staleRestore
+        try token.check()
+        let generations = dataGenerations
+        let previousRoot = documents
+        let previousAssets = vaultSnapshotCache
+        validatingRestoreCommit = true
+        vaultQueue.async {
+            let verification = Result {
+                try token.check()
+                guard try generations.selection() == previousSelection,
+                      try generations.identity(of: id) == prepared.identity else {
+                    throw DataManagementError.staleRestore
+                }
+                let preimage = try Self.capturePreimage(in: previousRoot, assets: previousAssets, expectedPrimary: nil,
+                                                       browserVerified: prepared.preimage.browserVerified,
+                                                       matching: prepared.preimage, cancellation: token)
+                let stage = try generations.validateStage(prepared.selection, cancellation: token, decode: Self.backupCatalog)
+                duringRevalidation?()
+                try token.check()
+                try preimage.assetChecks.forEach { try $0.verify() }
+                try stage.assetChecks.forEach { try $0.verify() }
+                return stage.checks + preimage.checks
+            }
+            DispatchQueue.main.async {
+                let result = Result {
+                    let checks = try verification.get()
+                    guard self.dataOperation === token, self.preparedRestore?.id == id,
+                          self.selectedGeneration == previousSelection, prepared.revision == self.acknowledgedRevision else {
+                        throw DataManagementError.staleRestore
+                    }
+                    try token.check()
+                    if !self.recoveryRequired { try self.requireQuiescentDataset() }
+                    guard try generations.identity(of: id) == prepared.identity else {
+                        throw DataManagementError.staleRestore
+                    }
+                    // All writers are drained and main remains the sole scheduler
+                    // through the small selector rename. Startup verifies again.
+                    try generations.switchSelection(to: prepared.selection, replacing: previousSelection, checks: checks,
+                                                    cancellation: token, afterSelectorStaged: afterSelectorStaged)
+                    self.savesSuspended = true
+                    self.cancelScheduledSave()
+                    self.dataRestartRequired = true
+                    self.diagnostics.count(.dataRestoreCommitted)
+                }
+                self.validatingRestoreCommit = false
+                self.preparedRestore = nil
+                self.dataOperation = nil
+                if case .failure(let error) = result {
+                    self.removeStaging(prepared)
+                    self.diagnostics.count(.dataRestoreFailed)
+                    self.recordDataFailure(error)
+                }
+                completion(result)
+            }
         }
-        // All writes already acknowledged. The old generation is the preimage:
-        // neither the pointer swap nor the new store writes into its directory.
-        try dataGenerations.commit(id, replacing: documents, afterSelectorStaged: afterSelectorStaged)
-        dataRestartRequired = true
-        savesSuspended = true
-        cancelScheduledSave()
-        self.preparedRestore = nil
-        self.dataOperation = nil
-        diagnostics.count(.dataRestoreCommitted)
+        return token
     }
 }

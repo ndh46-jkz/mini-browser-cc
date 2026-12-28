@@ -6,7 +6,7 @@ struct DataManagementView: View {
     @ObservedObject var store: BrowserStore
     @State private var operation: DataOperationCancellation?
     @State private var checkingRecovery = false
-    @State private var knownPending: Int?
+    @State private var inspection: BrowserStore.DataInspection?
     @State private var result = "Chưa kiểm tra toàn vẹn trong phiên này."
     @State private var prepared: DataBackup.Prepared?
     @State private var picker: PickerMode?
@@ -35,15 +35,20 @@ struct DataManagementView: View {
                 LabeledContent("Dung lượng JPEG trong Kho", value: ByteCountFormatter.string(
                     fromByteCount: Int64(summary.jpegBytes), countStyle: .file))
                 LabeledContent("Lượt lưu đã xác nhận cần xử lý", value: String(summary.reservations))
-                if let knownPending {
-                    LabeledContent("Giao dịch Kho tại lần kiểm tra cuối", value: String(knownPending))
+                if let inspection {
+                    Text(inspection.browser.message)
+                    Text(inspection.writer.message)
+                    if let pending = inspection.pending {
+                        LabeledContent("Giao dịch Kho tại lần kiểm tra cuối", value: String(pending))
+                    }
+                    Text(inspection.vaultProblem.map(message) ?? "Tệp ảnh Kho khớp với danh mục MiniCC đang mở.")
                 }
                 Button("Kiểm tra dữ liệu") { inspect() }.disabled(busy)
                 Button("Thử phục hồi giao dịch Kho") {
                     checkingRecovery = true
                     store.recoverVault { response in
                         checkingRecovery = false
-                        knownPending = nil
+                        inspection = nil
                         show(response, success: "Đã kiểm tra và phục hồi giao dịch Kho.")
                     }
                 }.disabled(busy)
@@ -73,21 +78,17 @@ struct DataManagementView: View {
                     Text("MiniCC \(prepared.manifest.appVersion) · \(prepared.manifest.appBuild)")
                     Text("\(prepared.catalog.tabs) tab · \(prepared.catalog.bookmarks) dấu trang · \(prepared.catalog.resources) Resource · \(prepared.catalog.assets.count) ảnh")
                     Text("Thay toàn bộ dữ liệu trong phạm vi sao lưu. MiniCC giữ bộ dữ liệu hiện tại riêng. Sau khi xác nhận, hãy đóng hẳn MiniCC rồi mở lại.")
-                    Button("Thay thế dữ liệu MiniCC", role: .destructive) {
-                        do {
-                            try store.commitDataRestore(prepared.id)
-                            self.prepared = nil
-                            result = DataManagementError.restart.localizedDescription
-                        } catch {
-                            if case DataManagementError.staleRestore = error { self.prepared = nil }
-                            result = message(error)
-                        }
+                    if prepared.damagedPreimage {
+                        Text("Dữ liệu hiện tại có lỗi. MiniCC giữ riêng các tệp hiện có để cứu dữ liệu.")
                     }
+                    Button("Thay thế dữ liệu MiniCC", role: .destructive) {
+                        confirm(prepared)
+                    }.disabled(operation != nil)
                     Button("Hủy khôi phục", role: .cancel) {
                         store.discardDataRestore()
                         self.prepared = nil
                         result = "Đã hủy khôi phục."
-                    }
+                    }.disabled(operation != nil)
                 }
             }
 
@@ -129,7 +130,7 @@ struct DataManagementView: View {
         return DataManagementError.storage.localizedDescription
     }
 
-    private func show<T>(_ response: Result<T, Error>, success: String) {
+    private func show<T, Failure: Error>(_ response: Result<T, Failure>, success: String) {
         switch response {
         case .success: result = success
         case .failure(let error): result = message(error)
@@ -142,10 +143,10 @@ struct DataManagementView: View {
                 operation = nil
                 switch response {
                 case .success(let report):
-                    knownPending = report.pending
-                    result = report.problem.map(message) ?? "Dữ liệu và ảnh Kho đã qua kiểm tra toàn vẹn."
+                    inspection = report
+                    result = ""
                 case .failure(let error):
-                    knownPending = nil
+                    inspection = nil
                     result = message(error)
                 }
             }
@@ -164,6 +165,21 @@ struct DataManagementView: View {
             }
             result = "Đang tạo bản sao lưu…"
         } catch { result = message(error) }
+    }
+
+    private func confirm(_ prepared: DataBackup.Prepared) {
+        do {
+            operation = try store.commitDataRestore(prepared.id, completion: { response in
+                operation = nil
+                self.prepared = nil
+                show(response, success: DataManagementError.restart.localizedDescription)
+            })
+            result = "Đang kiểm tra lại dữ liệu trước khi khôi phục…"
+        } catch {
+            store.discardDataRestore()
+            self.prepared = nil
+            result = message(error)
+        }
     }
 
     private func prepare(_ url: URL) {

@@ -12,14 +12,20 @@ struct MiniBrowserCCApp: App {
     var body: some Scene {
         WindowGroup {
             Group {
-                if store.dataRestartRequired {
+                if store.dataActivating {
+                    ProgressView("Đang kiểm tra dữ liệu khôi phục…")
+                } else if store.dataRestartRequired {
                     Text(DataManagementError.restart.localizedDescription)
                         .multilineTextAlignment(.center)
                         .padding()
                 } else if store.recoveryRequired {
                     VStack(spacing: 16) {
                         Text("Không thể mở dữ liệu MiniCC").font(.headline)
-                        Text("Đã tạm dừng ghi dữ liệu. Hãy thử đọc lại trước khi khôi phục.")
+                        if store.pendingDataActivation {
+                            Text("Không thể xác minh bộ dữ liệu đã khôi phục. MiniCC giữ riêng bộ dữ liệu trước đó.")
+                        } else {
+                            Text("Đã tạm dừng ghi dữ liệu. Hãy thử đọc lại trước khi khôi phục.")
+                        }
                         Button("Thử đọc lại") { store.retryLoad() }
                         Button("Mở quản lý dữ liệu") { showDataManagement = true }
                             .sheet(isPresented: $showDataManagement) {
