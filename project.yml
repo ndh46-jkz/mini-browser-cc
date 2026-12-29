@@ -1,59 +1,21 @@
-name: MiniBrowserCC
-configs:
-  Debug: debug
-  Release: release
-  EADiagnostic: release
-options:
-  bundleIdPrefix: local.minibrowser
-  deploymentTarget:
-    iOS: "16.0"
+name: MediaLab
 targets:
-  MiniBrowserCC:
+  MediaLab:
     type: application
     platform: iOS
     deploymentTarget: "16.0"
     sources:
-      - path: MiniBrowserCC
-        excludes:
-          - "Info.plist"
+      - path: App
+      - path: Fixtures
+        type: folder
+        buildPhase: resources
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: local.minibrowser.cc.lab666
-        INFOPLIST_FILE: MiniBrowserCC/Info.plist
-        GENERATE_INFOPLIST_FILE: NO
-        MARKETING_VERSION: "6.6.6"
-        CURRENT_PROJECT_VERSION: "6060602"
-        SWIFT_VERSION: "5.9"
-        TARGETED_DEVICE_FAMILY: "1,2"
+        PRODUCT_BUNDLE_IDENTIFIER: local.minicc.research.medialab
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+        CURRENT_PROJECT_VERSION: "101"
+        MARKETING_VERSION: "0.1.0"
         CODE_SIGNING_ALLOWED: NO
-        CODE_SIGN_IDENTITY: ""
-      configs:
-        EADiagnostic:
-          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) MMS_DEVICE_DIAGNOSTIC"
-  MediaRuntimeTests:
-    type: bundle.unit-test
-    platform: iOS
-    sources:
-      - path: Tests/MediaRuntime
-        includes:
-          - MediaRuntimeTests.swift
-          - MMSIsolationTests.swift
-          - MMSDiagnosticLifecycleTests.swift
-    dependencies:
-      - target: MiniBrowserCC
-    settings:
-      base:
-        GENERATE_INFOPLIST_FILE: YES
-        SWIFT_VERSION: "5.9"
-        CODE_SIGNING_ALLOWED: NO
-      configs:
-        EADiagnostic:
-          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) MMS_DEVICE_DIAGNOSTIC"
-schemes:
-  MiniBrowserCC:
-    build:
-      targets:
-        MiniBrowserCC: all
-    test:
-      targets:
-        - MediaRuntimeTests
+        INFOPLIST_FILE: Info.plist
+        LAB_SHA: local

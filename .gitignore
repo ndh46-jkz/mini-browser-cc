@@ -1,8 +1,3 @@
-.DS_Store
+dist/
 *.xcodeproj/
-*.xcworkspace/
-DerivedData/
-build/
-*.ipa
-*.dSYM.zip
-*.dSYM
+.DS_Store

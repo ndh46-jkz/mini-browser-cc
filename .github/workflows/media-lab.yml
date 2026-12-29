@@ -1,0 +1,25 @@
+name: Media Lab unsigned
+on:
+  push:
+    branches: [lab/media-pip-v1]
+permissions:
+  contents: read
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: |
+          xcodebuild -version
+          command -v xcodegen || brew install xcodegen
+          xcodegen --version
+          bash build.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: MediaLab-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
