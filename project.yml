@@ -18,11 +18,11 @@ targets:
           - "Info.plist"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: local.minibrowser.cc
+        PRODUCT_BUNDLE_IDENTIFIER: local.minibrowser.cc.lab666
         INFOPLIST_FILE: MiniBrowserCC/Info.plist
         GENERATE_INFOPLIST_FILE: NO
-        MARKETING_VERSION: "1.4.5.8"
-        CURRENT_PROJECT_VERSION: "1040513"
+        MARKETING_VERSION: "6.6.6"
+        CURRENT_PROJECT_VERSION: "6060601"
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGNING_ALLOWED: NO

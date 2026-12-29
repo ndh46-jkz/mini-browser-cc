@@ -43,7 +43,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/page":
             data, mime = PAGE, "text/html; charset=utf-8"
         elif path == "/embedded":
-            data = f'<iframe src="http://localhost:{args.port}/player-frame"></iframe>'.encode()
+            data = f'<video preload="none" src="/flower.mp4?top=1"></video><iframe src="http://localhost:{args.port}/player-frame"></iframe>'.encode()
             mime = "text/html; charset=utf-8"
         elif path == "/player-frame":
             data, mime = b'<video preload="none" src="/flower.mp4?frame=a%2Fb"></video>', "text/html; charset=utf-8"

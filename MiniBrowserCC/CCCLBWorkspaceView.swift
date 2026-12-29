@@ -1,11 +1,16 @@
 import SwiftUI
 import UIKit
 import WebKit
+import UniformTypeIdentifiers
 
 struct CCCLBWorkspaceView: View {
     @StateObject private var controller: CCCLBController
     @State private var preset: CCCLBPreset = .sixteen
     @State private var candidate: Int?
+    @State private var removing = false
+    @State private var exporting = false
+    @State private var exportFailed = false
+    @State private var document = LabDocument()
     let workspace: PersonalToolsWorkspace
     let done: () -> Void
 
@@ -32,9 +37,16 @@ struct CCCLBWorkspaceView: View {
             }
             details
         }
-        .navigationTitle("CCCLB")
+        .navigationTitle("CCCLB · 6.6.6 LAB")
         .navigationBarTitleDisplayMode(.inline)
-        .navigationBarBackButtonHidden(controller.sourceReleased)
+        .navigationBarBackButtonHidden(true)
+        .fileExporter(isPresented: $exporting, document: document, contentType: .json,
+                      defaultFilename: "TRACE-LAB-666") { result in
+            if case .failure = result { exportFailed = true }
+        }
+        .confirmationDialog("Xóa lịch sử TRACE 6.6.6 trên máy?", isPresented: $removing) {
+            Button("Xóa TRACE LAB", role: .destructive) { controller.clearTrace() }
+        }
         .toolbar {
             ToolbarItemGroup(placement: .confirmationAction) {
                 if cancellable { Button("Hủy") { controller.cancel() } }
@@ -60,9 +72,34 @@ struct CCCLBWorkspaceView: View {
     private var details: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                if let run = controller.run {
+                    if showsPlayer {
+                        TimelineView(.periodic(from: .now, by: 1)) { _ in
+                            Text("Đã qua \(run.workerSeconds) giây · giới hạn \(run.jobLimit) giây")
+                                .font(.caption.monospacedDigit())
+                        }
+                    }
+                    Text(run.summary).font(.caption.monospacedDigit())
+                    Text("A\(run.attempt) · \(run.last)").font(.footnote).foregroundStyle(.secondary)
+                    if !run.effective.isEmpty {
+                        DisclosureGroup("Cấu hình thực · \(run.attempt) lượt") {
+                            Text(run.effective.joined(separator: "\n")).font(.caption.monospaced())
+                        }
+                    }
+                }
+                if !showsPlayer && !controller.confirming && controller.phase != .cleaning &&
+                    controller.phase != .acquiringSource {
+                    controls.disabled(controller.saveState == .saving)
+                }
+                if controller.canRetry && !showsPlayer {
+                    DisclosureGroup("URL đã xác nhận · chỉ xem tại máy") {
+                        Text(verbatim: controller.confirmedURL).font(.caption).privacySensitive()
+                    }
+                }
                 if let page = controller.preview?.sourcePage ?? workspace.source?.pageURL {
-                    Text("Trang nguồn").font(.headline)
-                    Text(verbatim: page.rawValue).font(.footnote).textSelection(.enabled)
+                    DisclosureGroup("Trang nguồn") {
+                        Text(verbatim: page.rawValue).font(.footnote).textSelection(.enabled)
+                    }
                 }
                 switch controller.phase {
                 case .idle:
@@ -80,15 +117,8 @@ struct CCCLBWorkspaceView: View {
                     if let preview = controller.preview { result(preview) }
                 case .stopped(let reason):
                     Text(reason.message)
-                    if controller.sourceReleased {
-                        Text("Mở lại Công cụ cá nhân để chạy lần khác.").font(.footnote)
-                    } else if reason != .staleSource && reason != .sourceUnanchored {
-                        Button("Dò lại") {
-                            candidate = nil
-                            controller.start()
-                        }
-                    }
                 }
+                if !showsPlayer { history }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding()
@@ -121,23 +151,85 @@ struct CCCLBWorkspaceView: View {
                     }
                     .disabled(!row.available)
                 }
-                Picker("Số khung", selection: $preset) {
-                    ForEach(CCCLBPreset.allCases, id: \.self) { preset in
-                        Text("\(preset.rawValue) khung").tag(preset)
-                    }
-                }
-                .pickerStyle(.segmented)
+                if let problem { Text(problem).foregroundStyle(.orange) }
                 Button("Lấy khung") {
                     if let selected { controller.confirm(candidate: selected, preset: preset) }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(selected == nil)
+                .disabled(selected == nil || problem != nil)
             }
         }
     }
 
+    private var problem: String? {
+        guard let row = controller.candidates?.rows.first(where: { $0.index == selected }) else { return nil }
+        return controller.unavailable(row)
+    }
+
+    private var controls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Stepper("Ca \(controller.testCase)", value: $controller.testCase, in: 1...999)
+            Picker("Mode", selection: $controller.mode) {
+                ForEach(LabMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.menu)
+            Picker("Số khung", selection: $preset) {
+                ForEach(CCCLBPreset.allCases, id: \.self) { preset in
+                    Text("\(preset.rawValue) khung").tag(preset)
+                }
+            }
+            .pickerStyle(.segmented)
+            if controller.phase != .selecting {
+                Toggle("Dò chủ động lần tới", isOn: $controller.activeScan)
+                if controller.activeScan {
+                    Text("Thử phát tắt tiếng 0,55 giây ở mỗi tài liệu. Có thể thay đổi vị trí phát.").font(.caption)
+                }
+                Toggle("TRACE chi tiết lần tới", isOn: $controller.detailed)
+                HStack {
+                    if controller.canRetry {
+                        Button("Thử lại cùng nguồn") {
+                            candidate = nil
+                            controller.retry(preset: preset)
+                        }.buttonStyle(.borderedProminent)
+                    }
+                    Button("Dò lại") { candidate = nil; controller.start() }.buttonStyle(.bordered)
+                }
+            } else {
+                Text("Bấm Hủy để đổi cách dò hoặc mức TRACE.").font(.caption)
+            }
+        }
+    }
+
+    private var history: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if controller.traceError || exportFailed {
+                Text("Lỗi đọc, ghi hoặc xuất TRACE. Kiểm tra tệp trước khi đóng.").foregroundStyle(.orange)
+            }
+            if !controller.archive.runs.isEmpty || controller.traceError {
+                HStack {
+                    Button("Xuất TRACE (\(controller.archive.runs.count))") {
+                        do {
+                            document = LabDocument(data: try controller.archive.export())
+                            exportFailed = false
+                            exporting = true
+                        } catch { exportFailed = true }
+                    }
+                    Spacer()
+                    Button("Xóa TRACE", role: .destructive) { removing = true }
+                        .disabled(cancellable || controller.phase == .cleaning || controller.saveState == .saving)
+                }
+                ForEach(controller.archive.runs) { run in
+                    DisclosureGroup(run.summary) {
+                        Text((run.effective + [run.last, "URL \(run.locator) · cleanup \(run.cleanup)"]).joined(separator: "\n"))
+                            .font(.caption.monospaced())
+                    }
+                }
+            }
+        }.font(.footnote)
+    }
+
     private var selected: Int? {
         if let candidate { return candidate }
+        if let row = controller.candidates?.rows.first(where: { $0.previous == true }) { return row.index }
         if let row = controller.candidates?.rows.first, row.available { return row.index }
         return nil
     }
@@ -154,7 +246,8 @@ struct CCCLBWorkspaceView: View {
         case "iframe": origin = "Khung nhúng"
         default: origin = "Trình phát"
         }
-        var detail = [title, row.kind, origin]
+        var detail = [title, row.kind, origin, row.embedded || row.nested == true ? "iframe" : "trang"]
+        if row.previous == true { detail.append("Trùng URL trước") }
         if row.width > 0 && row.height > 0 { detail.append("\(row.width)×\(row.height)") }
         if row.duration > 0 && row.duration < Double(Int32.max) {
             detail.append(clock(row.duration))
@@ -236,5 +329,16 @@ private struct CCCLBPlayer: UIViewRepresentable {
                 self.controller?.mountWorker(in: self)
             }
         }
+    }
+}
+
+
+private struct LabDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+    var data: Data
+    init(data: Data = Data()) { self.data = data }
+    init(configuration: ReadConfiguration) throws { data = configuration.file.regularFileContents ?? Data() }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
     }
 }

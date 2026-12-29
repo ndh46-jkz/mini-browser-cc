@@ -27,11 +27,13 @@ enum MediaDiscovery {
     @preconcurrency @MainActor
     static func read(in view: WKWebView, mode: String, directType: String? = nil, frame: WKFrameInfo? = nil,
                      token: String = "", selection: Int = -1, blockedPatterns: [String] = [],
+                     activeScan: Bool = false, previousURL: String = "",
                      completion: @escaping @MainActor @Sendable (Result<Any, Error>) -> Void) {
         guard let script else { completion(.failure(CCCLBStop.worker)); return }
         view.callAsyncJavaScript(script, arguments: ["mode": mode, "directType": directType ?? "",
                                                      "token": token, "selection": selection,
-                                                     "blockedPatterns": blockedPatterns, "embedded": frame != nil],
+                                                     "blockedPatterns": blockedPatterns, "embedded": frame != nil,
+                                                     "activeScan": activeScan, "previousURL": previousURL],
                                  in: frame, in: world, completionHandler: completion)
     }
 

@@ -2,7 +2,10 @@ import Foundation
 import WebKit
 
 struct CCCLBCandidate: Decodable, Identifiable {
-    let index: Int
+    var index: Int
+    var nested: Bool?
+    var previous: Bool?
+    var embedded: Bool { index >= 16 }
     let kind: String
     let duration: Double
     let width: Int
@@ -25,12 +28,15 @@ struct CCCLBInput {
     let mediaURL: String
     let kind: String
     let allowsSavingPage: Bool
+    var playbackDocument: String?
 }
 
 @MainActor
 final class CCCLBSourceReader {
     private struct Response: Decodable {
         let href: String
+        let documentURL: String?
+        let activation: String?
         let status: String?
         let rows: [CCCLBCandidate]?
         let url: String?
@@ -38,6 +44,9 @@ final class CCCLBSourceReader {
         let counts: [String: Int]?
     }
 
+    var activeScan = false
+    var previousURL = ""
+    var observe: ((String) -> Void)?
     private let workspace: PersonalToolsWorkspace
     private let presentation: PersonalToolsPresentation
     private let currentSource: () -> PersonalToolsWorkspace.Source?
@@ -104,17 +113,16 @@ final class CCCLBSourceReader {
                 self.attestedDirect = true
                 Diagnostics.shared.recordMediaCounts(["direct": 1])
                 Diagnostics.shared.count(.ccclbDiscoverySuccess)
-                let row = CCCLBCandidate(index: 0, kind: kind, duration: 0, width: 0, height: 0, evidence: "direct")
+                let row = CCCLBCandidate(index: 0, previous: self.previousURL.utf8.elementsEqual(source.pageURL.rawValue.utf8), kind: kind, duration: 0, width: 0, height: 0, evidence: "direct")
                 completion(.success(.init(rows: [row])))
                 return
             }
             self.read(ticket: ticket, source: source, selection: -1, authority: authority) { result in
                 if case .failure(.staleSource) = result { completion(.failure(.staleSource)); return }
                 let primary = try? result.get().0
-                // An already reported player frame can fill gaps in weak or
-                // empty top-document results, without navigation or page injection.
-                guard primary?.rows?.contains(where: { ["currentSrc", "video", "source", "direct"].contains($0.evidence) }) != true,
-                      let view = self.inspectedView, let frame = self.mediaFrame(source.tabID, view) else {
+                // Keep both token-bound snapshots even when the top document
+                // already has a strong match (e.g. a teaser).
+                guard let view = self.inspectedView, let frame = self.mediaFrame(source.tabID, view) else {
                     completion(result.flatMap { self.discoveryList($0.0) })
                     return
                 }
@@ -123,9 +131,15 @@ final class CCCLBSourceReader {
                     guard let view else { completion(.failure(.staleSource)); return }
                     if case .failure(.staleSource) = embedded { completion(.failure(.staleSource)); return }
                     if let response = try? embedded.get().0, let rows = response.rows, !rows.isEmpty {
-                        MediaDiscovery.read(in: view, mode: "clear", token: ticket.job.uuidString) { _ in }
                         self.inspectedFrameURL = ExactResourceURL(response.href)
-                        completion(self.discoveryList(response))
+                        let top = primary?.rows ?? []
+                        let child = rows.map { row -> CCCLBCandidate in
+                            var result = row
+                            result.index += 16
+                            return result
+                        }
+                        guard top.count <= 16, child.count <= 16 else { completion(.failure(.worker)); return }
+                        completion(.success(.init(rows: child + top)))
                     } else {
                         MediaDiscovery.read(in: view, mode: "clear", frame: frame, token: ticket.job.uuidString) { _ in }
                         self.probedFrame = nil
@@ -166,21 +180,21 @@ final class CCCLBSourceReader {
             }
             completion(.success(.init(ticket: ticket, sourcePage: current.pageURL, sourceTab: current.tabID,
                                       preset: preset, mediaURL: current.pageURL.rawValue, kind: candidate.kind,
-                                      allowsSavingPage: false)))
+                                      allowsSavingPage: false, playbackDocument: current.pageURL.rawValue)))
             return
         }
-        read(ticket: ticket, source: inspectedSource, selection: candidate.index, frame: inspectedFrameURL == nil ? nil : probedFrame, authority: authority) { result in
+        read(ticket: ticket, source: inspectedSource, selection: candidate.index % 16, frame: candidate.embedded ? probedFrame : nil, authority: authority) { result in
             completion(result.flatMap { response, source in
                 guard let raw = response.url, MediaDiscovery.httpURL(raw) != nil,
                       let kind = response.kind, kind == candidate.kind else { return .failure(.staleSource) }
                 // A directly opened locator can carry an opaque signature in
                 // its path. Only a distinct source page is durable provenance.
                 let isMediaPage = source.directMediaType != nil ||
-                    (self.inspectedFrameURL == nil && candidate.evidence == "direct") ||
+                    (!candidate.embedded && candidate.evidence == "direct") ||
                     ExactResourceURL(raw) == source.pageURL
                 return .success(.init(ticket: ticket, sourcePage: source.pageURL, sourceTab: source.tabID,
                                       preset: preset, mediaURL: raw, kind: kind,
-                                      allowsSavingPage: !isMediaPage))
+                                      allowsSavingPage: !isMediaPage, playbackDocument: response.documentURL))
             })
         }
     }
@@ -245,7 +259,8 @@ final class CCCLBSourceReader {
         }
         MediaDiscovery.read(in: view, mode: selection == -1 ? "capture" : "confirm",
                             directType: frame == nil ? source.directMediaType : nil, frame: frame,
-                            token: ticket.job.uuidString, selection: selection, blockedPatterns: blockedPatterns()) { [weak self, weak view] result in
+                            token: ticket.job.uuidString, selection: selection, blockedPatterns: blockedPatterns(),
+                            activeScan: activeScan, previousURL: previousURL) { [weak self, weak view] result in
             guard let self, authority() else { return }
             guard let view, self.mountedView(source.tabID) === view,
                   self.presentation.workspace?.id == self.workspace.id,
@@ -278,6 +293,10 @@ final class CCCLBSourceReader {
                 Diagnostics.shared.count(.ccclbSourceStale)
                 completion(.failure(.staleSource))
                 return
+            }
+            if selection == -1 {
+                let activation = ["off","played","rejected","requested","skipped"].first { $0 == response.activation } ?? "unknown"
+                self.observe?("scan frame=\(frame != nil) rows=\(response.rows?.count ?? 0) activation=\(activation)")
             }
             completion(.success((response, current)))
         }

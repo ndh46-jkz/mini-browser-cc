@@ -74,8 +74,23 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
     private let kind: String
     private let preset: CCCLBPreset
     private let deadline: TimeInterval
+    private let playbackBase: URL?
+    private let pageBase: URL?
+    private let observe: (String) -> Void
+    private var plan: [LabMode]
+    private var mode: LabMode { plan[0] }
+    private var libraryOnly: Bool { kind == "HLS" && !mode.nativeOnly && (mode != .control || loopbackHLS) }
+    private let detailed: Bool
 
-    init(id: UUID, url: String, kind: String, sourcePage: ExactResourceURL, preset: CCCLBPreset, deadline: TimeInterval, event: @escaping (CCCLBWorker, Event) -> Void) {
+    init(id: UUID, url: String, kind: String, sourcePage: ExactResourceURL, preset: CCCLBPreset, deadline: TimeInterval,
+         mode: LabMode = .control, document: String? = nil, detailed: Bool = false,
+         observe: @escaping (String) -> Void = { _ in }, event: @escaping (CCCLBWorker, Event) -> Void) {
+        let base = document.flatMap(CCCLBPlaybackContext.httpsOrigin)
+        self.playbackBase = base
+        self.pageBase = CCCLBPlaybackContext.httpsOrigin(sourcePage.rawValue)
+        self.plan = mode.plan(hls: kind == "HLS", document: base != nil)
+        self.observe = observe
+        self.detailed = detailed
         self.id = id
         self.url = url
         self.kind = kind
@@ -89,6 +104,19 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
 
     func mount(in container: UIView) {
         guard webView == nil, event != nil, container.window != nil else { return }
+        if mode != .control {
+            sameOriginBase = mode == .top ? pageBase : mode.needsDocument ? playbackBase : nil
+            loopbackHLS = mode == .loop || mode == .loopRecent
+            triedHLS = libraryOnly
+        }
+        let context = loopbackHLS ? "loop" : sameOriginBase == nil ? "opaque" :
+            mode == .control || mode == .top ? "top" : "document"
+        let loader = libraryOnly ? (mode.progressive ? "progressive" : "default") : "native"
+        let policy = kind == "HLS" && sameOriginBase != nil && mode != .noReferrer ? "strict-origin-when-cross-origin" : "none"
+        let gate = mode == .seekGate || mode == .control
+        let library = kind == "HLS" && !mode.nativeOnly ? mode.hlsFile : "none"
+        observe("boot \(mode.rawValue) context=\(context) loader=\(loader) lib=\(library) ref=\(policy) "
+            + "seekGate=\(gate) wait=\(mode.delay) load=\(mode == .control ? 15 : 35)")
         guard let file = Bundle.main.url(forResource: "CCCLBCapture", withExtension: "js"),
               let script = try? String(contentsOf: file, encoding: .utf8) else {
             send(.failure(.workerInit))
@@ -105,8 +133,8 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         cfg.preferences.javaScriptCanOpenWindowsAutomatically = false
         let handler = WeakHandler(self)
         cfg.userContentController.add(handler, contentWorld: Self.world, name: Self.messageName)
-        if kind == "HLS",
-           let file = Bundle.main.url(forResource: "ccclb-hls-1.7.5", withExtension: "js"),
+        if kind == "HLS", !mode.nativeOnly,
+           let file = Bundle.main.url(forResource: mode.hlsFile, withExtension: "js"),
            let hls = try? String(contentsOf: file, encoding: .utf8) {
             cfg.userContentController.addUserScript(.init(source: hls, injectionTime: .atDocumentEnd,
                                                           forMainFrameOnly: true, in: Self.world))
@@ -122,14 +150,20 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         view.frame = container.bounds
         view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         container.addSubview(view)
-        bootWorker(in: view)
+        if mode.delay == 0 { bootWorker(in: view) }
+        else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(mode.delay)) { [weak self, weak view] in
+                guard let self, let view, self.webView === view, self.event != nil else { return }
+                self.bootWorker(in: view)
+            }
+        }
     }
 
     private func bootWorker(in view: WKWebView) {
-        let media = sameOriginBase == nil ? "https: http:" : "'self'"
+        let media = sameOriginBase == nil || mode != .control ? "https: http:" : "'self'"
         let sources = kind == "HLS" ? "media-src \(media) blob:; connect-src https: http:" : "media-src \(media)"
         var body = Self.html.replacingOccurrences(of: "media-src https: http:", with: sources)
-        if kind == "HLS", sameOriginBase != nil {
+        if kind == "HLS", sameOriginBase != nil, mode != .noReferrer {
             // The verified base contains only the origin. Let the selected
             // origin receive its normal referrer for HLS media requests.
             body = body.replacingOccurrences(of: "no-referrer", with: "strict-origin-when-cross-origin")
@@ -170,7 +204,7 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
     }
 
     private func retryMediaContext(in view: WKWebView) -> Bool {
-        guard let verifiedOrigin, !retriedContext, event != nil, !beganCapture, !sawMetadata, !triedHLS,
+        guard mode == .control, let verifiedOrigin, !retriedContext, event != nil, !beganCapture, !sawMetadata, !triedHLS,
               let container = view.superview else { return false }
         Diagnostics.shared.count(.ccclbOriginFallback)
         retriedContext = true
@@ -188,6 +222,8 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
     }
 
     private func remount(from view: WKWebView, in container: UIView) {
+        bootDeadline?.cancel()
+        closeLoopbackServer()
         loaded = false
         boot = nil
         let content = view.configuration.userContentController
@@ -216,6 +252,10 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         completionHandler(trust ? .performDefaultHandling : .cancelAuthenticationChallenge, nil)
     }
 
+    func webView(_ view: WKWebView, didCommit navigation: WKNavigation!) {
+        if view === webView && navigation === boot { observe("commit") }
+    }
+
     func webView(_ view: WKWebView, didFinish navigation: WKNavigation!) {
         guard view === webView, navigation === boot, !loaded, event != nil else { return }
         loaded = true
@@ -229,6 +269,7 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
             completionHandler: { [weak self, weak view] (result: Result<Any, Error>) in
                 guard let self, let view, self.webView === view, self.event != nil, self.boot === navigation else { return }
                 guard case .success(let value) = result, value as? Bool == true else {
+                    self.observe("originOrScriptMismatch")
                     self.failBootstrap(in: view)
                     return
                 }
@@ -237,8 +278,15 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
                 self.boot = nil
                 self.closeLoopbackServer()
                 self.send(.initialized(sameOrigin: self.sameOriginBase != nil))
-                if self.loopbackHLS { self.send(.hlsEvidence(.milestone(.loopbackDocument))) }
-                self.startCapture(in: view)
+                if self.loopbackHLS && self.kind == "HLS" { self.send(.hlsEvidence(.milestone(.loopbackDocument))) }
+                self.observe("originChecked visible=\(view.window != nil && !view.isHidden) size=\(Int(view.bounds.width))x\(Int(view.bounds.height))")
+                if self.mode.delay == 0 { self.startCapture(in: view) }
+                else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self, weak view] in
+                        guard let self, let view, self.webView === view else { return }
+                        self.startCapture(in: view)
+                    }
+                }
             })
     }
 
@@ -246,9 +294,13 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         let remaining = deadline - ProcessInfo.processInfo.systemUptime
         guard event != nil else { return }
         guard remaining > 2 else { send(.failure(.timeout)); return }
-        view.callAsyncJavaScript("void window.ccclbCapture.start(url, kind, count, budgetMs, bundledOnly); return true;",
+        view.callAsyncJavaScript("void window.ccclbCapture.start(url, kind, count, budgetMs, bundledOnly, options); return true;",
                                  arguments: ["url": url, "kind": kind, "count": preset.rawValue,
-                                             "budgetMs": Int(remaining * 1000), "bundledOnly": loopbackHLS], in: nil, in: Self.world,
+                                             "budgetMs": Int(remaining * 1000), "bundledOnly": libraryOnly,
+                                             "options": ["strict": mode != .control, "trace": detailed,
+                                                         "progressive": mode.progressive,
+                                                         "relaxed": mode != .control && mode != .seekGate,
+                                                         "loadMs": mode == .control ? 15000 : 35000] as [String: Any]], in: nil, in: Self.world,
                                  completionHandler: { [weak self, weak view] (result: Result<Any, Error>) in
             guard let self, let view, self.webView === view, case .failure = result else { return }
             self.send(.failure(.workerInit))
@@ -275,6 +327,12 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
               let webView, message.webView === webView, controller === webView.configuration.userContentController,
               let body = message.body as? [String: Any], let phase = body["phase"] as? String else { return }
         switch phase {
+        case "lab":
+            if detailed, let signal = LabSignal.parse(body) { observe(signal) }
+        case "engine":
+            let version = ["1.5.20","1.7.5"].first { $0 == body["version"] as? String } ?? "unknown"
+            let player = body["hls"] as? Bool == true ? "hls-\(version) \(mode.progressive ? "progressive" : "default")" : "native"
+            observe("engine \(player) anonymous=\(body["anonymous"] as? Bool == true)")
         case "runtime":
             if let sample = body["sample"] as? [String: Any], JSONSerialization.isValidJSONObject(sample),
                let bytes = try? JSONSerialization.data(withJSONObject: sample), bytes.count <= 1024,
@@ -348,7 +406,19 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         }
     }
 
-    private func send(_ output: Event) { event?(self, output) }
+    private func send(_ output: Event) {
+        if case .failure(let reason) = output, event != nil, plan.count > 1,
+           !beganCapture, ![.protectedMedia, .timeout, .terminated, .canvasAccess].contains(reason),
+           deadline - ProcessInfo.processInfo.systemUptime > 5,
+           let view = webView, let container = view.superview {
+            observe("fallback \(reason)")
+            plan.removeFirst()
+            sawMetadata = false
+            remount(from: view, in: container)
+            return
+        }
+        event?(self, output)
+    }
 
     func stop(completion: @escaping () -> Void) {
         guard event != nil else { return }
@@ -365,7 +435,7 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         guard loaded else { detach(); return }
 
         // A dead/throttled WebContent process cannot hold the foreground slot.
-        let cutoff = DispatchWorkItem { [weak self] in self?.detach() }
+        let cutoff = DispatchWorkItem { [weak self] in self?.observe("cleanupCutoff"); self?.detach() }
         cleanupDeadline = cutoff
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500), execute: cutoff)
         webView.evaluateJavaScript("window.ccclbCapture?.cancel()", in: nil, in: Self.world) { [weak self] _ in

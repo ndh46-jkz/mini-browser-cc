@@ -13,14 +13,14 @@ assert.match(workerSource, /removeScriptMessageHandler/);
 assert.match(workerSource, /milliseconds\(500\)/);
 assert.match(workerSource, /webView\?\.removeFromSuperview\(\)/);
 assert.match(workerSource, /self\.sameOriginBase = origin/);
-assert.match(workerSource, /ccclb-hls-1\.7\.5/);
+assert.match(swift("CCCLBLab"), /ccclb-hls-1\.7\.5/);
 assert.match(workerSource, /blob:; connect-src https: http:/);
 assert.match(workerSource, /!retriedContext, event != nil, !beganCapture, !sawMetadata/);
 assert.doesNotMatch(workerSource, /BridgeManager|KeychainStore|WebViewPool|loadFileURL/);
 assert.deepEqual([...workerSource.matchAll(/URLRequest\(url: ([^,)]+)/g)].map(match => match[1]), ['url']);
 assert.match(workerSource, /URL\(string: root \+ route\)/);
 assert.match(swift('CCCLBLoopbackServer'), /requiredLocalEndpoint = \.hostPort\(host: "127\.0\.0\.1", port: \.any\)/);
-assert.doesNotMatch(read('CCCLBDiscovery'), /\.play\(|\.pause\(|currentTime|fetch\(|XMLHttpRequest|document\.cookie/);
+assert.doesNotMatch(read('CCCLBDiscovery'), /currentTime|fetch\(|XMLHttpRequest|document\.cookie/);
 for (const name of ['CCCLBController', 'CCCLBSource', 'CCCLBWorkspaceView']) {
     assert.doesNotMatch(swift(name), /saveResource|saveEntry|openNewTab|objectWillChange/);
 }
@@ -42,7 +42,7 @@ assert.match(swift('WebController'), /evaluateJavaScript\(MediaDiscovery\.lightw
 assert.match(swift('CCCLBSource'), /MediaDiscovery\.read\(in: view, mode: selection == -1 \? "capture" : "confirm"/);
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const discovery = new AsyncFunction('mode', 'directType', 'token', 'selection', 'blockedPatterns', 'embedded', read('CCCLBDiscovery'));
+const discovery = new AsyncFunction('mode', 'directType', 'token', 'selection', 'blockedPatterns', 'embedded', 'activeScan', 'previousURL', read('CCCLBDiscovery'));
 const ready = 'https://source.example/Page?v=%2f&z=1#Exact';
 const media = 'https://media.example/';
 function video(raw, options = {}) {
@@ -67,6 +67,30 @@ function showDocument(document, resources = []) {
     global.document = document;
 }
 async function discoveryFixtures() {
+    const chosen = media + 'probe.m3u8/?a=%2f';
+    let plays = 0;
+    const probe = video('', {
+        muted: false, playsInline: false, paused: true,
+        play() { plays++; this.currentSrc = chosen; this.paused = false; return Promise.resolve(); },
+        pause() { this.paused = true; }
+    });
+    showDocument(doc(ready, { videos: [probe] }));
+    document.defaultView = { origin: new URL(ready).origin };
+    const active = await discovery('capture', '', 'active', -1, [], false, true, chosen);
+    assert.equal(active.activation, 'played');
+    assert(active.rows[0].previous && probe.paused && !probe.muted && !probe.playsInline);
+    const confirmed = await run('confirm', 'active', 0);
+    assert.equal(confirmed.documentURL, ready);
+    assert.equal(confirmed.url, chosen);
+    document.defaultView.origin = 'null';
+    const passive = await discovery('capture', '', 'passive', -1, [], false, false, chosen.replace('%2f','%2F'));
+    assert(!passive.rows[0].previous);
+    assert.equal(plays, 1);
+    assert.equal((await run('confirm', 'passive', 0)).documentURL, '');
+    const during = discovery('capture', '', 'stop', -1, [], false, true, '');
+    await run('clear', 'stop');
+    assert.equal(await during, null);
+    assert(probe.paused && !probe.muted && !probe.playsInline);
     const networkURL = media + 'stream?x=%2F&y=hello%20world#exact';
     const abortedURL = media + 'expired.m3u8?x=%2F';
     const requests = [];

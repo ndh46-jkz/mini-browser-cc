@@ -28,7 +28,7 @@ struct CCCLBReport: Decodable {
         duration.isFinite && duration > 0 && frames.count == preset.rawValue &&
             frames.allSatisfy { $0.time.isFinite && (0...duration).contains($0.time) } &&
             frames.contains { $0.status == .valid } &&
-            [loadMs, captureMs, composeMs].allSatisfy { (0...240_000).contains($0) } &&
+            [loadMs, captureMs, composeMs].allSatisfy { (0...480_000).contains($0) } &&
             (0...preset.rawValue * 4).contains(recoveries)
     }
 }
@@ -154,7 +154,7 @@ enum CCCLBPlaybackContext {
         return pageOrigin
     }
 
-    private static func httpsOrigin(_ raw: String) -> URL? {
+    static func httpsOrigin(_ raw: String) -> URL? {
         guard var parts = URLComponents(string: raw), parts.scheme?.lowercased() == "https",
               let host = parts.host?.lowercased(), !host.isEmpty,
               parts.user == nil, parts.password == nil else { return nil }
@@ -200,7 +200,7 @@ struct CCCLBRuntimeEvidence: Decodable {
     var isValid: Bool {
         (0...4).contains(readyState) && (0...3).contains(networkState) && (0...4).contains(mediaError) &&
             elapsed.count <= Stage.allCases.count &&
-            elapsed.allSatisfy { Stage(rawValue: $0.key) != nil && (0...240_000).contains($0.value) }
+            elapsed.allSatisfy { Stage(rawValue: $0.key) != nil && (0...480_000).contains($0.value) }
     }
 }
 

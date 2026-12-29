@@ -6,6 +6,10 @@
     const emit = (phase, fields = {}) => {
         if (!state.stop) window.webkit.messageHandlers.ccclb.postMessage({ phase, ...fields });
     };
+    let lab = {};
+    const mark = (name, a = 0, b = 0, c = 0) => {
+        if (lab.trace) emit('lab', { name, a: Math.round(a) || 0, b: Math.round(b) || 0, c: Number.isFinite(c) ? Math.round(c) : 0 });
+    };
     const fail = code => { throw new Error(code); };
     let video = document.getElementById('v');
     let sleepTimer, rejectSleep, cancelFrame, grid;
@@ -85,9 +89,11 @@
             maxBufferLength: 1, maxMaxBufferLength: 2, backBufferLength: 0,
             // Use an anonymous fetch where hls.js can use FetchLoader.
             // XHR runs in this worker's separate ephemeral WebKit store.
-            progressive: true,
-            fetchSetup: (context, init) => new Request(context.url, { ...init, credentials: 'omit' }),
-            xhrSetup: xhr => { xhr.withCredentials = false; }
+            ...(lab.progressive === false ? {} : {
+                progressive: true,
+                fetchSetup: (context, init) => new Request(context.url, { ...init, credentials: 'omit' }),
+                xhrSetup: xhr => { xhr.withCredentials = false; }
+            })
         });
         hls = engine;
         hlsAttached = hlsManifestParsed = false;
@@ -99,6 +105,14 @@
                 emit('hlsMilestone', { point: value });
             }
         };
+        function transport(data) {
+            if (!lab.trace || reported.has('transport')) return;
+            const info = data?.networkDetails;
+            if (!info) return;
+            reported.add('transport');
+            mark('transport', typeof XMLHttpRequest !== 'undefined' && info instanceof XMLHttpRequest ? 1 :
+                typeof Response !== 'undefined' && info instanceof Response ? 2 : 0, info.status || 0);
+        }
         engine.on(Hls.Events.MEDIA_ATTACHED, () => {
             if (hls !== engine || state.stop) return;
             hlsAttached = true;
@@ -112,19 +126,34 @@
         for (const [event, value] of [[Hls.Events.MANIFEST_LOADED, 'manifestLoaded'],
             [Hls.Events.MANIFEST_PARSED, 'manifestParsed'], [Hls.Events.FRAG_LOADED, 'segmentLoaded'],
             [Hls.Events.FRAG_BUFFERED, 'segmentBuffered']]) {
-            engine.on(event, () => {
+            engine.on(event, (_, data) => {
                 if (hls !== engine) return;
+                if (value === 'manifestLoaded') transport(data);
                 if (value === 'manifestParsed') hlsManifestParsed = true;
                 point(value);
             });
         }
+        for (const [event, key] of [[Hls.Events.LEVEL_LOADED, 'levelLoaded'], [Hls.Events.AUDIO_TRACK_LOADED, 'audioLoaded']]) {
+            if (event) engine.on(event, () => { if (engine === hls && !reported.has(key)) {
+                reported.add(key);
+                mark(key);
+            } });
+        }
         engine.on(Hls.Events.ERROR, (_, data) => {
             if (hls !== engine || hlsFailure) return;
+            transport(data);
             const detail = data.details || '';
             const codec = /incompatibleCodecs|addCodec/i.test(detail);
             const phase = codec ? 'codec' : /^(manifest|level|audioTrack)/.test(detail) ? 'playlist'
                 : /^(frag|key)/.test(detail) ? 'segment' : 'media';
-            const status = data.response?.code ?? 0;
+            const status = data.response?.code ?? data.networkDetails?.status ?? 0;
+            if (lab.trace && !reported.has('detail:' + detail + !!data.fatal) && reported.size < 45) {
+                reported.add('detail:' + detail + !!data.fatal);
+                const parts = /^(manifest|level|audioTrack|frag|key|buffer)(LoadError|LoadTimeOut|ParsingError|IncompatibleCodecsError|AppendError|StalledError)?/.exec(detail);
+                emit('lab', { name: parts?.[1] || 'other', detail: parts?.[2] || 'other',
+                    a: Number.isInteger(status) ? status : 0, b: +!!data.fatal,
+                    c: data.type === Hls.ErrorTypes.NETWORK_ERROR ? 1 : data.type === Hls.ErrorTypes.MEDIA_ERROR ? 2 : 0 });
+            }
             // Report a failed request even when the library will retry it.
             // Each phase contributes at most one record per severity.
             const key = phase + (data.fatal ? ':fatal' : '');
@@ -136,12 +165,12 @@
             // Scriptable bounds recovery to non-manifest network or media failures.
             if (!codec && recoveries < 2) {
                 if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !/^manifest/i.test(detail)) {
-                    recoveries++;
+                    mark("recovery", ++recoveries);
                     engine.startLoad();
                     return;
                 }
                 if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hlsAttached) {
-                    recoveries++;
+                    mark("recovery", ++recoveries);
                     engine.recoverMediaError();
                     return;
                 }
@@ -149,7 +178,9 @@
             hlsFailure = codec ? 'unsupportedMedia' :
                 data.type === Hls.ErrorTypes.MEDIA_ERROR ? 'mediaDecode' : 'mediaLoad';
         });
+        mark("manifestRequest");
         engine.loadSource(url);
+        mark("attach");
         engine.attachMedia(player);
     }
 
@@ -165,15 +196,22 @@
             : video.canPlayType('video/mp4');
         if (!useHLS && !supported) fail('unsupportedMedia');
         // hls.js attaches a blob owned by this document. Its manifest and
-        // segment requests still go through the anonymous CORS loader above.
-        if (useHLS) video.removeAttribute('crossorigin');
+        // segment requests still use WebKit CORS enforcement.
+        const same = lab.strict && new URL(url).origin === window.origin;
+        if ((!lab.strict && useHLS) || same) video.removeAttribute('crossorigin');
         else video.crossOrigin = 'anonymous';
+        emit('engine', { hls: useHLS, anonymous: !!video.crossOrigin,
+            version: useHLS ? window.Hls.version : '' });
         video.muted = true;
         video.disablePictureInPicture = true;
         video.disableRemotePlayback = true;
         video.addEventListener('loadedmetadata', () => {
-            if (video === next) metadataSeen = true;
+            if (video === next) {
+                metadataSeen = true;
+                mark('metadata', video.videoWidth, video.videoHeight, video.duration * 1000);
+            }
         }, { once: true });
+        video.addEventListener('canplay', () => { if (video === next) mark('canPlay'); }, { once: true });
         video.addEventListener('encrypted', () => {
             if (video !== next) return;
             protectedMedia = true;
@@ -196,7 +234,7 @@
                 if (now() >= end && hasVideo && !seekable && !video.error && !protectedMedia && !state.stop)
                     fail('notSeekable');
                 check(end);
-                if (hasVideo && seekable) break;
+                if (hasVideo && (seekable || (lab.relaxed && Number.isFinite(video.duration) && video.duration > 0))) { mark('seekable', video.readyState, video.networkState, +seekable); break; }
                 await sleep(100);
             }
         } finally {
@@ -428,11 +466,12 @@
     }
 
     let started = false;
-    async function start(url, kind, count, budgetMs, bundledOnly = false) {
+    async function start(url, kind, count, budgetMs, bundledOnly = false, options = {}) {
+        if (!started) lab = options;
         if (started || state.stop) return false;
         started = true;
         const began = now();
-        const deadline = began + Math.min(240_000, budgetMs) - 2000;
+        const deadline = began + Math.min(lab.strict ? 480_000 : 240_000, budgetMs) - 2000;
         let loading = true;
         const Hls = window.Hls;
         const supportedHLS = kind === 'HLS' && Hls?.isSupported?.() === true;
@@ -440,8 +479,10 @@
         if (kind === 'HLS') emit('hlsCapability', { bundled: !!Hls, supported: supportedHLS,
             mse: typeof window.MediaSource === 'function', mms });
         try {
-            const loadEnd = () => Math.min(deadline, now() + 15_000);
-            if (bundledOnly) {
+            const loadEnd = () => Math.min(deadline, now() + (lab.loadMs || 15_000));
+            if (lab.strict && !bundledOnly) {
+                await openPlayer(url, kind, loadEnd());
+            } else if (bundledOnly) {
                 if (!supportedHLS) fail('unsupportedMedia');
                 useHLS = true;
                 await openPlayer(url, kind, loadEnd());
@@ -500,6 +541,7 @@
                     failures = 0;
                 }
                 try {
+                    mark('seek', i + 1, target * 1000);
                     state.shots[i] = await capture(target, Math.min(deadline, now() + 12_000), duration, recovered);
                     failures = 0;
                 } catch (exception) {
@@ -511,6 +553,7 @@
                     state.shots[i] = { time: target, status: 'missing' };
                     failures++;
                 }
+                mark(state.shots[i]?.status || 'missing', i + 1, state.shots[i]?.time * 1000, video.readyState);
                 emit('progress', { completed: i + 1 });
             }
             if (state.stop) return false;

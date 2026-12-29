@@ -139,6 +139,9 @@ final class MediaRuntimeTests: XCTestCase {
         }
         XCTAssertEqual(input.mediaURL, "http://localhost:8765/flower.mp4?frame=a%2Fb")
         XCTAssertEqual(input.sourcePage.rawValue, fixture + "/embedded")
+        XCTAssertEqual(input.playbackDocument, "http://localhost:8765/player-frame")
+        XCTAssertTrue(row.embedded)
+        XCTAssertTrue(list.rows.contains { !$0.embedded && $0.kind == "MP4" })
 
         _ = harness.coordinator.load(URLRequest(url: URL(string: fixture + "/empty.mp4")!), in: harness.view)
         try await waitFor { harness.controller.lastHTTPStatus == 204 }
@@ -180,6 +183,16 @@ final class MediaRuntimeTests: XCTestCase {
         try await waitForPhase(.previewReady, from: controller, stage: "worker capture and cleanup to preview", seconds: 45)
         XCTAssertNotNil(controller.preview)
         XCTAssertTrue(player.subviews.isEmpty)
+        let previousID = try XCTUnwrap(controller.run?.id)
+        controller.mode = .control
+        controller.retry(preset: .twelve)
+        try await waitForPhase(.loading, from: controller, stage: "same locator, fresh ticket")
+        XCTAssertEqual(controller.run?.locator, "equal")
+        XCTAssertEqual(controller.run?.parent, previousID)
+        XCTAssertNotEqual(controller.run?.id, previousID)
+        controller.cancel()
+        try await waitForPhase(.stopped(.user), from: controller, stage: "cancel replay")
+        XCTAssertTrue(controller.run?.cleanup == true)
         let data = harness.store.dataSummary()
         XCTAssertEqual(data.resources + data.assets + data.reservations, 0)
         XCTAssertTrue(harness.store.acquireCCCLBDataLease())
@@ -224,6 +237,20 @@ final class MediaRuntimeTests: XCTestCase {
         XCTAssertTrue(canceled.initialized)
         XCTAssertFalse(canceled.result)
         XCTAssertNil(canceled.failure)
+    }
+
+    @MainActor
+    func testLABPinnedPlayerAndDeniedCORS() async throws {
+        for mode in [LabMode.loop, .loopRecent] {
+            let run = try await capture(path: "/fixture.m3u8", kind: "HLS", mode: mode)
+            XCTAssertTrue(run.result, run.detail)
+            XCTAssertEqual(run.trace.filter { $0.hasPrefix("boot ") }.count, 1)
+            let version = mode == .loop ? "1.5.20" : "1.7.5"
+            XCTAssertTrue(run.trace.contains { $0.hasPrefix("engine hls-" + version) })
+        }
+        let denied = try await capture(path: "/denied.m3u8", kind: "HLS", mode: .loop)
+        XCTAssertFalse(denied.result)
+        XCTAssertEqual(denied.trace.filter { $0.hasPrefix("boot ") }.count, 1)
     }
 
     // Controlled experiment only. The candidate app does not use AVFoundation
@@ -363,6 +390,7 @@ final class MediaRuntimeTests: XCTestCase {
     }
 
     private struct CaptureRun {
+        var trace = [String]()
         var initialized = false
         var hlsFallback = false
         var sawMMS = false
@@ -409,14 +437,15 @@ final class MediaRuntimeTests: XCTestCase {
     }
 
     @MainActor
-    private func capture(path: String, kind: String, cancel: Bool = false) async throws -> CaptureRun {
+    private func capture(path: String, kind: String, cancel: Bool = false, mode: LabMode = .control) async throws -> CaptureRun {
         let window = try Harness.makeWindow()
         defer { window.isHidden = true }
         let view = try XCTUnwrap(window.rootViewController?.view)
         var run = CaptureRun()
         let worker = CCCLBWorker(id: UUID(), url: fixture + path, kind: kind,
                                  sourcePage: ExactResourceURL(fixture + "/page"),
-                                 preset: .twelve, deadline: ProcessInfo.processInfo.systemUptime + 45) { worker, event in
+                                 preset: .twelve, deadline: ProcessInfo.processInfo.systemUptime + 45,
+                                 mode: mode, detailed: true, observe: { run.trace.append($0) }) { worker, event in
             switch event {
             case .initialized: run.initialized = true
             case .hlsFallback: run.hlsFallback = true

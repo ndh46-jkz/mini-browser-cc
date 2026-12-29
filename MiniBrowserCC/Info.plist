@@ -5,7 +5,9 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>vi</string>
 	<key>CFBundleDisplayName</key>
-	<string>MiniCC</string>
+	<string>MiniCC 6.6.6 LAB</string>
+	<key>LabSourceSHA</key>
+	<string>$(LAB_SOURCE_SHA)</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>

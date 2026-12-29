@@ -5,6 +5,7 @@ function clear(snapshot) {
     clearTimeout(snapshot.expiry);
     snapshot.cancelWait?.();
     stopObserving(snapshot);
+    snapshot.restore?.();
     snapshot.entries = [];
     root[snapshot.slot] = null;
 }
@@ -171,12 +172,13 @@ function inspect(match, job) {
         // attributes and inline script text, without executing page code.
         const walker = doc.createTreeWalker(doc, 1);
         let node;
-        let budget = 96_000;
-        for (let i = 0; i < 240 && budget > 0 && (node = walker.nextNode()); i++) {
+        const deep = mode !== "links" && typeof activeScan !== "undefined" && activeScan;
+        let budget = deep ? 512_000 : 96_000;
+        for (let i = 0; i < (deep ? 1600 : 240) && budget > 0 && (node = walker.nextNode()); i++) {
             if (['VIDEO', 'AUDIO', 'SOURCE', 'IFRAME'].includes(node.tagName)) continue;
             const scan = raw => {
                 if (!raw || budget <= 0) return;
-                const text = raw.slice(0, Math.min(budget, 16_384)).replace(/\\\//g, '/').replace(/&amp;/gi, '&');
+                const text = raw.slice(0, Math.min(budget, deep ? 131_072 : 16_384)).replace(/\\\//g, '/').replace(/&amp;/gi, '&');
                 budget -= text.length;
                 if (!/\.(?:mp4|m3u8|webm|m4v|mov|mp3|m4a|ogg|wav|mpd)/i.test(text)) return;
                 let count = 0;
@@ -196,7 +198,7 @@ function inspect(match, job) {
             for (let j = 0; j < Math.min(node.attributes.length, 12); j++) scan(node.attributes[j].value);
             const textNode = node.firstChild;
             if (node.tagName === 'SCRIPT' && textNode?.nodeType === 3)
-                scan(textNode.substringData(0, Math.min(budget, 16_384)));
+                scan(textNode.substringData(0, Math.min(budget, deep ? 131_072 : 16_384)));
         }
     };
     visit(document, window, 0, []);
@@ -215,7 +217,15 @@ if (mode === 'confirm') {
     clear(snapshot);
     if (!valid || !entry || !entry.capture) return null;
     const [candidate] = inspect(entry);
-    return candidate?.capture ? { href, url: candidate.url, kind: candidate.kind } : null;
+    if (!candidate?.capture) return null;
+    // A sandboxed frame may have an HTTPS location but an opaque security origin.
+    let documentURL = '';
+    try {
+        const origin = candidate.doc.defaultView.origin;
+        if (origin !== 'null' && new URL(candidate.path).origin === origin)
+            documentURL = candidate.path;
+    } catch {}
+    return { href, url: candidate.url, kind: candidate.kind, documentURL };
 }
 
 const slot = mode === 'capture' ? 'mediaDiscoveryJob' : 'mediaLinkJob';
@@ -224,10 +234,30 @@ const snapshot = { slot, token, identity, entries: [], expiry: null, cancelWait:
 root[slot] = snapshot;
 snapshot.expiry = setTimeout(() => clear(snapshot), mode === 'capture' ? 305_000 : 4_000);
 let entries = inspect(undefined, snapshot);
-if (!entries.some(entry => entry.evidence === 'direct' && entry.capture)) {
+let activation = 'off';
+if (mode === 'capture' && typeof activeScan !== 'undefined' && activeScan) {
+    activation = 'skipped';
+    const player = Array.prototype.slice.call(document.getElementsByTagName('video'), 0, 16).find(v =>
+        v.paused && !v.ended && !v.mediaKeys && !v.srcObject && !v.seeking &&
+        v.webkitPresentationMode !== 'picture-in-picture' && v !== document.pictureInPictureElement);
+    if (player && !document.pictureInPictureElement) {
+        const muted = player.muted, inline = player.playsInline;
+        snapshot.restore = () => {
+            snapshot.restore = null;
+            player.pause();
+            player.muted = muted;
+            player.playsInline = inline;
+        };
+        player.muted = player.playsInline = true;
+        activation = 'requested';
+        try { player.play().then(() => { activation = 'played'; }, () => { activation = 'rejected'; }); }
+        catch { activation = 'rejected'; }
+    }
+}
+if (snapshot.restore || !entries.some(entry => entry.evidence === 'direct' && entry.capture)) {
     // Give the existing player a short settle window, even if a preliminary
     // candidate exists. Only weak or empty results need the later retry.
-    for (const delay of [350, 1_250]) {
+    for (const delay of [snapshot.restore ? 550 : 350, 1_250]) {
         await new Promise(resolve => {
             const timer = setTimeout(resolve, delay);
             snapshot.cancelWait = () => { clearTimeout(timer); resolve(); };
@@ -236,7 +266,8 @@ if (!entries.some(entry => entry.evidence === 'direct' && entry.capture)) {
             clear(snapshot);
             return null;
         }
-        entries = inspect(undefined, snapshot);
+        try { entries = inspect(undefined, snapshot); }
+        finally { snapshot.restore?.(); }
         if (entries.some(entry => entry.capture && entry.strong)) break;
     }
 }
@@ -250,13 +281,14 @@ if (mode === 'links') {
 const capturable = entries.filter(entry => entry.capture);
 if (!capturable.length) {
     clear(snapshot);
-    return { href, counts, status: document.readyState === 'loading' ? 'pending' : 'unsupported' };
+    return { href, counts, activation, status: document.readyState === 'loading' ? 'pending' : 'unsupported' };
 }
 snapshot.cancelWait = null;
 snapshot.entries = capturable.map(({ node, sourceNode, doc, chain, ...entry }) => ({
     ...entry, node: node ? new WeakRef(node) : null, sourceNode: sourceNode ? new WeakRef(sourceNode) : null,
     doc: new WeakRef(doc), chain: chain.map(frame => new WeakRef(frame))
 }));
-return { href, counts, rows: capturable.map(({ kind, duration, width, height, evidence }, index) => ({
+return { href, counts, activation, rows: capturable.map(({ kind, duration, width, height, evidence, url, chain }, index) => ({
+    nested: chain.length > 0, previous: typeof previousURL !== 'undefined' && previousURL === url,
     index, kind, duration, width, height, evidence
 })) };
