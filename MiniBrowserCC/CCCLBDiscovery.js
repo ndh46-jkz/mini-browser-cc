@@ -4,8 +4,13 @@ function clear(snapshot) {
     if (!snapshot || snapshot !== root[snapshot.slot]) return;
     clearTimeout(snapshot.expiry);
     snapshot.cancelWait?.();
+    stopObserving(snapshot);
     snapshot.entries = [];
     root[snapshot.slot] = null;
+}
+function stopObserving(snapshot) {
+    for (const record of snapshot.observers?.values() ?? []) record.observer?.disconnect();
+    snapshot.observers?.clear();
 }
 if (mode === 'clear') {
     for (const job of [root.mediaDiscoveryJob, root.mediaLinkJob]) {
@@ -13,7 +18,7 @@ if (mode === 'clear') {
     }
     return true;
 }
-if (window !== window.top) return null;
+if ((window !== window.top) !== (typeof embedded !== "undefined" && embedded)) return null;
 const stamp = () => [location.href, history.length, window.navigation?.currentEntry?.key ?? null];
 const identity = stamp();
 const current = () => stamp().every((value, index) => value === identity[index]);
@@ -33,11 +38,12 @@ function media(raw, base, type = '', attached = false) {
             'audio/mpegurl', 'audio/x-mpegurl'].includes(mime) ? 'HLS' :
             /\.mp4(?:\/|$)/.test(path) || mime === 'video/mp4' ? 'MP4' :
             attached || /\.(?:webm|m4v|mov|mp3|m4a|ogg|wav|mpd)$/.test(path) ? 'other' : '';
-        return kind ? { url: url.href, kind } : null;
+        const absolute = /^https?:\/\//i.test(raw) && raw === raw.trim() && !/[\u0000-\u001f\u007f]/.test(raw);
+        return kind ? { url: absolute ? raw : url.href, kind } : null;
     } catch { return null; }
 }
 
-function inspect(match) {
+function inspect(match, job) {
     const found = new Map();
     const restricted = new Set();
     let inspectedDocs = 0;
@@ -132,11 +138,34 @@ function inspect(match) {
             add(frame.getAttribute('src') || frame.getAttribute('data-src'), 'iframe', 7, frame);
             if (child && child !== doc) visit(child, frame.contentWindow, depth + 1, [...chain, frame]);
         }
-        const timing = win?.performance?.getEntriesByType('resource') ?? [];
-        for (let i = timing.length - 1; i >= Math.max(0, timing.length - 128); i--) {
-            const item = timing[i];
-            if (!excluded.has(item.name)) add(item.name, 'timing', 5);
+        // Fetch/XHR are reported by WebKit as resource initiators. Subscribe
+        // only while this explicit scan runs, without replacing page APIs.
+        const performance = win?.performance;
+        let record = job?.observers.get(doc);
+        if (job && !record && job.observers.size < 6 && win?.PerformanceObserver) {
+            record = { recent: [] };
+            const observed = record;
+            try {
+                observed.observer = new win.PerformanceObserver(list => {
+                    for (const item of list.getEntries().slice(-64)) {
+                        if (item.entryType === 'resource') observed.recent.push(item);
+                    }
+                    observed.recent = observed.recent.slice(-64);
+                });
+                observed.observer.observe({ type: 'resource' });
+            } catch { observed.observer?.disconnect(); }
+            job.observers.set(doc, record);
         }
+        const timing = performance?.getEntriesByType('resource')?.slice(-128) ?? [];
+        for (const item of [...timing, ...(record?.recent ?? [])].reverse()) {
+            const network = ['fetch', 'xmlhttprequest'].includes(item.initiatorType);
+            if ((!item.responseStatus || item.responseStatus < 400) && !excluded.has(item.name))
+                add(item.name, network ? 'network' : 'timing', network ? 6 : 5, undefined, item.contentType || '');
+        }
+        // A completed request observed in this exact document can outlive
+        // the page's timing buffer. The snapshot retains only the selected URL.
+        if (match && (match.evidence === 'network' || match.evidence === 'timing') && !excluded.has(match.url))
+            add(match.url, match.evidence, 5, undefined, match.kind === 'HLS' ? 'application/x-mpegurl' : 'video/mp4');
 
         // Serialized outerHTML can allocate the entire DOM. Inspect bounded HTML
         // attributes and inline script text, without executing page code.
@@ -191,12 +220,13 @@ if (mode === 'confirm') {
 
 const slot = mode === 'capture' ? 'mediaDiscoveryJob' : 'mediaLinkJob';
 clear(root[slot]);
-const snapshot = { slot, token, identity, entries: [], expiry: null, cancelWait: null };
+const snapshot = { slot, token, identity, entries: [], expiry: null, cancelWait: null, observers: new Map() };
 root[slot] = snapshot;
 snapshot.expiry = setTimeout(() => clear(snapshot), mode === 'capture' ? 305_000 : 4_000);
-let entries = inspect();
-if (!entries.some(entry => entry.capture && entry.strong)) {
-    // Two bounded retries for a late player or playlist. No DOM/network hooks.
+let entries = inspect(undefined, snapshot);
+if (!entries.some(entry => entry.evidence === 'direct' && entry.capture)) {
+    // Give the existing player a short settle window, even if a preliminary
+    // candidate exists. Only weak or empty results need the later retry.
     for (const delay of [350, 1_250]) {
         await new Promise(resolve => {
             const timer = setTimeout(resolve, delay);
@@ -206,10 +236,11 @@ if (!entries.some(entry => entry.capture && entry.strong)) {
             clear(snapshot);
             return null;
         }
-        entries = inspect();
+        entries = inspect(undefined, snapshot);
         if (entries.some(entry => entry.capture && entry.strong)) break;
     }
 }
+stopObserving(snapshot);
 const counts = {};
 for (const { evidence } of entries) counts[evidence] = (counts[evidence] ?? 0) + 1;
 if (mode === 'links') {

@@ -1,4 +1,5 @@
 import AVFoundation
+import SwiftUI
 import UIKit
 import WebKit
 import XCTest
@@ -74,6 +75,54 @@ final class MediaRuntimeTests: XCTestCase {
     }
 
     @MainActor
+    func testAuthorizedFrameAndHTTP204() async throws {
+        let recorder = FrameRecorder()
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let world = WKContentWorld.world(name: "MiniCC.MediaRuntimeFixture")
+        config.userContentController.add(recorder, contentWorld: world, name: "fixtureFrame")
+        config.userContentController.addUserScript(.init(
+            source: "if (window !== window.top && location.pathname === '/player-frame') window.webkit.messageHandlers.fixtureFrame.postMessage(true);",
+            injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: world))
+        let harness = try Harness(page: fixture + "/embedded", config: config)
+        defer {
+            config.userContentController.removeScriptMessageHandler(forName: "fixtureFrame", contentWorld: world)
+            harness.close()
+        }
+        try await waitFor { harness.view.url?.path == "/embedded" && recorder.frame != nil }
+        harness.openWorkspace()
+        try await waitFor { harness.current()?.document != nil }
+        let workspace = try XCTUnwrap(harness.presentation.workspace)
+        let reader = harness.reader(for: workspace, frame: recorder.frame)
+        let ticket = CCCLBLifecycle.Ticket(workspace: workspace.id)
+        defer { reader.discardDiscovery(ticket: ticket) }
+        let list: CCCLBSourceList = try await withCheckedThrowingContinuation { continuation in
+            reader.discover(ticket: ticket, authority: { true }) { continuation.resume(with: $0) }
+        }
+        let row = try XCTUnwrap(list.rows.first)
+        let input: CCCLBInput = try await withCheckedThrowingContinuation { continuation in
+            reader.confirm(ticket: ticket, candidate: row, preset: .twelve, authority: { true }) {
+                continuation.resume(with: $0)
+            }
+        }
+        XCTAssertEqual(input.mediaURL, "http://localhost:8765/flower.mp4?frame=a%2Fb")
+        XCTAssertEqual(input.sourcePage.rawValue, fixture + "/embedded")
+
+        _ = harness.coordinator.load(URLRequest(url: URL(string: fixture + "/empty.mp4")!), in: harness.view)
+        try await waitFor { harness.controller.lastHTTPStatus == 204 }
+        XCTAssertNil(harness.coordinator.directMediaType(in: harness.view))
+    }
+
+    @MainActor
+    private final class FrameRecorder: NSObject, WKScriptMessageHandler {
+        var frame: WKFrameInfo?
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            if !message.frameInfo.isMainFrame { frame = message.frameInfo }
+        }
+    }
+
+    @MainActor
     func testControllerPreviewAndDataLease() async throws {
         let harness = try Harness(page: fixture + "/page")
         defer { harness.close() }
@@ -82,7 +131,7 @@ final class MediaRuntimeTests: XCTestCase {
         try await waitFor { harness.current()?.document != nil && UIApplication.shared.applicationState == .active }
         let workspace = try XCTUnwrap(harness.presentation.workspace)
         let controller = CCCLBController(workspace: workspace, source: harness.reader(for: workspace),
-                                         isPiPActive: { false }, store: harness.store,
+                                         store: harness.store,
                                          workspaceIsCurrent: { harness.presentation.workspace?.id == workspace.id })
         let host = try XCTUnwrap(harness.window.rootViewController?.view)
         let player = UIView(frame: CGRect(x: 0, y: 0, width: host.bounds.width, height: 200))
@@ -156,6 +205,108 @@ final class MediaRuntimeTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testToolbarFirstNativePresentationAndReopen() async throws {
+        let window = try Harness.makeWindow()
+        defer { window.isHidden = true }
+        let model = ToolbarSheetFixtureModel()
+        window.rootViewController = UIHostingController(rootView: ToolbarSheetFixture(model: model))
+
+        for kind in [ToolbarSheetItem.Kind.tabs, .settings, .tabs, .settings] {
+            let item = ToolbarSheetItem(kind: kind)
+            model.presentation.present(item)
+            try await waitFor { model.visibleID == item.id }
+            XCTAssertNotNil(window.rootViewController?.presentedViewController)
+            model.dismissAction?()
+            try await waitFor { model.dismissedID == item.id && !model.presentation.isActive }
+        }
+    }
+
+    @MainActor
+    func testVaultImageKeepsDecodedThumbnailAndDetail() async throws {
+        let window = try Harness.makeWindow()
+        defer { window.isHidden = true }
+        let size = CGSize(width: 32, height: 16)
+        let jpeg = UIGraphicsImageRenderer(size: size).jpegData(withCompressionQuality: 0.6) { context in
+            UIColor.systemBlue.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+        }
+        let capture = VaultCapture(id: UUID(), source: ExactResourceURL("https://fixture.example/page"),
+                                   created: Date(), preset: 12, validFrames: 12, width: 32, height: 16,
+                                   bytes: jpeg.count, checksum: Data(repeating: 0, count: 32))
+        let rawID = Data("{\"rawValue\":\"\(UUID().uuidString)\"}".utf8)
+        let id = try JSONDecoder().decode(ResourceID.self, from: rawID)
+        let asset = VaultAsset(resourceID: id, capture: capture)
+        let tally = VaultReadTally()
+        let host = UIHostingController(rootView: VaultImageFixture(asset: asset, jpeg: jpeg, tally: tally))
+        window.rootViewController = host
+        try await waitFor { tally.reads >= 2 }
+        try await Task.sleep(nanoseconds: 30_000_000_000)
+        XCTAssertEqual(tally.reads, 2, "Changing progress to image must not relaunch the read/decode task")
+    }
+
+    @MainActor
+    private final class ToolbarSheetFixtureModel: ObservableObject {
+        @Published var presentation = ToolbarSheetPresentation()
+        var visibleID: UUID?
+        var dismissedID: UUID?
+        var dismissAction: (() -> Void)?
+    }
+
+    private struct ToolbarSheetFixture: View {
+        @ObservedObject var model: ToolbarSheetFixtureModel
+
+        var body: some View {
+            Color.clear.sheet(item: Binding(get: { model.presentation.item }, set: { item in
+                if item == nil { model.presentation.dismiss() }
+            }), onDismiss: {
+                model.dismissedID = model.presentation.finishDismissal()?.id
+                model.dismissAction = nil
+            }) { item in
+                ToolbarSheetMarker(item: item, model: model)
+            }
+        }
+    }
+
+    private struct ToolbarSheetMarker: View {
+        @Environment(\.dismiss) private var dismiss
+        let item: ToolbarSheetItem
+        let model: ToolbarSheetFixtureModel
+
+        var body: some View {
+            Text(item.id.uuidString).onAppear {
+                model.visibleID = item.id
+                model.dismissAction = { dismiss() }
+            }
+        }
+    }
+
+    @MainActor
+    private final class VaultReadTally {
+        var reads = 0
+    }
+
+    private struct VaultImageFixture: View {
+        let asset: VaultAsset
+        let jpeg: Data
+        let tally: VaultReadTally
+
+        var body: some View {
+            VStack {
+                image(at: 192)
+                image(at: 4096)
+            }
+        }
+
+        private func image(at dimension: Int) -> some View {
+            VaultImage(asset: asset, maxDimension: dimension) { _ in
+                await MainActor.run { tally.reads += 1 }
+                return jpeg
+            }
+            .frame(width: 100, height: 70)
+        }
+    }
+
     private struct CaptureRun {
         var initialized = false
         var sample: CCCLBRuntimeEvidence?
@@ -205,7 +356,7 @@ final class MediaRuntimeTests: XCTestCase {
     @MainActor
     private final class Harness {
         let window: UIWindow
-        let view = WKWebView()
+        let view: WKWebView
         let controller = WebController()
         let store: BrowserStore
         let coordinator: TabWebCoordinator
@@ -222,7 +373,12 @@ final class MediaRuntimeTests: XCTestCase {
             return window
         }
 
-        init(page: String) throws {
+        convenience init(page: String) throws {
+            try self.init(page: page, config: WKWebViewConfiguration())
+        }
+
+        init(page: String, config: WKWebViewConfiguration) throws {
+            view = WKWebView(frame: .zero, configuration: config)
             window = try Self.makeWindow()
             directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -258,13 +414,14 @@ final class MediaRuntimeTests: XCTestCase {
             return store.personalToolsSource(tabID: tab, livePageURL: view.url?.absoluteString,
                                              documentEpoch: stamp?.epoch, webLocationRevision: stamp?.location,
                                              selectionRevision: controller.selectionEpoch,
-                                             directMediaType: coordinator.directMediaType(in: view),
+                                             directMediaType: stamp?.mediaType,
                                              webReadiness: stamp?.ready == true ? .ready : .navigation)
         }
 
-        func reader(for workspace: PersonalToolsWorkspace) -> CCCLBSourceReader {
+        func reader(for workspace: PersonalToolsWorkspace, frame: WKFrameInfo? = nil) -> CCCLBSourceReader {
             CCCLBSourceReader(workspace: workspace, presentation: presentation, currentSource: { self.current() },
-                              blockedPatterns: { [] }, mountedView: { $0 == self.tab ? self.view : nil })
+                              blockedPatterns: { [] }, mountedView: { $0 == self.tab ? self.view : nil },
+                              mediaFrame: { _, view in frame?.webView === view ? frame : nil })
         }
 
         func close() {

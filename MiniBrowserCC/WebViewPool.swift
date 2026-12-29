@@ -416,6 +416,13 @@ final class WebViewPool: ObservableObject {
         publishPiPOwner()
     }
 
+    func mediaDiscoveryFrame(for tabID: UUID, in view: WKWebView) -> WKFrameInfo? {
+        guard mountedWebView(for: tabID) === view, let frame = videoFrames[tabID], !frame.isMainFrame,
+              frame.webView === view, let url = frame.request.url,
+              MediaDiscovery.httpURL(url.absoluteString) != nil else { return nil }
+        return frame
+    }
+
     func directMediaType(for tabID: UUID, in view: WKWebView) -> String? {
         guard mountedWebView(for: tabID) === view else { return nil }
         return coordinators[tabID]?.directMediaType(in: view)
@@ -426,7 +433,7 @@ final class WebViewPool: ObservableObject {
         return coordinators[tabID]?.watchToolSource(in: view)
     }
 
-    func toolDocument(for tabID: UUID, in view: WKWebView) -> (epoch: UUID, location: UUID, ready: Bool)? {
+    func toolDocument(for tabID: UUID, in view: WKWebView) -> (epoch: UUID, location: UUID, ready: Bool, mediaType: String?)? {
         guard entries[tabID] === view else { return nil }
         return coordinators[tabID]?.toolDocument(in: view)
     }

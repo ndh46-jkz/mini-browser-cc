@@ -55,6 +55,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
     private var finishedPageEpoch: UUID?
     private var mediaResponse: (epoch: UUID, location: SHA256.Digest, type: String)?
     private var committedPageEpoch: UUID?
+    private var mediaHandoffEpoch: UUID?
     private var toolSourceWatch: (id: UUID, location: UUID)?
 
     private func responseLocation(_ url: URL) -> SHA256.Digest {
@@ -63,9 +64,16 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
     }
 
     func directMediaType(in view: WKWebView) -> String? {
-        guard observes(view), provisionalNavigation == nil, committedPageEpoch == pageEpoch.value,
+        guard observes(view), provisionalNavigation == nil,
               let mediaResponse, mediaResponse.epoch == pageEpoch.value,
               let url = view.url, responseLocation(url) == mediaResponse.location else { return nil }
+        if committedPageEpoch != pageEpoch.value {
+            guard mediaHandoffEpoch == pageEpoch.value, currentNavigation == nil else { return nil }
+            // A first native media load can have no history item yet. A
+            // conflicting item means WK is still showing a different document.
+            if let item = view.backForwardList.currentItem,
+               ExactResourceURL(item.url.absoluteString) != ExactResourceURL(url.absoluteString) { return nil }
+        }
         return mediaResponse.type
     }
 
@@ -87,11 +95,12 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         }
     }
 
-    func toolDocument(in view: WKWebView) -> (epoch: UUID, location: UUID, ready: Bool)? {
+    func toolDocument(in view: WKWebView) -> (epoch: UUID, location: UUID, ready: Bool, mediaType: String?)? {
         guard observes(view), let toolSourceWatch else { return nil }
         let finished = finishedPageEpoch == pageEpoch.value && currentNavigation == nil &&
             !view.isLoading && view.backForwardList.currentItem != nil
-        let direct = directMediaType(in: view) != nil
+        let mediaType = directMediaType(in: view)
+        let direct = mediaType != nil
         // Some generated media documents omit a usable main-frame MIME response.
         // Require a committed epoch and exact matching live/history URL before JS inspection.
         let committedMediaURL: Bool
@@ -103,7 +112,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
             committedMediaURL = false
         }
         return (pageEpoch.value, toolSourceWatch.location,
-                provisionalNavigation == nil && (finished || direct || committedMediaURL))
+                provisionalNavigation == nil && (finished || direct || committedMediaURL), mediaType)
     }
 
     private var queuedSnapshot: (epoch: UUID, metadata: Bool)?
@@ -159,6 +168,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         observedView = nil
         mediaResponse = nil
         committedPageEpoch = nil
+        mediaHandoffEpoch = nil
         processRetry?.cancel()
         processRetry = nil
         imageGesture = nil
@@ -211,6 +221,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         pageEpoch.invalidate()
         mediaResponse = nil
         committedPageEpoch = nil
+        mediaHandoffEpoch = nil
         imageGesture = nil
         suppressMetadata = true
         provisionalNavigation = nil
@@ -344,6 +355,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         committedNavigation = nil
         mediaResponse = nil
         committedPageEpoch = nil
+        mediaHandoffEpoch = nil
         navigationTiming = Diagnostics.shared.begin(operation: true)
         Diagnostics.shared.point(.navigationStart, in: navigationTiming)
         commitTiming = nil
@@ -370,14 +382,11 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
     func webView(_ webView: WKWebView,
                  decidePolicyFor navigationResponse: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        if currentNavigation != nil, navigationResponse.isForMainFrame,
+        if observedView === webView, currentNavigation != nil, navigationResponse.isForMainFrame,
            let http = navigationResponse.response as? HTTPURLResponse {
             mediaResponse = nil
-            if (200..<300).contains(http.statusCode), navigationResponse.canShowMIMEType,
-               let url = http.url, let mime = http.mimeType?.lowercased(),
-               ["video/mp4", "application/vnd.apple.mpegurl", "application/x-mpegurl",
-                "audio/mpegurl", "audio/x-mpegurl"].contains(mime) {
-                mediaResponse = (pageEpoch.value, responseLocation(url), mime)
+            if MediaNavigationOutcome.responseIsMedia(http), let url = http.url, let mime = http.mimeType {
+                mediaResponse = (pageEpoch.value, responseLocation(url), mime.lowercased())
             }
             if let ctrl = selectedController(for: webView), ctrl.lastHTTPStatus != http.statusCode {
                 ctrl.lastHTTPStatus = http.statusCode
@@ -418,9 +427,24 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         ctrl.onStatusToast?(msg, isSevere)
     }
 
+    private func retainMediaHandoff(_ error: Error) -> Bool {
+        let error = error as NSError
+        guard MediaNavigationOutcome.isMediaHandoff(error), let mediaResponse,
+              mediaResponse.epoch == pageEpoch.value else { return false }
+        if let failingURL = error.userInfo[NSURLErrorFailingURLErrorKey] as? URL,
+           responseLocation(failingURL) != mediaResponse.location { return false }
+        mediaHandoffEpoch = pageEpoch.value
+        Diagnostics.shared.count(.ccclbNativeMediaHandoff)
+        return true
+    }
+
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         guard observedView === webView, let navigation, currentNavigation === navigation else { return }
-        mediaResponse = nil
+        let handoff = retainMediaHandoff(error)
+        if !handoff {
+            mediaResponse = nil
+            committedPageEpoch = nil
+        }
         provisionalNavigation = nil
         currentNavigation = nil
         promotion = nil
@@ -436,13 +460,17 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
             bridge?.resumePreviousPage()
             selectedController(for: webView)?.cancelStallTimer()
         }
-        handleNavigationError(error, in: webView)
+        if handoff { scheduleSnapshot(webView, metadata: true) }
+        else { handleNavigationError(error, in: webView) }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         guard observedView === webView, let navigation, currentNavigation === navigation else { return }
-        committedPageEpoch = nil
-        mediaResponse = nil
+        let handoff = retainMediaHandoff(error)
+        if !handoff {
+            mediaResponse = nil
+            committedPageEpoch = nil
+        }
         provisionalNavigation = nil
         currentNavigation = nil
         promotion = nil
@@ -456,7 +484,8 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
             extensionNavigation = nil
             bridge?.invalidateDocument()
         }
-        handleNavigationError(error, in: webView)
+        if handoff { scheduleSnapshot(webView, metadata: true) }
+        else { handleNavigationError(error, in: webView) }
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -482,6 +511,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         Diagnostics.shared.count(.webContentTermination)
         mediaResponse = nil
         committedPageEpoch = nil
+        mediaHandoffEpoch = nil
         imageGesture = nil
         pageEpoch.invalidate()
         provisionalNavigation = nil

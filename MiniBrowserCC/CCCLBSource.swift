@@ -43,6 +43,9 @@ final class CCCLBSourceReader {
     private let currentSource: () -> PersonalToolsWorkspace.Source?
     private let blockedPatterns: () -> [String]
     private let mountedView: (TabID) -> WKWebView?
+    private let mediaFrame: (TabID, WKWebView) -> WKFrameInfo?
+    private var probedFrame: WKFrameInfo?
+    private var inspectedFrameURL: ExactResourceURL?
     private weak var inspectedView: WKWebView?
     private var inspectedSource: PersonalToolsWorkspace.Source?
     private var readinessRetry: DispatchWorkItem?
@@ -51,12 +54,14 @@ final class CCCLBSourceReader {
     init(workspace: PersonalToolsWorkspace, presentation: PersonalToolsPresentation,
          currentSource: @escaping () -> PersonalToolsWorkspace.Source?,
          blockedPatterns: @escaping () -> [String],
-         mountedView: @escaping (TabID) -> WKWebView?) {
+         mountedView: @escaping (TabID) -> WKWebView?,
+         mediaFrame: @escaping (TabID, WKWebView) -> WKFrameInfo? = { _, _ in nil }) {
         self.workspace = workspace
         self.presentation = presentation
         self.currentSource = currentSource
         self.blockedPatterns = blockedPatterns
         self.mountedView = mountedView
+        self.mediaFrame = mediaFrame
     }
 
     func discardDiscovery(ticket: CCCLBLifecycle.Ticket) {
@@ -64,13 +69,18 @@ final class CCCLBSourceReader {
         readinessRetry = nil
         if !attestedDirect, let view = inspectedView {
             MediaDiscovery.read(in: view, mode: "clear", token: ticket.job.uuidString) { _ in }
+            if let probedFrame { MediaDiscovery.read(in: view, mode: "clear", frame: probedFrame, token: ticket.job.uuidString) { _ in } }
         }
+        probedFrame = nil
+        inspectedFrameURL = nil
         inspectedView = nil
         inspectedSource = nil
         attestedDirect = false
     }
 
     func releaseAuthority() {
+        probedFrame = nil
+        inspectedFrameURL = nil
         inspectedView = nil
         inspectedSource = nil
         attestedDirect = false
@@ -99,21 +109,45 @@ final class CCCLBSourceReader {
                 return
             }
             self.read(ticket: ticket, source: source, selection: -1, authority: authority) { result in
-                completion(result.flatMap { response, _ in
-                    Diagnostics.shared.recordMediaCounts(response.counts)
-                    if response.status == "pending" {
-                        Diagnostics.shared.count(.ccclbDiscoveryPending)
-                        return .failure(.sourcePending)
+                if case .failure(.staleSource) = result { completion(.failure(.staleSource)); return }
+                let primary = try? result.get().0
+                // An already reported player frame can fill gaps in weak or
+                // empty top-document results, without navigation or page injection.
+                guard primary?.rows?.contains(where: { ["currentSrc", "video", "source", "direct"].contains($0.evidence) }) != true,
+                      let view = self.inspectedView, let frame = self.mediaFrame(source.tabID, view) else {
+                    completion(result.flatMap { self.discoveryList($0.0) })
+                    return
+                }
+                self.probedFrame = frame
+                self.read(ticket: ticket, source: source, selection: -1, frame: frame, authority: authority) { [weak view] embedded in
+                    guard let view else { completion(.failure(.staleSource)); return }
+                    if case .failure(.staleSource) = embedded { completion(.failure(.staleSource)); return }
+                    if let response = try? embedded.get().0, let rows = response.rows, !rows.isEmpty {
+                        MediaDiscovery.read(in: view, mode: "clear", token: ticket.job.uuidString) { _ in }
+                        self.inspectedFrameURL = ExactResourceURL(response.href)
+                        completion(self.discoveryList(response))
+                    } else {
+                        MediaDiscovery.read(in: view, mode: "clear", frame: frame, token: ticket.job.uuidString) { _ in }
+                        self.probedFrame = nil
+                        completion(result.flatMap { self.discoveryList($0.0) })
                     }
-                    guard let rows = response.rows, rows.count <= 16, rows.contains(where: \.available) else {
-                        Diagnostics.shared.count(.ccclbDiscoveryEmpty)
-                        return .failure(.unsupported)
-                    }
-                    Diagnostics.shared.count(.ccclbDiscoverySuccess)
-                    return .success(.init(rows: rows))
-                })
+                }
             }
         }
+    }
+
+    private func discoveryList(_ response: Response) -> Result<CCCLBSourceList, CCCLBStop> {
+        Diagnostics.shared.recordMediaCounts(response.counts)
+        if response.status == "pending" {
+            Diagnostics.shared.count(.ccclbDiscoveryPending)
+            return .failure(.sourcePending)
+        }
+        guard let rows = response.rows, rows.count <= 16, rows.contains(where: \.available) else {
+            Diagnostics.shared.count(.ccclbDiscoveryEmpty)
+            return .failure(.unsupported)
+        }
+        Diagnostics.shared.count(.ccclbDiscoverySuccess)
+        return .success(.init(rows: rows))
     }
 
     func confirm(ticket: CCCLBLifecycle.Ticket, candidate: CCCLBCandidate, preset: CCCLBPreset,
@@ -135,13 +169,14 @@ final class CCCLBSourceReader {
                                       allowsSavingPage: false)))
             return
         }
-        read(ticket: ticket, source: inspectedSource, selection: candidate.index, authority: authority) { result in
+        read(ticket: ticket, source: inspectedSource, selection: candidate.index, frame: inspectedFrameURL == nil ? nil : probedFrame, authority: authority) { result in
             completion(result.flatMap { response, source in
                 guard let raw = response.url, MediaDiscovery.httpURL(raw) != nil,
                       let kind = response.kind, kind == candidate.kind else { return .failure(.staleSource) }
                 // A directly opened locator can carry an opaque signature in
                 // its path. Only a distinct source page is durable provenance.
-                let isMediaPage = source.directMediaType != nil || candidate.evidence == "direct" ||
+                let isMediaPage = source.directMediaType != nil ||
+                    (self.inspectedFrameURL == nil && candidate.evidence == "direct") ||
                     ExactResourceURL(raw) == source.pageURL
                 return .success(.init(ticket: ticket, sourcePage: source.pageURL, sourceTab: source.tabID,
                                       preset: preset, mediaURL: raw, kind: kind,
@@ -194,7 +229,7 @@ final class CCCLBSourceReader {
     }
 
     private func read(ticket: CCCLBLifecycle.Ticket, source: PersonalToolsWorkspace.Source, selection: Int,
-                      authority: @escaping () -> Bool,
+                      frame: WKFrameInfo? = nil, authority: @escaping () -> Bool,
                       completion: @escaping (Result<(Response, PersonalToolsWorkspace.Source), CCCLBStop>) -> Void) {
         guard authority() else { return }
         guard presentation.workspace?.id == workspace.id,
@@ -209,7 +244,7 @@ final class CCCLBSourceReader {
             inspectedSource = source
         }
         MediaDiscovery.read(in: view, mode: selection == -1 ? "capture" : "confirm",
-                            directType: source.directMediaType,
+                            directType: frame == nil ? source.directMediaType : nil, frame: frame,
                             token: ticket.job.uuidString, selection: selection, blockedPatterns: blockedPatterns()) { [weak self, weak view] result in
             guard let self, authority() else { return }
             guard let view, self.mountedView(source.tabID) === view,
@@ -226,7 +261,7 @@ final class CCCLBSourceReader {
             }
             if value is NSNull {
                 Diagnostics.shared.count(.ccclbSourceStale)
-                completion(.failure(.staleSource))
+                completion(.failure(frame != nil && selection == -1 ? .unsupported : .staleSource))
                 return
             }
             guard let dictionary = value as? [String: Any],
@@ -237,7 +272,9 @@ final class CCCLBSourceReader {
                 completion(.failure(.worker))
                 return
             }
-            guard ExactResourceURL(response.href) == source.pageURL else {
+            let expected = frame == nil ? source.pageURL : self.inspectedFrameURL
+            guard MediaDiscovery.httpURL(response.href) != nil,
+                  expected == nil || ExactResourceURL(response.href) == expected else {
                 Diagnostics.shared.count(.ccclbSourceStale)
                 completion(.failure(.staleSource))
                 return

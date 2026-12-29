@@ -133,21 +133,37 @@ private struct VaultDetail: View {
     }
 }
 
-private struct VaultImage: View {
-    let store: BrowserStore
+struct VaultImage: View {
+    private struct Key: Equatable {
+        let assetID: UUID
+        let maxDimension: Int
+    }
+
     let asset: VaultAsset
     let maxDimension: Int
-    @State private var image: UIImage? = nil
-    @State private var failure: VaultError? = nil
+    let readImage: (VaultAsset) async throws -> Data
+    @State private var loaded: (Key, UIImage)?
+    @State private var failed: (Key, VaultError)?
+
+    init(store: BrowserStore, asset: VaultAsset, maxDimension: Int) {
+        self.init(asset: asset, maxDimension: maxDimension, readImage: store.readVaultImage)
+    }
+
+    init(asset: VaultAsset, maxDimension: Int, readImage: @escaping (VaultAsset) async throws -> Data) {
+        self.asset = asset
+        self.maxDimension = maxDimension
+        self.readImage = readImage
+    }
 
     var body: some View {
-        Group {
-            if let image {
+        let key = Key(assetID: asset.id, maxDimension: maxDimension)
+        ZStack {
+            if let (loadedKey, image) = loaded, loadedKey == key {
                 Image(uiImage: image).resizable().scaledToFit()
                     .accessibilityLabel("Ảnh lưới khung hình video")
-            } else if let failure {
+            } else if let (failedKey, error) = failed, failedKey == key {
                 if maxDimension > 192 {
-                    Label(failure.message, systemImage: "exclamationmark.triangle")
+                    Label(error.message, systemImage: "exclamationmark.triangle")
                 } else {
                     Image(systemName: "exclamationmark.triangle")
                 }
@@ -155,24 +171,25 @@ private struct VaultImage: View {
                 ProgressView()
             }
         }
-        .task(id: asset.id) {
+        .task(id: key) {
+            guard loaded?.0 != key else { return }
+            if failed?.0 == key { failed = nil }
             do {
-                let jpeg = try await store.readVaultImage(asset)
+                try Task.checkCancellation()
+                let jpeg = try await readImage(asset)
                 try Task.checkCancellation()
                 let frame = try await VaultImageDecoder.shared.decode(jpeg, maxDimension: maxDimension)
                 try Task.checkCancellation()
-                image = UIImage(cgImage: frame)
+                loaded = (key, UIImage(cgImage: frame))
             } catch is CancellationError {
                 return
             } catch {
                 guard !Task.isCancelled else { return }
-                failure = error as? VaultError ?? .storage
+                failed = (key, error as? VaultError ?? .storage)
             }
         }
-        .onDisappear { image = nil; failure = nil }
     }
 }
-
 
 private actor VaultImageDecoder {
     static let shared = VaultImageDecoder()

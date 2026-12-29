@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 #if canImport(ImageIO)
 import CoreGraphics
 import ImageIO
@@ -16,7 +19,19 @@ struct CCCLBLifecycleRegression {
                       "https://cdn.example/flower.mp4", "https://user:pass@media.example/flower.mp4"] {
             precondition(CCCLBPlaybackContext.sameOriginBase(page: page, media: media, kind: "MP4") == nil)
         }
-        precondition(CCCLBPlaybackContext.sameOriginBase(page: page, media: matching, kind: "HLS") == nil)
+        precondition(CCCLBPlaybackContext.sameOriginBase(page: page, media: matching, kind: "HLS") == origin)
+        precondition(CCCLBPlaybackContext.sameOriginBase(page: page, media: "https://cdn.example/fixture.m3u8", kind: "HLS") == nil)
+        precondition(CCCLBPlaybackContext.sameOriginBase(page: page, media: matching, kind: "other") == nil)
+        for domain in ["WebKitErrorDomain", "WebKitMediaError", "WebKitPluginError"] {
+            precondition(MediaNavigationOutcome.isMediaHandoff(NSError(domain: domain, code: 204)))
+            precondition(!MediaNavigationOutcome.isMediaHandoff(NSError(domain: domain, code: 102)))
+        }
+        precondition(!MediaNavigationOutcome.isMediaHandoff(NSError(domain: NSURLErrorDomain, code: 204)))
+        for status in [200, 206, 204, 403] {
+            let response = HTTPURLResponse(url: URL(string: matching)!, statusCode: status, httpVersion: nil,
+                                           headerFields: ["Content-Type": "video/mp4"])!
+            precondition(MediaNavigationOutcome.responseIsMedia(response) == [200, 206].contains(status))
+        }
 
         let numericEvidence = """
             {"stage":"request","readyState":0,"networkState":3,"mediaError":4,"metadata":false,

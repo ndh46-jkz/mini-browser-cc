@@ -35,6 +35,19 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/page":
             data, mime = PAGE, "text/html; charset=utf-8"
+        elif path == "/embedded":
+            data = f'<iframe src="http://localhost:{args.port}/player-frame"></iframe>'.encode()
+            mime = "text/html; charset=utf-8"
+        elif path == "/player-frame":
+            data, mime = b'<video preload="none" src="/flower.mp4?frame=a%2Fb"></video>', "text/html; charset=utf-8"
+        elif path == "/network":
+            data = b"<script>setTimeout(() => fetch(['/flower.', 'mp4?fetch=a%2Fb'].join('')).then(r => r.arrayBuffer()), 200)</script>"
+            mime = "text/html; charset=utf-8"
+        elif path == "/empty.mp4":
+            self.send_response(204)
+            self.send_header("Content-Type", "video/mp4")
+            self.end_headers()
+            return
         elif re.fullmatch(r"/(?:flower\.mp4|denied\.mp4|fixture\.m3u8|fixture\d+\.ts)", path):
             name = "flower.mp4" if path == "/denied.mp4" else path[1:]
             try:

@@ -44,8 +44,8 @@ final class Diagnostics {
         case ccclbRecovery, ccclbCompose, ccclbTransferEstimate, ccclbDecode, ccclbCleanup, ccclbTotal, ccclbWorkers
         case ccclbValid, ccclbBlack, ccclbDuplicate, ccclbUnconfirmed, ccclbMissing
         case ccclbTimeout, ccclbMemory, ccclbBackground, ccclbTermination, ccclbCancelled, ccclbDismissed, ccclbFailed
-        case ccclbReadiness, ccclbSourceStale, ccclbDiscoveryPending, ccclbDiscoveryEmpty, ccclbDiscoverySuccess, ccclbDiscoveryError
-        case mediaDirect, mediaPlayer, mediaSource, mediaAudio, mediaIframe, mediaTiming, mediaHTML, mediaDOM
+        case ccclbReadiness, ccclbNativeMediaHandoff, ccclbSourceStale, ccclbDiscoveryPending, ccclbDiscoveryEmpty, ccclbDiscoverySuccess, ccclbDiscoveryError
+        case mediaDirect, mediaPlayer, mediaSource, mediaAudio, mediaIframe, mediaTiming, mediaNetwork, mediaHTML, mediaDOM
         case getVideoSuccess, getVideoEmpty, getVideoFiltered, getVideoFailed, getVideoStale, getVideoTimeout, getVideoPartial
         case ccclbBackend, ccclbOriginFallback, ccclbWorkerInitOK, ccclbWorkerInitFailed, ccclbRuntimeStage
         case ccclbReadyState, ccclbNetworkState, ccclbMediaError, ccclbMetadataAvailable, ccclbSeekable, ccclbDecoded, ccclbFrameVerified
@@ -462,7 +462,7 @@ final class Diagnostics {
         guard let counts else { return }
         for (keys, event) in [(["direct"], Event.mediaDirect), (["currentSrc", "video"], .mediaPlayer),
                               (["source"], .mediaSource), (["audio"], .mediaAudio),
-                              (["iframe"], .mediaIframe), (["timing"], .mediaTiming), (["html"], .mediaHTML)] {
+                              (["iframe"], .mediaIframe), (["timing"], .mediaTiming), (["network"], .mediaNetwork), (["html"], .mediaHTML)] {
             let count = keys.compactMap { counts[$0] }.filter { (0...16).contains($0) }.reduce(0, +)
             if count > 0 { quantity(event, UInt64(min(16, count))) }
         }

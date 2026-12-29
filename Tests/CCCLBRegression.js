@@ -12,6 +12,8 @@ assert.match(workerSource, /mediaTypesRequiringUserActionForPlayback = \[\]/);
 assert.match(workerSource, /removeScriptMessageHandler/);
 assert.match(workerSource, /milliseconds\(500\)/);
 assert.match(workerSource, /webView\?\.removeFromSuperview\(\)/);
+assert.match(workerSource, /sameOriginBase = kind ===? "MP4" \? origin : nil/);
+assert.match(workerSource, /!retriedContext, event != nil, !beganCapture, !sawMetadata/);
 assert.doesNotMatch(workerSource, /BridgeManager|KeychainStore|WebViewPool|URLRequest|loadFileURL/);
 assert.doesNotMatch(read('CCCLBDiscovery'), /\.play\(|\.pause\(|currentTime|fetch\(|XMLHttpRequest|document\.cookie/);
 for (const name of ['CCCLBController', 'CCCLBSource', 'CCCLBWorkspaceView']) {
@@ -35,7 +37,7 @@ assert.match(swift('WebController'), /evaluateJavaScript\(MediaDiscovery\.lightw
 assert.match(swift('CCCLBSource'), /MediaDiscovery\.read\(in: view, mode: selection == -1 \? "capture" : "confirm"/);
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const discovery = new AsyncFunction('mode', 'directType', 'token', 'selection', 'blockedPatterns', read('CCCLBDiscovery'));
+const discovery = new AsyncFunction('mode', 'directType', 'token', 'selection', 'blockedPatterns', 'embedded', read('CCCLBDiscovery'));
 const ready = 'https://source.example/Page?v=%2f&z=1#Exact';
 const media = 'https://media.example/';
 function video(raw, options = {}) {
@@ -60,6 +62,33 @@ function showDocument(document, resources = []) {
     global.document = document;
 }
 async function discoveryFixtures() {
+    const networkURL = media + 'stream?x=%2F&y=hello%20world#exact';
+    const abortedURL = media + 'expired.m3u8?x=%2F';
+    const requests = [];
+    let callback, disconnected = 0;
+    showDocument(doc(ready), requests);
+    window.PerformanceObserver = class {
+        constructor(cb) { callback = cb; }
+        observe(options) { assert.equal(options.type, 'resource'); }
+        disconnect() { disconnected++; }
+    };
+    const pending = run('capture', 'observed');
+    callback({ getEntries: () => [
+        { entryType: 'resource', initiatorType: 'fetch', name: networkURL, contentType: 'application/x-mpegurl' },
+        { entryType: 'resource', initiatorType: 'xmlhttprequest', name: abortedURL, responseStatus: 403 }
+    ] });
+    const network = await pending;
+    assert.deepEqual(network.rows.map(row => row.evidence), ['network']);
+    assert.equal(disconnected, 1);
+    // WebKit's resource buffer can drop the entry after discovery.
+    assert.equal((await run('confirm', 'observed', 0)).url, networkURL);
+    showDocument(doc(ready, { videos: [video(media + 'frame.mp4')] }));
+    window.top = {};
+    assert.equal(await run('capture', 'main-only'), null);
+    const frameReply = await discovery('capture', '', 'frame-scan', -1, [], true);
+    assert.equal(frameReply.rows[0].kind, 'MP4');
+    assert.equal((await discovery('confirm', '', 'frame-scan', 0, [], true)).url, media + 'frame.mp4');
+
     const direct = media + 'fixture.mp4?sig=a%2Bb&expires=1#t=0';
     showDocument(doc(direct, { readyState: 'loading' }));
     let result = await run('capture', 'direct');

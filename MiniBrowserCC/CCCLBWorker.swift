@@ -58,7 +58,9 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
     private var loaded = false
     private var beganCapture = false
     private var sawMetadata = false
+    private let verifiedOrigin: URL?
     private var sameOriginBase: URL?
+    private var retriedContext = false
     private var bootDeadline: DispatchWorkItem?
     private var event: ((CCCLBWorker, Event) -> Void)?
     private var cleanupDeadline: DispatchWorkItem?
@@ -72,7 +74,10 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         self.id = id
         self.url = url
         self.kind = kind
-        self.sameOriginBase = CCCLBPlaybackContext.sameOriginBase(page: sourcePage.rawValue, media: url, kind: kind)
+        let origin = CCCLBPlaybackContext.sameOriginBase(page: sourcePage.rawValue, media: url, kind: kind)
+        self.verifiedOrigin = origin
+        // Preserve the native HLS path that can follow CORS-enabled CDNs.
+        self.sameOriginBase = kind == "MP4" ? origin : nil
         self.preset = preset
         self.deadline = deadline
         self.event = event
@@ -126,14 +131,15 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
     private func failBootstrap(in view: WKWebView) {
         bootDeadline?.cancel()
         bootDeadline = nil
-        if !retryWithOpaqueContext(in: view) { send(.failure(.workerInit)) }
+        if sameOriginBase == nil || !retryMediaContext(in: view) { send(.failure(.workerInit)) }
     }
 
-    private func retryWithOpaqueContext(in view: WKWebView) -> Bool {
-        guard sameOriginBase != nil, event != nil, !beganCapture, !sawMetadata,
+    private func retryMediaContext(in view: WKWebView) -> Bool {
+        guard let verifiedOrigin, !retriedContext, event != nil, !beganCapture, !sawMetadata,
               let container = view.superview else { return false }
         Diagnostics.shared.count(.ccclbOriginFallback)
-        sameOriginBase = nil
+        retriedContext = true
+        sameOriginBase = sameOriginBase == nil ? verifiedOrigin : nil
         loaded = false
         boot = nil
         let content = view.configuration.userContentController
@@ -248,9 +254,9 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
             case "unsupportedMedia": send(.failure(.unsupportedPlayer))
             case "notSeekable": send(.failure(.notSeekable))
             case "mediaLoad":
-                // A same-origin URL can redirect to a CORS-enabled CDN. The
-                // fallback restores the opaque, anonymous context once.
-                if !retryWithOpaqueContext(in: webView) { send(.failure(.mediaLoad)) }
+                // MP4 can return to anonymous CORS for an authorized redirect.
+                // Native HLS can try the verified origin after an early failure.
+                if !retryMediaContext(in: webView) { send(.failure(.mediaLoad)) }
             case "mediaDecode": send(.failure(.mediaDecode))
             case "seekFailed": send(.failure(.seekFailed))
             case "frameUnavailable": send(.failure(.frameUnavailable))

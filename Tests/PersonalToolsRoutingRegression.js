@@ -28,3 +28,17 @@ assert.match(save, /vaultIntent\.source == preview\.sourcePage/);
 assert.doesNotMatch(save, /currentSource|activeTab|source\.confirm|worker/);
 assert.match(controller, /self\.worker = nil[\s\S]*self\.preview =/);
 console.log('Vault entry, explicit preview save identity and worker cleanup source routes passed');
+
+// Presentation consumes the item it is given. A separate Boolean and a
+// freshly read ID can no longer yield an empty sheet closure.
+assert.match(content, /\.sheet\(item: Binding\(get: \{ toolbarSheet.item \}/);
+assert.match(content, /TabsSheet\(store: store, webPool: webPool, feedbackID: item.id/);
+assert.match(content, /SettingsSheet\(store: store, feedbackID: item.id/);
+assert.match(content, /finishToolbarSheet\(\) \{[\s\S]*store\.finishTabClosesAndSave\(\)/);
+assert.doesNotMatch(content, /showTabs|showSettings|tabsFeedbackID|settingsFeedbackID/);
+const vaultImage = read('VaultView').split('struct VaultImage:')[1];
+assert.match(vaultImage, /ZStack \{[\s\S]*\.task\(id: key\)/);
+assert.match(vaultImage, /guard loaded\?\.0 != key else/);
+assert.doesNotMatch(vaultImage, /\.onDisappear/);
+assert.doesNotMatch(controller, /isPiPActive|\.stopped\(\.pip\)/);
+console.log('Toolbar item, stable Vault image and independent capture contracts passed');
