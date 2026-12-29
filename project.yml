@@ -30,6 +30,7 @@ targets:
       - path: Tests/MediaRuntime
         includes:
           - MediaRuntimeTests.swift
+          - MMSIsolationTests.swift
     dependencies:
       - target: MiniBrowserCC
     settings:
