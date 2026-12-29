@@ -9,12 +9,27 @@ private final class MMSFixtureServer {
     let listener: NWListener
     var connections: [NWConnection] = []
     var ready = false
+    private var stopped = false
     init() throws {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         listener = try NWListener(using: parameters)
-        listener.stateUpdateHandler = { [weak self] state in if case .ready = state { self?.ready = true } }
-        listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
+        listener.stateUpdateHandler = { [weak self] state in
+            guard case .ready = state else { return }
+            Task { @MainActor in
+                guard let self, !self.stopped else { return }
+                self.ready = true
+            }
+        }
+        listener.newConnectionHandler = { [weak self] connection in
+            Task { @MainActor in
+                guard let self, !self.stopped else {
+                    connection.cancel()
+                    return
+                }
+                self.accept(connection)
+            }
+        }
         listener.start(queue: .main)
     }
     var root: String { "http://127.0.0.1:\(listener.port?.rawValue ?? 0)" }
@@ -40,7 +55,12 @@ private final class MMSFixtureServer {
             connection.send(content: Data(header.utf8) + body, completion: .contentProcessed { _ in connection.cancel() })
         }
     }
-    func stop() { listener.cancel(); connections.forEach { $0.cancel() }; connections.removeAll() }
+    func stop() {
+        stopped = true
+        listener.cancel()
+        connections.forEach { $0.cancel() }
+        connections.removeAll()
+    }
     static let html = "<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'><meta name='referrer' content='no-referrer'><body style='margin:0;background:#000'><video id='v' muted playsinline preload='auto' disablepictureinpicture controlslist='noremoteplayback' style='display:block;width:100%;height:100vh;object-fit:contain'></video>"
 }
 
@@ -117,7 +137,7 @@ final class MMSDiagnostic: ObservableObject {
         } catch { status = "Đã dừng chẩn đoán MMS" }
     }
     private func evaluate(_ script: String, arguments: [String: Any], in view: WKWebView, world: WKContentWorld) async -> [String: Any]? {
-        await withCheckedContinuation { continuation in
+        await withCheckedContinuation { (continuation: CheckedContinuation<[String: Any]?, Never>) in
             var finished = false
             let finish: ([String: Any]?) -> Void = { value in
                 guard !finished else { return }; finished = true; continuation.resume(returning: value)
