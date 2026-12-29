@@ -295,7 +295,9 @@ final class CCCLBSourceReader {
                 return
             }
             if selection == -1 {
-                let activation = ["off","played","rejected","requested","skipped"].first { $0 == response.activation } ?? "unknown"
+                let reportedActivation = response.activation ?? ""
+                let activation = ["off", "played", "rejected", "requested", "skipped"].contains(reportedActivation)
+                    ? reportedActivation : "unknown"
                 self.observe?("scan frame=\(frame != nil) rows=\(response.rows?.count ?? 0) activation=\(activation)")
             }
             completion(.success((response, current)))

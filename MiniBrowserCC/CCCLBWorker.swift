@@ -330,7 +330,8 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         case "lab":
             if detailed, let signal = LabSignal.parse(body) { observe(signal) }
         case "engine":
-            let version = ["1.5.20","1.7.5"].first { $0 == body["version"] as? String } ?? "unknown"
+            let reportedVersion = body["version"] as? String ?? ""
+            let version = ["1.5.20", "1.7.5"].contains(reportedVersion) ? reportedVersion : "unknown"
             let player = body["hls"] as? Bool == true ? "hls-\(version) \(mode.progressive ? "progressive" : "default")" : "native"
             observe("engine \(player) anonymous=\(body["anonymous"] as? Bool == true)")
         case "runtime":
