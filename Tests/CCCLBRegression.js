@@ -20,7 +20,7 @@ assert.doesNotMatch(workerSource, /BridgeManager|KeychainStore|WebViewPool|loadF
 assert.deepEqual([...workerSource.matchAll(/URLRequest\(url: ([^,)]+)/g)].map(match => match[1]), ['url']);
 assert.match(workerSource, /URL\(string: root \+ route\)/);
 assert.match(swift('CCCLBLoopbackServer'), /requiredLocalEndpoint = \.hostPort\(host: "127\.0\.0\.1", port: \.any\)/);
-assert.doesNotMatch(read('CCCLBDiscovery'), /currentTime|fetch\(|XMLHttpRequest|document\.cookie/);
+assert.doesNotMatch(read('CCCLBDiscovery'), /currentTime\s*(?:[+*/-]?=|\+\+|--)|fetch\(|XMLHttpRequest|document\.cookie/);
 for (const name of ['CCCLBController', 'CCCLBSource', 'CCCLBWorkspaceView']) {
     assert.doesNotMatch(swift(name), /saveResource|saveEntry|openNewTab|objectWillChange/);
 }
@@ -78,6 +78,9 @@ async function discoveryFixtures() {
     document.defaultView = { origin: new URL(ready).origin };
     const active = await discovery('capture', '', 'active', -1, [], false, true, chosen);
     assert.equal(active.activation, 'played');
+    assert.equal(active.rows[0].initial.paused, 1);
+    assert.equal(active.rows[0].initial.currentSrc, 0);
+    assert(!('rateMilli' in active.rows[0].initial));
     assert(active.rows[0].previous && probe.paused && !probe.muted && !probe.playsInline);
     const confirmed = await run('confirm', 'active', 0);
     assert.equal(confirmed.documentURL, ready);
@@ -462,7 +465,11 @@ async function fixture(options = {}) {
         if (expected === 'metadataTimeout') assert.ok(sample.metadata && !sample.decoded);
         if (expected === 'frameUnavailable') assert.ok(sample.decoded && !sample.verifiedFrame);
         if (args.mediaError) assert.equal(sample.mediaError, args.mediaError);
-        if (expected === 'canvasAccess') assert.equal(sample.stage, 'canvas');
+        if (expected === 'canvasAccess') {
+            assert.equal(sample.stage, 'canvas');
+            assert(sample.decoded);
+            assert(!result.messages.some(m => m.phase === 'result'));
+        }
         assert.ok(!JSON.stringify(result.messages).includes('private.example'));
     }
     for (const cancelOn of ['capture:', 'progress:1', 'finalize:']) {

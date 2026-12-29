@@ -812,7 +812,7 @@ struct ContentView: View {
         Diagnostics.shared.configure([.tabSheet: 1])
         let item = ToolbarSheetItem(kind: .tabs)
         tabsSelection = nil
-        Diagnostics.shared.usage(.tabsOpen, surface: .toolbar)
+        Diagnostics.shared.usage(.tabsOpen, surface: .toolbar, operation: operation)
         store.setFeedbackSurface(.tabs(item.id))
         toolbarSheet.present(item)
     }

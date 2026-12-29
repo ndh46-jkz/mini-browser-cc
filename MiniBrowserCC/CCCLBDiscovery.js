@@ -44,6 +44,21 @@ function media(raw, base, type = '', attached = false) {
     } catch { return null; }
 }
 
+const initial = new WeakMap();
+function remember(video, doc) {
+    if (mode !== 'capture' || initial.has(video)) return;
+    const sample = {};
+    for (const [key, value] of Object.entries({
+        paused: typeof video.paused === 'boolean' ? +video.paused : null,
+        currentSrc: typeof video.currentSrc === 'string' ? +!!video.currentSrc : null,
+        timeMs: video.currentTime * 1000, rateMilli: video.playbackRate * 1000,
+        ready: video.readyState, network: video.networkState, buffered: video.buffered?.length,
+        seekable: video.seekable?.length, pip: video.webkitPresentationMode != null ?
+            +(video.webkitPresentationMode === 'picture-in-picture') :
+            ('pictureInPictureElement' in doc ? +(doc.pictureInPictureElement === video) : null)
+    })) if (Number.isFinite(value) && Number.isSafeInteger(Math.round(value))) sample[key] = Math.round(value);
+    initial.set(video, sample);
+}
 function inspect(match, job) {
     const found = new Map();
     const restricted = new Set();
@@ -101,6 +116,7 @@ function inspect(match, job) {
         const excluded = new Set();
         for (let i = 0; i < Math.min(elements.length, 64); i++) {
             const video = elements[i];
+            remember(video, doc);
             const blocked = !!(video.srcObject || video.mediaKeys || video.duration === Infinity);
             const block = raw => {
                 if (!blocked) return;
@@ -288,7 +304,7 @@ snapshot.entries = capturable.map(({ node, sourceNode, doc, chain, ...entry }) =
     ...entry, node: node ? new WeakRef(node) : null, sourceNode: sourceNode ? new WeakRef(sourceNode) : null,
     doc: new WeakRef(doc), chain: chain.map(frame => new WeakRef(frame))
 }));
-return { href, counts, activation, rows: capturable.map(({ kind, duration, width, height, evidence, url, chain }, index) => ({
-    nested: chain.length > 0, previous: typeof previousURL !== 'undefined' && previousURL === url,
+return { href, counts, activation, rows: capturable.map(({ kind, duration, width, height, evidence, url, chain, node }, index) => ({
+    initial: initial.get(node) ?? null, nested: chain.length > 0, previous: typeof previousURL !== 'undefined' && previousURL === url,
     index, kind, duration, width, height, evidence
 })) };

@@ -91,6 +91,18 @@ struct CCCLBLifecycleRegression {
             .init(duration: duration, frames: frames, loadMs: 100, captureMs: 1_000, composeMs: compose, recoveries: 2)
         }
         precondition(report(oneValid).isUsable(for: .twelve))
+        var repair = oneValid
+        repair[1] = .init(time: 2, status: .valid)
+        precondition(report(repair).preserves(report(oneValid)))
+        precondition(!report(repair, duration: 59).preserves(report(oneValid)))
+        repair[0] = .init(time: 1.1, status: .valid)
+        precondition(!report(repair).preserves(report(oneValid)))
+        repair[0] = .init(time: 1, status: .missing)
+        precondition(!report(repair).preserves(report(oneValid)))
+        var partial = report(oneValid)
+        partial.interruption = "segment"
+        partial.http = 404
+        precondition(partial.issue?.contains("404") == true)
         precondition(!report(oneValid).isUsable(for: .sixteen))
         precondition(!report(oneValid, duration: 5).isUsable(for: .twelve))
         precondition(!report(oneValid, compose: -1).isUsable(for: .twelve))

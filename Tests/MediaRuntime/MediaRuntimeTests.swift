@@ -200,6 +200,56 @@ final class MediaRuntimeTests: XCTestCase {
     }
 
     @MainActor
+    func testLABRecomposeAndExplicitSave() async throws {
+        let harness = try Harness(page: fixture + "/page")
+        defer { harness.close() }
+        try await openReadyWorkspace(harness, path: "/page")
+        try await waitFor { UIApplication.shared.applicationState == .active }
+        let workspace = try XCTUnwrap(harness.presentation.workspace)
+        let controller = CCCLBController(workspace: workspace, source: harness.reader(for: workspace),
+                                         store: harness.store,
+                                         workspaceIsCurrent: { harness.presentation.workspace?.id == workspace.id })
+        let host = try XCTUnwrap(harness.window.rootViewController?.view)
+        controller.appear()
+        defer { controller.disappeared() }
+        controller.start()
+        try await waitForPhase(.selecting, from: controller, stage: "LAB selection")
+        let row = try XCTUnwrap(controller.candidates?.rows.first { $0.kind == "MP4" })
+        controller.confirm(candidate: row.index, preset: .twelve)
+        try await waitForPhase(.loading, from: controller, stage: "LAB capture")
+        controller.mountWorker(in: host)
+        try await waitForPhase(.previewReady, from: controller, stage: "LAB preview", seconds: 50)
+        let original = try XCTUnwrap(controller.preview)
+        XCTAssertTrue(controller.hasTiles)
+        XCTAssertTrue(harness.store.vaultRows().isEmpty)
+        controller.cropInset = 0.06
+        controller.edit(recompose: true)
+        try await waitForPhase(.loading, from: controller, stage: "offline compose")
+        controller.mountWorker(in: host)
+        try await waitForPhase(.previewReady, from: controller, stage: "cropped preview", seconds: 35)
+        let cropped = try XCTUnwrap(controller.preview)
+        XCTAssertNotEqual(original.jobID, cropped.jobID)
+        XCTAssertEqual(original.report.frames.map(\.time), cropped.report.frames.map(\.time))
+        XCTAssertEqual(original.report.frames.map(\.status), cropped.report.frames.map(\.status))
+        XCTAssertFalse(controller.run?.effective.contains { $0.contains("engine ") } ?? true)
+        controller.savePreview(jobID: original.jobID)
+        XCTAssertEqual(controller.saveState, .ready)
+        XCTAssertTrue(harness.store.vaultRows().isEmpty)
+        controller.savePreview(jobID: cropped.jobID)
+        try await waitFor("explicit save") { controller.saveState != .saving }
+        XCTAssertEqual(controller.saveState, .saved)
+        let asset = try XCTUnwrap(harness.store.vaultRows().first?.asset)
+        XCTAssertEqual(asset.capture.id, cropped.jobID)
+        XCTAssertEqual(asset.capture.source.rawValue, fixture + "/page")
+        let bytes = try await harness.store.readVaultImage(asset)
+        XCTAssertEqual(bytes, cropped.jpeg)
+        controller.discard()
+        XCTAssertFalse(controller.hasTiles)
+        XCTAssertNil(controller.preview)
+        XCTAssertEqual(harness.store.vaultRows().count, 1)
+    }
+
+    @MainActor
     func testWorkerPublicMP4NativeHLSCORSAndCancel() async throws {
         for (path, kind) in [("/flower.mp4", "MP4"), ("/flower.mp4?fixture=a%2Fb", "MP4"),
                              ("/fixture.m3u8?fixture=1", "HLS")] {

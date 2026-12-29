@@ -3,6 +3,7 @@ import WebKit
 
 struct CCCLBCandidate: Decodable, Identifiable {
     var index: Int
+    var initial: [String: Int]?
     var nested: Bool?
     var previous: Bool?
     var embedded: Bool { index >= 16 }

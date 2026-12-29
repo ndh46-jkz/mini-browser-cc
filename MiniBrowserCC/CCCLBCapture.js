@@ -6,7 +6,7 @@
     const emit = (phase, fields = {}) => {
         if (!state.stop) window.webkit.messageHandlers.ccclb.postMessage({ phase, ...fields });
     };
-    let lab = {};
+    let lab = {}, fatalReason;
     const mark = (name, a = 0, b = 0, c = 0) => {
         if (lab.trace) emit('lab', { name, a: Math.round(a) || 0, b: Math.round(b) || 0, c: Number.isFinite(c) ? Math.round(c) : 0 });
     };
@@ -19,7 +19,7 @@
     let stage = 'request', stageStart = now(), verifiedFrame = false;
     const elapsed = {};
     function addElapsed() {
-        elapsed[stage] = Math.min(240_000, (elapsed[stage] ?? 0) + Math.round(now() - stageStart));
+        elapsed[stage] = Math.min(480_000, (elapsed[stage] ?? 0) + Math.round(now() - stageStart));
         stageStart = now();
     }
     function enter(next) {
@@ -58,6 +58,7 @@
     function cancel() {
         if (state.stop) return true;
         state.stop = true;
+        lab = {};
         clearTimeout(sleepTimer);
         rejectSleep?.(new Error('cancel'));
         rejectSleep = null;
@@ -99,6 +100,22 @@
         hlsAttached = hlsManifestParsed = false;
         let recoveries = 0;
         const reported = new Set();
+        let fragmentSamples = 0;
+        for (const [event, key] of [[Hls.Events.MANIFEST_LOADED, 'manifestTiming'],
+            [Hls.Events.FRAG_LOADED, 'segmentTiming'], [Hls.Events.LEVEL_LOADED, 'levelTiming']]) {
+            if (!event || !lab.trace) continue;
+            engine.on(event, (_, data) => {
+                if (hls !== engine) return;
+                if (key === 'segmentTiming' && ++fragmentSamples > 32) {
+                    if (fragmentSamples === 33) mark('segmentLimit', 32);
+                    return;
+                }
+                const stats = data?.stats ?? data?.frag?.stats;
+                const ms = stats?.loading?.end - stats?.loading?.start;
+                mark(key, Number.isFinite(ms) && ms >= 0 ? ms : -1, stats?.retry ?? -1,
+                    data?.networkDetails?.status || -1);
+            });
+        }
         const point = value => {
             if (!reported.has(value)) {
                 reported.add(value);
@@ -162,6 +179,7 @@
                 emit('hlsFailure', { stage: phase, status: Number.isInteger(status) ? status : 0, fatal: !!data.fatal });
             }
             if (!data.fatal) return;
+            fatalReason = { code: phase, http: Number.isInteger(status) && status >= 100 && status <= 599 ? status : null };
             // Scriptable bounds recovery to non-manifest network or media failures.
             if (!codec && recoveries < 2) {
                 if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !/^manifest/i.test(detail)) {
@@ -186,6 +204,7 @@
 
     async function openPlayer(url, kind, end) {
         enter('request');
+        fatalReason = null;
         const next = video.cloneNode(false);
         next.removeAttribute('src');
         releaseVideo();
@@ -255,12 +274,12 @@
         }
     }
 
-    function same(a, b) {
+    function same(a, b, threshold = 0.45) {
         if (!a || !b || a.length !== b.length) return false;
         let sum = 0;
         for (let i = 0; i < a.length; i += 4)
             sum += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
-        return sum / (a.length * 0.75) < 0.45;
+        return sum / (a.length * 0.75) < threshold;
     }
 
     async function drawFresh(ctx, canvas, target, end, prior) {
@@ -357,14 +376,14 @@
             const elapsed = now() - started;
             if (!nudged && ((elapsed >= 2500 && !video.seeking) || (elapsed >= 4000 && video.readyState < 2))) {
                 nudged = true;
-                recovered();
+                recovered('seekNudge');
                 video.currentTime = seek;
             }
             if (jumps < 2 && elapsed >= (jumps === 0 ? 6000 : 10000)) {
                 const jump = bufJumpTarget(seek);
                 if (jump >= 0) {
                     jumps++;
-                    recovered();
+                    recovered('bufferJump');
                     seek = Math.min(Math.max(target, duration - 0.2), Math.max(jump, seek + 0.15));
                     video.currentTime = seek;
                     video.play().catch(() => {});
@@ -386,6 +405,11 @@
             const shown = await drawFresh(ctx, canvas, seek, end, previous?.sig);
             enter('canvas');
             const box = bounds(ctx, canvas.width, canvas.height);
+            mark(shown.sure ? 'videoCallback' : 'clockOnly', shown.sure ? shown.time * 1000 : -1, canvas.width, canvas.height);
+            if (box) {
+                mark('boundsStart', box[0] * 10000, box[1] * 10000);
+                mark('boundsEnd', box[2] * 10000, box[3] * 10000);
+            }
             const time = Math.min(duration, Math.max(0, shown.time));
             if (!box) return { time, status: 'black' };
             if (!shown.sure) return { time, status: 'unconfirmed' };
@@ -402,6 +426,11 @@
 
     function crop(canvas) {
         const [x0, y0, x1, y1] = state.box;
+        if (lab.inset >= 0) {
+            const dx = Math.floor(canvas.width * Math.min(0.2, lab.inset));
+            const dy = Math.floor(canvas.height * Math.min(0.2, lab.inset));
+            return [dx, dy, canvas.width - dx * 2, canvas.height - dy * 2];
+        }
         const left = Math.max(0, Math.floor(x0 * canvas.width) - 2);
         const top = Math.max(0, Math.floor(y0 * canvas.height) - 2);
         const width = Math.min(canvas.width, Math.ceil(x1 * canvas.width) + 2) - left;
@@ -416,7 +445,7 @@
         const [, , w, h] = crop(first.canvas);
         const scale = Math.min(1, (w >= h ? 320 : 240) / w, 640 / h);
         const width = Math.max(1, Math.round(w * scale)), height = Math.max(1, Math.round(h * scale));
-        const gap = 6, label = 18;
+        const gap = 6, label = w > h ? 14 : 18;
         const count = frames.length;
         let layout, best = Infinity;
         for (let cols = 1; cols <= count; cols++) {
@@ -438,17 +467,19 @@
         const ctx = grid.getContext('2d');
         ctx.fillStyle = '#000';
         ctx.fillRect(0, 0, grid.width, grid.height);
-        ctx.font = '12px sans-serif';
+        ctx.font = w > h ? '10px sans-serif' : '12px sans-serif';
         const names = { missing: 'THIẾU', black: 'ĐEN', duplicate: 'TRÙNG', unconfirmed: 'CHƯA XÁC MINH' };
         frames.forEach(({ time, status }, i) => {
             const x = gap + i % layout.cols * (width + gap);
             const y = gap + Math.floor(i / layout.cols) * (height + label + gap);
             ctx.fillStyle = '#fff';
             const stamp = `${Math.floor(time / 60)}:${String(Math.floor(time % 60)).padStart(2, '0')}`;
-            ctx.fillText(`${i + 1} | ${stamp}`, x + 2, y + 13, width - 4);
+            ctx.fillText(`${i + 1} | ${stamp}`, x + 2, y + label - 4 - (w > h ? 0 : 1), width - 4);
             const canvas = state.shots[i].canvas;
             if (canvas) {
                 const [sx, sy, sw, sh] = crop(canvas);
+                mark('crop', i + 1, sw, sh);
+                mark('cropOffset', i + 1, sx, sy);
                 const fit = Math.min(width / sw, height / sh);
                 const dw = sw * fit, dh = sh * fit;
                 ctx.drawImage(canvas, sx, sy, sw, sh, x + (width - dw) / 2, y + label + (height - dh) / 2, dw, dh);
@@ -465,22 +496,88 @@
         return encoded.slice(23);
     }
 
+    // Session-only compressed originals. Never include these pixels in report/TRACE.
+    function pack(duration) {
+        if (!lab.retain) return '';
+        let bytes = 0;
+        const tiles = [];
+        try {
+            for (const shot of state.shots) {
+                const { time, status } = shot;
+                if (!shot.canvas) { tiles.push({ time, status }); continue; }
+                const jpeg = shot.jpeg || shot.canvas.toDataURL('image/jpeg', 0.88);
+                bytes += jpeg.length;
+                if (bytes > 3800000 || !jpeg.startsWith('data:image/jpeg;base64,')) return '';
+                tiles.push({ time, status, jpeg, sig: Array.from(shot.sig) });
+            }
+            const payload = JSON.stringify({ duration, box: state.box, tiles });
+            return payload.length <= 4000000 ? payload : '';
+        } catch { return ''; }
+    }
+
+    async function restore(seed, times, end) {
+        if (seed.tiles.length !== times.length || !seed.box) fail('sourceChanged');
+        const anchor = seed.tiles.findIndex(t => t.status === 'valid');
+        if (anchor < 0) fail('sourceChanged');
+        if (!lab.local) {
+            // Check one old timestamp as well as locator, document, kind and duration.
+            // Never insert this probe into the output grid.
+            mark('verifyAnchor', anchor + 1);
+            const original = seed.tiles[anchor];
+            const cutoff = Math.min(end, now() + 12000);
+            let verified = false;
+            for (const target of [times[anchor], original.time]) {
+                const probe = await capture(target, cutoff, seed.duration, () => {});
+                if (probe.canvas) clearCanvas(probe.canvas);
+                const close = probe.sig && same(probe.sig, original.sig, 8);
+                mark('anchorCheck', probe.time * 1000, original.time * 1000, probe.sig ? +close : -1);
+                if (close && Math.abs(probe.time - original.time) <= 0.25) { verified = true; break; }
+                if (now() >= cutoff) break;
+            }
+            if (!verified) fail('sourceChanged');
+        }
+        state.box = seed.box;
+        for (const [i, tile] of seed.tiles.entries()) {
+            if (state.stop) fail('cancel');
+            if (tile.status !== 'valid') {
+                if (lab.local) state.shots[i] = tile;
+                continue;
+            }
+            const image = new Image();
+            image.src = tile.jpeg;
+            await image.decode();
+            if (state.stop) fail('cancel');
+            if (image.naturalWidth > 640 || image.naturalHeight > 640) fail('invalidResult');
+            const canvas = document.createElement('canvas');
+            canvas.width = image.naturalWidth;
+            canvas.height = image.naturalHeight;
+            state.shots[i] = { ...tile, canvas };
+            canvas.getContext('2d').drawImage(image, 0, 0);
+        }
+    }
+
     let started = false;
     async function start(url, kind, count, budgetMs, bundledOnly = false, options = {}) {
         if (!started) lab = options;
         if (started || state.stop) return false;
         started = true;
         const began = now();
-        const deadline = began + Math.min(lab.strict ? 480_000 : 240_000, budgetMs) - 2000;
+        // Leave time for JPEG encoding, tile transfer and native validation.
+        const reserve = lab.retain && budgetMs > 20000 ? 5000 : 2000;
+        const deadline = began + Math.min(lab.strict ? 480_000 : 240_000, budgetMs) - reserve;
         let loading = true;
         const Hls = window.Hls;
         const supportedHLS = kind === 'HLS' && Hls?.isSupported?.() === true;
         const mms = typeof window.ManagedMediaSource === 'function';
-        if (kind === 'HLS') emit('hlsCapability', { bundled: !!Hls, supported: supportedHLS,
+        if (kind === 'HLS' && !lab.local) emit('hlsCapability', { bundled: !!Hls, supported: supportedHLS,
             mse: typeof window.MediaSource === 'function', mms });
         try {
             const loadEnd = () => Math.min(deadline, now() + (lab.loadMs || 15_000));
-            if (lab.strict && !bundledOnly) {
+            const seed = lab.seed ? JSON.parse(lab.seed) : null;
+            if (lab.local) {
+                if (!seed) fail('invalidResult');
+                mark('recompose');
+            } else if (lab.strict && !bundledOnly) {
                 await openPlayer(url, kind, loadEnd());
             } else if (bundledOnly) {
                 if (!supportedHLS) fail('unsupportedMedia');
@@ -515,29 +612,39 @@
                     }
                 }
             }
-            const duration = video.duration;
+            const duration = lab.local ? seed.duration : video.duration;
+            if (seed && seed.duration !== duration) fail('sourceChanged');
             const loaded = now();
             let recoveries = 0, failures = 0, playerReloaded = false;
             let lastFrameFailure;
-            const recovered = () => { recoveries++; };
+            let interruption;
+            const recovered = action => { mark(action, ++recoveries); };
             loading = false;
             if (useHLS) runtime();
             emit('capture');
             const times = Array.from({ length: count }, (_, i) => (5 + 93 * i / (count - 1)) / 100 * duration);
+            if (seed) await restore(seed, times, deadline);
             for (const [i, target] of times.entries()) {
+                if (state.shots[i]) {
+                    mark('retained', i + 1);
+                    emit('progress', { completed: i + 1 });
+                    continue;
+                }
                 if (state.stop) return false;
-                if (now() >= deadline) break;
+                if (now() >= deadline) { interruption = { code: 'timeout' }; break; }
                 if (failures >= 2) {
-                    if (playerReloaded) break;
+                    if (playerReloaded) { interruption = { code: lastFrameFailure || 'seekFailed' }; break; }
                     playerReloaded = true;
-                    recovered();
+                    recovered("reload");
                     try {
                         await openPlayer(url, kind, Math.min(deadline, now() + 15_000));
                     } catch (exception) {
-                        if (playerFailures.has(exception.message)) throw exception;
+                        if (state.stop || protectedMedia || video.mediaKeys || exception.name === 'SecurityError' ||
+                            exception.message === 'protectedMedia' || !state.shots.some(s => s?.canvas)) throw exception;
+                        interruption = fatalReason || { code: exception.message === 'deadline' ? 'timeout' : 'mediaLoad' };
                         break;
                     }
-                    if (Math.abs(video.duration - duration) > 0.5) fail('mediaLoad');
+                    if (video.duration !== duration) fail('sourceChanged');
                     failures = 0;
                 }
                 try {
@@ -545,11 +652,18 @@
                     state.shots[i] = await capture(target, Math.min(deadline, now() + 12_000), duration, recovered);
                     failures = 0;
                 } catch (exception) {
-                    if (state.stop || exception.name === 'SecurityError' || playerFailures.has(exception.message)) throw exception;
+                    if (state.stop || protectedMedia || video.mediaKeys || exception.name === 'SecurityError' ||
+                        exception.message === 'protectedMedia') throw exception;
+                    if (playerFailures.has(exception.message)) {
+                        if (!state.shots.some(s => s?.canvas)) throw exception;
+                        interruption = hlsFailure && fatalReason ? fatalReason : { code: exception.message };
+                        break;
+                    }
                     if (exception.message === 'deadline') {
                         lastFrameFailure = stage === 'seek' ? 'seekFailed' :
                             stage === 'decode' ? 'frameUnavailable' : undefined;
                     }
+                    mark('frameFailure', i + 1, stage === 'seek' ? 1 : stage === 'decode' ? 2 : 0);
                     state.shots[i] = { time: target, status: 'missing' };
                     failures++;
                 }
@@ -558,6 +672,7 @@
             }
             if (state.stop) return false;
             const captured = now();
+            if (state.stop || protectedMedia || video.mediaKeys) fail('protectedMedia');
             const frames = times.map((time, i) => {
                 const shot = state.shots[i] ??= { time, status: 'missing' };
                 return { time: shot.time, status: shot.status };
@@ -571,19 +686,23 @@
             if (state.stop) return false;
             const sample = playerSample();
             releaseVideo();
+            const tiles = lab.local ? lab.seed : pack(duration);
+            mark('tileBytes', tiles.length);
             const jpeg = compose(frames);
             clearCanvas(grid);
             grid = null;
             state.shots = [];
-            runtime(sample);
-            emit('result', { jpeg, report: { duration, frames, loadMs: Math.round(loaded - began),
+            if (!lab.local) runtime(sample);
+            emit('result', { jpeg, tiles, report: { duration, frames,
+                interruption: interruption?.code || (frames.some(f => f.status === 'missing') ? lastFrameFailure : undefined) || null,
+                http: interruption?.http ?? null, loadMs: Math.round(loaded - began),
                 captureMs: Math.round(captured - loaded), composeMs: Math.round(now() - captured), recoveries } });
         } catch (exception) {
             if (exception.name === 'SecurityError') enter('canvas');
             const code = exception.name === 'SecurityError' ? 'canvasAccess' :
                 playerFailures.has(exception.message) ? exception.message :
                 exception.message === 'deadline' ? (loading ? (stage === 'request' ? 'requestTimeout' : 'metadataTimeout') : 'timeout') :
-                ['noFrames', 'seekFailed', 'frameUnavailable'].includes(exception.message) ? exception.message :
+                ['noFrames', 'seekFailed', 'frameUnavailable', 'sourceChanged'].includes(exception.message) ? exception.message :
                 stage === 'compose' ? 'invalidResult' : 'worker';
             if (!state.stop) runtime();
             emit('failure', { code });

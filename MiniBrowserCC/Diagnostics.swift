@@ -41,6 +41,7 @@ final class Diagnostics {
         case organizerNoteCreate, organizerNoteUpdate, organizerNoteDelete, organizerReparent, organizerDissolve, organizerPromote
         case organizerTargets, organizerChanged, organizerNoOp, organizerDirtyRevision, organizerSmartBackAdjusted
         case saveSubmittedRevision, savePersistedRevision
+        case ccclbPreviewWait, ccclbFirstValid, ccclbRepairGain, ccclbPartial
         case ccclbSource, ccclbDiscovery, ccclbSelectionWait, ccclbWorkerInit, ccclbLoad, ccclbCapture
         case ccclbRecovery, ccclbCompose, ccclbTransferEstimate, ccclbDecode, ccclbCleanup, ccclbTotal, ccclbWorkers
         case ccclbValid, ccclbBlack, ccclbDuplicate, ccclbUnconfirmed, ccclbMissing
@@ -86,11 +87,14 @@ final class Diagnostics {
     }
 
     enum UsageSurface: String, CaseIterable {
+        case ccclb
         case toolbar, urlMenu, backHistory, tabsSheet, organizer, noteSheet, groupPicker
         case home, settings, mediaSheet, urlStatus, networkSheet, banner, pip, bookmark
     }
 
     enum UsageAction: String, CaseIterable {
+        case labStart, labSelect, labChangeMode, labConfirm, labCancel, labRetry, labRepair
+        case labPreview, labZoom, labCrop, labDiscard, labSave, labExport, labExit
         case back, smartBack, backHistoryOpen, backHistorySelect
         case urlEditSubmit, urlMenuOpen, urlPasteGo, urlCopyClean
         case urlBookmarkAdd, urlBookmarkRemove, urlGroupOpen, urlNoteOpen
@@ -111,6 +115,20 @@ final class Diagnostics {
 
     enum UsageOutcome: String, CaseIterable {
         case done, attempted, cancel, blocked, stale
+    }
+
+    struct Interaction {
+        let launch: UUID
+        let session: UUID
+        let id: UInt64
+        let operation: UInt64
+    }
+
+    private struct Step {
+        let id: UInt64
+        let elapsed: UInt64
+        let operation: UInt64
+        let key: UsageKey
     }
 
     private struct UsageKey: Hashable {
@@ -276,6 +294,7 @@ final class Diagnostics {
         let totals: Accounting
         let usageCounts: [UsageKey: UInt64]
         let usageTotal: UInt64
+        let steps: [Step]
 
         var important: Bool { !samples[Priority.important.rawValue].isEmpty || !milestones.isEmpty }
     }
@@ -319,6 +338,8 @@ final class Diagnostics {
     private var totals = Accounting()
     private var usageCounts: [UsageKey: UInt64] = [:]
     private var usageTotal: UInt64 = 0
+    private var nextInteraction: UInt64 = 0
+    private var steps = [Step]()
     private var usageDroppedBatches: UInt64 = 0
     private var usageDroppedEvents: UInt64 = 0
     private var pending: [Batch] = []
@@ -447,14 +468,22 @@ final class Diagnostics {
 
     /// Records a user-initiated action into the batch-aggregated usage map (never subject to TRACE sample quota).
     /// Closed enums only — no free-text, URL, domain, title, note, tag, search query, or tab identifiers.
-    func usage(_ action: UsageAction, surface: UsageSurface, outcome: UsageOutcome = .done) {
+    @discardableResult
+    func usage(_ action: UsageAction, surface: UsageSurface, outcome: UsageOutcome = .done,
+               operation: Timing? = nil) -> Interaction? {
         lock.lock()
         defer { lock.unlock() }
-        guard mode == .trace, pausedAt == nil, directory != nil else { return }
+        guard mode == .trace, pausedAt == nil, directory != nil, let launch, let session else { return nil }
         let key = UsageKey(surface: surface, action: action, outcome: outcome)
         usageCounts[key, default: 0] &+= 1
         usageTotal &+= 1
+        nextInteraction &+= 1
+        let op = operation?.generation == generation ? operation?.operation ?? 0 : 0
+        if steps.count < 128 {
+            steps.append(Step(id: nextInteraction, elapsed: (now() - origin) / 1000, operation: op, key: key))
+        }
         scheduleLocked()
+        return Interaction(launch: launch, session: session, id: nextInteraction, operation: op)
     }
     func quantity(_ event: Event, _ value: UInt64, in operation: Timing? = nil) {
         record(event, timing: operation, value: value, unit: "count")
@@ -614,7 +643,7 @@ final class Diagnostics {
                           configRevision: configRevision, config: config, initialConfig: initialConfig,
                           configDrops: configDrops, milestoneDrops: milestoneDrops, configChanges: configChanges, milestones: milestones,
                           summaries: summaries, samples: samples, health: health, counters: counters, totals: totals,
-                          usageCounts: usageCounts, usageTotal: usageTotal)
+                          usageCounts: usageCounts, usageTotal: usageTotal, steps: steps)
         if pending.count < pendingLimit {
             pending.append(batch)
         } else if let replaceable = pending.firstIndex(where: { !$0.important }) ?? (batch.important ? 0 : nil) {
@@ -649,6 +678,7 @@ final class Diagnostics {
         totals = Accounting()
         usageCounts = [:]
         usageTotal = 0
+        steps = []
         if !writerRunning {
             writerRunning = true
             queue.async { [weak self] in self?.drain(to: directory) }
@@ -729,6 +759,9 @@ final class Diagnostics {
                     return lhs.key.outcome.rawValue < rhs.key.outcome.rawValue
                 }
                 trace.append("USAGE_SUMMARY offered=\(batch.usageTotal) keys=\(usageRows.count) dropped_batches=\(usageLostBatches) dropped_events=\(usageLostEvents) storage_skipped_batches=\(writerStats.storageSkippedUsageBatches) storage_skipped_events=\(writerStats.storageSkippedUsageEvents) write_failed_batches=\(writerStats.traceWriteFailedUsageBatches) write_failed_events=\(writerStats.traceWriteFailedUsageEvents) window_us=\(batch.endUs - batch.startUs) uncertain=\(totalLostUsageBatches > 0 ? 1 : 0)")
+                for step in batch.steps {
+                    trace.append("UI id=\(step.id) t_us=\(step.elapsed) op=\(step.operation) surface=\(step.key.surface.rawValue) action=\(step.key.action.rawValue) outcome=\(step.key.outcome.rawValue)")
+                }
                 for (key, count) in usageRows {
                     trace.append("USAGE surface=\(key.surface.rawValue) action=\(key.action.rawValue) outcome=\(key.outcome.rawValue) count=\(count)")
                 }
@@ -737,6 +770,9 @@ final class Diagnostics {
                 "HEALTH t_us=\(sample.elapsed)" + HealthField.allCases.compactMap { field in
                     sample.values[field].map { " \(field.rawValue)=\($0)" }
                 }.joined()
+            }
+            if batch.mode == .trace {
+                healthRows.append("COLLECTOR ui_steps=\(batch.steps.count) omitted=\(batch.usageTotal - UInt64(batch.steps.count))")
             }
             healthRows.append("SCOPE footprint=app_process_only cpu=app_percent_milli network=device_interfaces thermal=ordinal battery=device_level frame=displaylink_proxy absent=unavailable")
             healthRows.append("COLLECTOR writer_failures=\(failures) dropped_batches=\(dropped) dropped_batch_events=\(lostEvents) queue_peak=\(peak) trace_peak=\(ordered.count) health_drops=\(batch.counters[.healthDroppedSamples, default: 0]) producer_probes=\(batch.totals.probes) producer_ns_total=\(batch.totals.producerProbeTotal) lock_contended=\(batch.totals.contended) lock_wait_ns_total=\(batch.totals.lockProbeTotal)")

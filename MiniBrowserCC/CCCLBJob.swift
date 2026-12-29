@@ -17,12 +17,32 @@ struct CCCLBReport: Decodable {
         let status: CCCLBFrameStatus
     }
 
+    var interruption: String?
+    var http: Int?
+    var issue: String? {
+        let causes = ["segment": "Lỗi tải đoạn video", "playlist": "Lỗi tải playlist", "media": "Lỗi phát video",
+                      "mediaLoad": "Không tải được video", "mediaDecode": "Lỗi giải mã", "timeout": "Hết thời gian",
+                      "seekFailed": "Không tua được", "frameUnavailable": "Chưa nhận được khung mới",
+                      "codec": "Codec không hỗ trợ", "notSeekable": "Không có vùng tua"]
+        guard let interruption else { return nil }
+        let text = causes[interruption] ?? "Gián đoạn khi lấy khung"
+        if let http, (100...599).contains(http) { return text + " · HTTP " + String(http) }
+        return text
+    }
+
     let duration: Double
     let frames: [Frame]
     let loadMs: Int
     let captureMs: Int
     let composeMs: Int
     let recoveries: Int
+
+    func preserves(_ previous: Self) -> Bool {
+        guard duration == previous.duration, frames.count == previous.frames.count else { return false }
+        return zip(frames, previous.frames).allSatisfy { new, old in
+            old.status != .valid || (new.status == .valid && new.time == old.time)
+        }
+    }
 
     func isUsable(for preset: CCCLBPreset) -> Bool {
         duration.isFinite && duration > 0 && frames.count == preset.rawValue &&
@@ -35,7 +55,7 @@ struct CCCLBReport: Decodable {
 
 enum CCCLBStop: Error, Equatable {
     case user, dismissed, background, memory, timeout, terminated
-    case staleSource, sourcePending, sourceUnanchored, sourceHTTPFailure, unsupported, busy, canvasAccess, protectedMedia, unsupportedPlayer, workerInit, mediaRequestTimeout, mediaMetadataTimeout, notSeekable, mediaLoad, mediaDecode, seekFailed, frameUnavailable, noFrames, invalidResult, worker
+    case staleSource, sourcePending, sourceUnanchored, sourceHTTPFailure, unsupported, busy, canvasAccess, protectedMedia, unsupportedPlayer, workerInit, mediaRequestTimeout, mediaMetadataTimeout, notSeekable, mediaLoad, mediaDecode, seekFailed, frameUnavailable, noFrames, noImprovement, invalidResult, worker
 
     var message: String {
         switch self {
@@ -62,6 +82,7 @@ enum CCCLBStop: Error, Equatable {
         case .mediaDecode: return "WebKit không giải mã được video."
         case .seekFailed: return "Video đã tải nhưng không tua được tới vị trí cần lấy khung."
         case .frameUnavailable: return "Đã tua video nhưng trình phát chưa cho khung hình xác minh được."
+        case .noImprovement: return "Không thêm được khung hợp lệ."
         case .noFrames: return "Không lấy được khung hình nào đã xác minh."
         case .invalidResult: return "Ảnh kết quả không hợp lệ hoặc vượt giới hạn."
         case .worker: return "Không thể chạy trình lấy khung."

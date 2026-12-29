@@ -49,7 +49,7 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
     private static let html = """
         <!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
         <meta name="referrer" content="no-referrer">
-        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; media-src https: http:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; media-src https: http:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
         <body style="margin:0;background:#000">
         <video id="v" muted playsinline preload="auto" disablepictureinpicture
                controlslist="noremoteplayback" style="display:block;width:100%;height:100vh;object-fit:contain"></video>
@@ -81,6 +81,10 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
     private var mode: LabMode { plan[0] }
     private var libraryOnly: Bool { kind == "HLS" && !mode.nativeOnly && (mode != .control || loopbackHLS) }
     private let detailed: Bool
+    var seed = ""
+    var local = false
+    var inset = -1.0
+    private(set) var tiles = ""
 
     init(id: UUID, url: String, kind: String, sourcePage: ExactResourceURL, preset: CCCLBPreset, deadline: TimeInterval,
          mode: LabMode = .control, document: String? = nil, detailed: Bool = false,
@@ -104,7 +108,9 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
 
     func mount(in container: UIView) {
         guard webView == nil, event != nil, container.window != nil else { return }
-        if mode != .control {
+        if local {
+            sameOriginBase = nil
+        } else if mode != .control {
             sameOriginBase = mode == .top ? pageBase : mode.needsDocument ? playbackBase : nil
             loopbackHLS = mode == .loop || mode == .loopRecent
             triedHLS = libraryOnly
@@ -115,8 +121,9 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         let policy = kind == "HLS" && sameOriginBase != nil && mode != .noReferrer ? "strict-origin-when-cross-origin" : "none"
         let gate = mode == .seekGate || mode == .control
         let library = kind == "HLS" && !mode.nativeOnly ? mode.hlsFile : "none"
-        observe("boot \(mode.rawValue) context=\(context) loader=\(loader) lib=\(library) ref=\(policy) "
-            + "seekGate=\(gate) wait=\(mode.delay) load=\(mode == .control ? 15 : 35)")
+        if local { observe("boot offline inset=\(inset)") }
+        else { observe("boot \(mode.rawValue) context=\(context) loader=\(loader) lib=\(library) ref=\(policy) "
+            + "seekGate=\(gate) wait=\(mode.delay) load=\(mode == .control ? 15 : 35)") }
         guard let file = Bundle.main.url(forResource: "CCCLBCapture", withExtension: "js"),
               let script = try? String(contentsOf: file, encoding: .utf8) else {
             send(.failure(.workerInit))
@@ -133,7 +140,7 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         cfg.preferences.javaScriptCanOpenWindowsAutomatically = false
         let handler = WeakHandler(self)
         cfg.userContentController.add(handler, contentWorld: Self.world, name: Self.messageName)
-        if kind == "HLS", !mode.nativeOnly,
+        if !local, kind == "HLS", !mode.nativeOnly,
            let file = Bundle.main.url(forResource: mode.hlsFile, withExtension: "js"),
            let hls = try? String(contentsOf: file, encoding: .utf8) {
             cfg.userContentController.addUserScript(.init(source: hls, injectionTime: .atDocumentEnd,
@@ -295,9 +302,10 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         guard event != nil else { return }
         guard remaining > 2 else { send(.failure(.timeout)); return }
         view.callAsyncJavaScript("void window.ccclbCapture.start(url, kind, count, budgetMs, bundledOnly, options); return true;",
-                                 arguments: ["url": url, "kind": kind, "count": preset.rawValue,
+                                 arguments: ["url": local ? "" : url, "kind": kind, "count": preset.rawValue,
                                              "budgetMs": Int(remaining * 1000), "bundledOnly": libraryOnly,
-                                             "options": ["strict": mode != .control, "trace": detailed,
+                                             "options": ["seed": seed, "local": local, "inset": inset, "retain": true,
+                                                         "strict": mode != .control, "trace": detailed,
                                                          "progressive": mode.progressive,
                                                          "relaxed": mode != .control && mode != .seekGate,
                                                          "loadMs": mode == .control ? 15000 : 35000] as [String: Any]], in: nil, in: Self.world,
@@ -382,9 +390,13 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
                 send(.failure(.invalidResult))
                 return
             }
+            if let payload = body["tiles"] as? String, payload.utf8.count <= 4_000_000 {
+                tiles = payload
+            }
             send(.result(decoded, jpeg))
         case "failure":
             switch body["code"] as? String {
+            case "sourceChanged": send(.failure(.staleSource))
             case "canvasAccess": send(.failure(.canvasAccess))
             case "protectedMedia": send(.failure(.protectedMedia))
             case "unsupportedMedia": send(.failure(.unsupportedPlayer))
@@ -408,7 +420,7 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
     }
 
     private func send(_ output: Event) {
-        if case .failure(let reason) = output, event != nil, plan.count > 1,
+        if case .failure(let reason) = output, !local, event != nil, plan.count > 1,
            !beganCapture, ![.protectedMedia, .timeout, .terminated, .canvasAccess].contains(reason),
            deadline - ProcessInfo.processInfo.systemUptime > 5,
            let view = webView, let container = view.superview {

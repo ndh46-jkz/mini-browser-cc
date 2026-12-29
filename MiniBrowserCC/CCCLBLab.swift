@@ -27,6 +27,7 @@ enum LabMode: String, Codable, CaseIterable {
     }
 
     var needsDocument: Bool { ![.auto, .control, .loop, .loopRecent, .opaque, .nativeOpaque, .top].contains(self) }
+    var requiresHLS: Bool { [.recent, .progressive, .loopRecent, .noReferrer, .parity].contains(self) }
     var nativeOnly: Bool { self == .native || self == .nativeOpaque }
     var delay: Int { self == .control || self == .immediate ? 0 : 250 }
     var progressive: Bool { [.control, .progressive, .loopRecent].contains(self) }
@@ -39,7 +40,25 @@ struct LabRun: Codable, Identifiable {
         let event: String
     }
 
-    var schema = "TRACE/LAB-6.6.6/1"
+    static let launchID = UUID()
+    var schema = "TRACE/LAB-6.6.6/2"
+    // Optional for 6060601 imports. No invented dates or IDs for historical data.
+    var startedUTC: Double?
+    var launch: UUID?
+    var session: UUID?
+    var diagnosticsSession: UUID?
+    var diagnosticsLaunch: UUID?
+    var operation: UInt64?
+    var interaction: UInt64?
+    var sourceIDs: [String: String]?
+    var initialPlayer: [String: Int]?
+    var action: String?
+    var selectedRow: Int?
+    var interrupted: Bool?
+    var priorValid: Int?
+    var previewMs: Int?
+    var captureReason: String?
+    var http: Int?
     var build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
     var sha = sourceSHA()
     var id: UUID
@@ -112,7 +131,7 @@ struct LabRun: Codable, Identifiable {
     }
 
     var summary: String {
-        "#\(testCase) · \(id.uuidString.prefix(6)) · \(mode?.rawValue ?? "Dò") · \(valid)/\(frames) · \(elapsedMs) ms · \(outcome) · Kho \(save)"
+        "#\(testCase) · \(id.uuidString.prefix(6)) · \(mode?.rawValue ?? (action == "crop" ? "Ghép lại" : "Dò")) · \(valid)/\(frames) · \(elapsedMs) ms · \(outcome) · Kho \(save)"
     }
 }
 
@@ -120,7 +139,10 @@ struct LabRun: Codable, Identifiable {
 enum LabSignal {
     static func parse(_ body: [String: Any]) -> String? {
         guard let name = body["name"] as? String,
-              ["transport","manifestRequest","levelLoaded","audioLoaded","metadata","canPlay","seekable","seek",
+              ["segmentLimit","anchorCheck","tileBytes","crop","cropOffset","retained","verifyAnchor","recompose",
+               "seekNudge","bufferJump","reload","manifestTiming","segmentTiming","levelTiming",
+               "videoCallback","clockOnly","boundsStart","boundsEnd","frameFailure",
+               "transport","manifestRequest","levelLoaded","audioLoaded","metadata","canPlay","seekable","seek",
                "recovery","valid","missing","black","duplicate","unconfirmed","native","hls",
                "manifest","level","audioTrack","frag","key","buffer","other","attach"].contains(name)
         else { return nil }
@@ -140,33 +162,15 @@ enum LabSignal {
 struct LabArchive: Codable {
     var runs = [LabRun]()
     var rotated = 0
-    private static let queue = DispatchQueue(label: "MiniCC.Lab.Trace", qos: .utility)
-    private static var file: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("TRACE-LAB-666/runs.json")
-    }
+    var writeFailures: Int?
+    var unreadable: Int?
+    var checkpointsSkipped: Int?
 
-    static func read() throws -> Self {
-        try queue.sync {
-            guard FileManager.default.fileExists(atPath: file.path) else { return Self() }
-            return try JSONDecoder().decode(Self.self, from: Data(contentsOf: file))
-        }
-    }
-
+    // This is only the small in-memory list shown in the workspace.
     mutating func keep(_ run: LabRun) {
         runs.removeAll { $0.id == run.id }
         runs.insert(run, at: 0)
         if runs.count > 40 { rotated += runs.count - 40; runs = Array(runs.prefix(40)) }
-    }
-
-    func write(_ failed: @escaping () -> Void) {
-        Self.queue.async {
-            do {
-                let url = Self.file
-                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try JSONEncoder().encode(self).write(to: url, options: .atomic)
-            } catch { DispatchQueue.main.async { failed() } }
-        }
     }
 
     func export() throws -> Data {
