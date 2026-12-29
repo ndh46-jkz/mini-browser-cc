@@ -25,14 +25,14 @@ enum MediaDiscovery {
         """
 
     @preconcurrency @MainActor
-    static func read(in view: WKWebView, mode: String, directType: String? = nil,
+    static func read(in view: WKWebView, mode: String, directType: String? = nil, frame: WKFrameInfo? = nil,
                      token: String = "", selection: Int = -1, blockedPatterns: [String] = [],
                      completion: @escaping @MainActor @Sendable (Result<Any, Error>) -> Void) {
         guard let script else { completion(.failure(CCCLBStop.worker)); return }
         view.callAsyncJavaScript(script, arguments: ["mode": mode, "directType": directType ?? "",
                                                      "token": token, "selection": selection,
-                                                     "blockedPatterns": blockedPatterns],
-                                 in: nil, in: world, completionHandler: completion)
+                                                     "blockedPatterns": blockedPatterns, "embedded": frame != nil],
+                                 in: frame, in: world, completionHandler: completion)
     }
 
     #endif
@@ -72,10 +72,11 @@ struct GetVideoResults {
     var dom: [String]?
     var expanded: [String]?
     var completed = 0
+    var embedded: [String] = []
 
     func filtered(using patterns: [String], timedOut: Bool = false) -> (urls: [String], status: GetVideoStatus) {
         var seen = Set<ExactResourceURL>()
-        let valid = ((dom ?? []) + (expanded ?? [])).filter {
+        let valid = ((dom ?? []) + (expanded ?? []) + embedded).filter {
             MediaDiscovery.httpURL($0) != nil && seen.insert(ExactResourceURL($0)).inserted
         }
         let patterns = patterns.map { $0.lowercased() }.filter { !$0.isEmpty }

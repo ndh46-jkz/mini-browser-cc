@@ -36,7 +36,8 @@ struct CCCLBPreview {
 @MainActor
 final class CCCLBWorker: NSObject, WKNavigationDelegate {
     enum Event {
-        case initialized(sameOrigin: Bool), runtime(CCCLBRuntimeEvidence)
+        case initialized(sameOrigin: Bool), hlsFallback, runtime(CCCLBRuntimeEvidence)
+        case hlsEvidence(CCCLBHLSEvidence)
         case capture, progress(Int), finalize
         case result(CCCLBReport, String)
         case failure(CCCLBStop)
@@ -58,7 +59,13 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
     private var loaded = false
     private var beganCapture = false
     private var sawMetadata = false
+    private var triedHLS = false
+    private var loopbackHLS = false
+    private var loopbackServer: CCCLBLoopbackServer?
+    private var documentURL: URL?
+    private let verifiedOrigin: URL?
     private var sameOriginBase: URL?
+    private var retriedContext = false
     private var bootDeadline: DispatchWorkItem?
     private var event: ((CCCLBWorker, Event) -> Void)?
     private var cleanupDeadline: DispatchWorkItem?
@@ -72,7 +79,9 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         self.id = id
         self.url = url
         self.kind = kind
-        self.sameOriginBase = CCCLBPlaybackContext.sameOriginBase(page: sourcePage.rawValue, media: url, kind: kind)
+        let origin = CCCLBPlaybackContext.sameOriginBase(page: sourcePage.rawValue, media: url, kind: kind)
+        self.verifiedOrigin = origin
+        self.sameOriginBase = origin
         self.preset = preset
         self.deadline = deadline
         self.event = event
@@ -96,6 +105,12 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         cfg.preferences.javaScriptCanOpenWindowsAutomatically = false
         let handler = WeakHandler(self)
         cfg.userContentController.add(handler, contentWorld: Self.world, name: Self.messageName)
+        if kind == "HLS",
+           let file = Bundle.main.url(forResource: "ccclb-hls-1.7.5", withExtension: "js"),
+           let hls = try? String(contentsOf: file, encoding: .utf8) {
+            cfg.userContentController.addUserScript(.init(source: hls, injectionTime: .atDocumentEnd,
+                                                          forMainFrameOnly: true, in: Self.world))
+        }
         cfg.userContentController.addUserScript(.init(source: script, injectionTime: .atDocumentEnd,
                                                       forMainFrameOnly: true, in: Self.world))
 
@@ -111,29 +126,68 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
     }
 
     private func bootWorker(in view: WKWebView) {
-        let body = sameOriginBase == nil ? Self.html :
-            Self.html.replacingOccurrences(of: "media-src https: http:", with: "media-src 'self'")
-        boot = view.loadHTMLString(body, baseURL: sameOriginBase)
-        guard boot != nil else { failBootstrap(in: view); return }
+        let media = sameOriginBase == nil ? "https: http:" : "'self'"
+        let sources = kind == "HLS" ? "media-src \(media) blob:; connect-src https: http:" : "media-src \(media)"
+        var body = Self.html.replacingOccurrences(of: "media-src https: http:", with: sources)
+        if kind == "HLS", sameOriginBase != nil {
+            // The verified base contains only the origin. Let the selected
+            // origin receive its normal referrer for HLS media requests.
+            body = body.replacingOccurrences(of: "no-referrer", with: "strict-origin-when-cross-origin")
+        }
         let cutoff = DispatchWorkItem { [weak self, weak view] in
             guard let self, let view, self.webView === view else { return }
             self.failBootstrap(in: view)
         }
         bootDeadline = cutoff
         DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(8), execute: cutoff)
+
+        guard loopbackHLS else {
+            boot = view.loadHTMLString(body, baseURL: sameOriginBase)
+            if boot == nil { failBootstrap(in: view) }
+            return
+        }
+        // Use the actual HTTP document context where MMS opened in case 25.
+        // Only static app HTML is served. The media URL goes directly to WebKit.
+        let route = "/capture-" + UUID().uuidString
+        let response = CCCLBLoopbackServer.Response(body: Data(body.utf8), mime: "text/html; charset=utf-8")
+        do {
+            loopbackServer = try CCCLBLoopbackServer(routes: [route: response]) { [weak self, weak view] root in
+                guard let self, let view, self.webView === view, self.event != nil,
+                      let url = URL(string: root + route) else { return }
+                self.documentURL = url
+                self.boot = view.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+                if self.boot == nil { self.failBootstrap(in: view) }
+            }
+        } catch {
+            failBootstrap(in: view)
+        }
     }
 
     private func failBootstrap(in view: WKWebView) {
         bootDeadline?.cancel()
         bootDeadline = nil
-        if !retryWithOpaqueContext(in: view) { send(.failure(.workerInit)) }
+        if sameOriginBase == nil || !retryMediaContext(in: view) { send(.failure(.workerInit)) }
     }
 
-    private func retryWithOpaqueContext(in view: WKWebView) -> Bool {
-        guard sameOriginBase != nil, event != nil, !beganCapture, !sawMetadata,
+    private func retryMediaContext(in view: WKWebView) -> Bool {
+        guard let verifiedOrigin, !retriedContext, event != nil, !beganCapture, !sawMetadata, !triedHLS,
               let container = view.superview else { return false }
         Diagnostics.shared.count(.ccclbOriginFallback)
+        retriedContext = true
+        sameOriginBase = sameOriginBase == nil ? verifiedOrigin : nil
+        remount(from: view, in: container)
+        return true
+    }
+
+    private func openLoopbackDocument(from view: WKWebView) {
+        guard kind == "HLS", triedHLS, !loopbackHLS, !sawMetadata, !beganCapture,
+              let container = view.superview else { return }
+        loopbackHLS = true
         sameOriginBase = nil
+        remount(from: view, in: container)
+    }
+
+    private func remount(from view: WKWebView, in container: UIView) {
         loaded = false
         boot = nil
         let content = view.configuration.userContentController
@@ -144,15 +198,15 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         view.removeFromSuperview()
         webView = nil
         mount(in: container)
-        return true
     }
 
     func webView(_ view: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         let request = action.request.url?.absoluteString
+        let allowed = loopbackHLS ? documentURL?.absoluteString : sameOriginBase?.absoluteString ?? "about:blank"
         let bootstrap = view === webView && !loaded && event != nil &&
-            action.targetFrame?.isMainFrame == true &&
-            (request == "about:blank" || (request != nil && request == sameOriginBase?.absoluteString))
+            action.targetFrame?.isMainFrame == true && request != nil &&
+            (request == allowed || (!loopbackHLS && request == "about:blank"))
         decisionHandler(bootstrap ? .allow : .cancel)
     }
 
@@ -167,7 +221,7 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         loaded = true
         let remaining = deadline - ProcessInfo.processInfo.systemUptime
         guard remaining > 2 else { send(.failure(.timeout)); return }
-        let expectedOrigin = sameOriginBase.map { String($0.absoluteString.dropLast()) } ?? "null"
+        let expectedOrigin = loopbackServer?.root ?? sameOriginBase.map { String($0.absoluteString.dropLast()) } ?? "null"
         view.callAsyncJavaScript("""
             return window.origin === expectedOrigin &&
                 typeof window.ccclbCapture?.start === 'function' && !!document.getElementById('v');
@@ -181,7 +235,9 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
                 self.bootDeadline?.cancel()
                 self.bootDeadline = nil
                 self.boot = nil
+                self.closeLoopbackServer()
                 self.send(.initialized(sameOrigin: self.sameOriginBase != nil))
+                if self.loopbackHLS { self.send(.hlsEvidence(.milestone(.loopbackDocument))) }
                 self.startCapture(in: view)
             })
     }
@@ -190,9 +246,9 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         let remaining = deadline - ProcessInfo.processInfo.systemUptime
         guard event != nil else { return }
         guard remaining > 2 else { send(.failure(.timeout)); return }
-        view.callAsyncJavaScript("void window.ccclbCapture.start(url, kind, count, budgetMs); return true;",
+        view.callAsyncJavaScript("void window.ccclbCapture.start(url, kind, count, budgetMs, bundledOnly); return true;",
                                  arguments: ["url": url, "kind": kind, "count": preset.rawValue,
-                                             "budgetMs": Int(remaining * 1000)], in: nil, in: Self.world,
+                                             "budgetMs": Int(remaining * 1000), "bundledOnly": loopbackHLS], in: nil, in: Self.world,
                                  completionHandler: { [weak self, weak view] (result: Result<Any, Error>) in
             guard let self, let view, self.webView === view, case .failure = result else { return }
             self.send(.failure(.workerInit))
@@ -226,6 +282,33 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
                 sawMetadata = sawMetadata || evidence.metadata
                 send(.runtime(evidence))
             }
+        case "hlsFallback":
+            guard kind == "HLS", !triedHLS else { return }
+            triedHLS = true
+            send(.hlsFallback)
+        case "hlsNeedsDocument":
+            openLoopbackDocument(from: webView)
+        case "hlsCapability":
+            if kind == "HLS", let bundled = body["bundled"] as? Bool, let supported = body["supported"] as? Bool,
+               let mse = body["mse"] as? Bool, let mms = body["mms"] as? Bool {
+                send(.hlsEvidence(.capability(bundled: bundled, supported: supported, mse: mse, mms: mms)))
+            }
+        case "hlsMilestone":
+            if triedHLS, let point = body["point"] as? String, let milestone = CCCLBHLSEvidence.Milestone(rawValue: point) {
+                send(.hlsEvidence(.milestone(milestone)))
+            }
+        case "hlsFailure":
+            guard triedHLS, let raw = body["stage"] as? String, let stage = CCCLBHLSEvidence.Stage(rawValue: raw),
+                  let fatal = body["fatal"] as? Bool else { return }
+            let status = (body["status"] as? Int).flatMap { (100...599).contains($0) ? $0 : nil }
+            switch stage {
+            case .playlist: Diagnostics.shared.count(.ccclbHLSPlaylistFailure)
+            case .segment: Diagnostics.shared.count(.ccclbHLSSegmentFailure)
+            case .codec: Diagnostics.shared.count(.ccclbHLSCodecFailure)
+            case .media: Diagnostics.shared.count(.ccclbHLSMediaFailure)
+            }
+            if let status { Diagnostics.shared.quantity(.ccclbHLSHTTPStatus, UInt64(status)) }
+            send(.hlsEvidence(.failure(stage, status: status, fatal: fatal)))
         case "capture":
             beganCapture = true
             send(.capture)
@@ -248,9 +331,9 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
             case "unsupportedMedia": send(.failure(.unsupportedPlayer))
             case "notSeekable": send(.failure(.notSeekable))
             case "mediaLoad":
-                // A same-origin URL can redirect to a CORS-enabled CDN. The
-                // fallback restores the opaque, anonymous context once.
-                if !retryWithOpaqueContext(in: webView) { send(.failure(.mediaLoad)) }
+                // A verified same-origin native URL may redirect to a
+                // CORS-enabled CDN. A bundled attempt already used the retry.
+                if !retryMediaContext(in: webView) { send(.failure(.mediaLoad)) }
             case "mediaDecode": send(.failure(.mediaDecode))
             case "seekFailed": send(.failure(.seekFailed))
             case "frameUnavailable": send(.failure(.frameUnavailable))
@@ -273,6 +356,7 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         bootDeadline?.cancel()
         bootDeadline = nil
         onCleaned = completion
+        closeLoopbackServer()
         guard let webView else { detach(); return }
         let controller = webView.configuration.userContentController
         controller.removeScriptMessageHandler(forName: Self.messageName, contentWorld: Self.world)
@@ -289,7 +373,14 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         }
     }
 
+    private func closeLoopbackServer() {
+        loopbackServer?.stop()
+        loopbackServer = nil
+        documentURL = nil
+    }
+
     private func detach() {
+        closeLoopbackServer()
         guard let completion = onCleaned else { return }
         onCleaned = nil
         cleanupDeadline?.cancel()

@@ -79,6 +79,17 @@ struct PersonalToolsRegression {
         precondition(store.resourceReference(for: source.exactResourceURL) == nil)
 
         // The raw WebKit observation can catch A → B → A before coalesced model updates.
+        let mediaURLWithFragment = URL(string: "https://fixture.example/clip.mp4?case=%2F#t=0")!
+        var watch = ToolSourceLocation(mediaURLWithFragment)
+        let originalRevision = watch.revision
+        watch.observe(mediaURLWithFragment) // KVO can publish the already sampled handoff URL.
+        precondition(watch.revision == originalRevision)
+        watch.observe(URL(string: "https://fixture.example/clip.mp4?case=%2f#t=0"))
+        precondition(watch.revision != originalRevision)
+        let changedRevision = watch.revision
+        watch.observe(mediaURLWithFragment)
+        precondition(watch.revision != changedRevision && watch.revision != originalRevision)
+
         let observed = UUID()
         let beforeCoalescing = store.personalToolsSource(tabID: source.id, livePageURL: pageURL,
                                                         documentEpoch: epoch, webLocationRevision: observed)

@@ -3,8 +3,9 @@
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Lock
 import re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 parser = argparse.ArgumentParser()
 parser.add_argument("fixtures", type=Path, help="Directory containing flower.mp4 and fixture.m3u8/TS segments")
@@ -20,6 +21,11 @@ setTimeout(() => {
 }, 550);
 </script>"""
 
+# This fixture fails the first manifest GET per test nonce, then serves the
+# same valid VOD used by the native case. Segment URLs stay unchanged.
+fallback_requests = set()
+fallback_lock = Lock()
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
@@ -32,11 +38,38 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(True)
 
     def respond(self, send_body):
-        path = urlsplit(self.path).path
+        location = urlsplit(self.path)
+        path = location.path
         if path == "/page":
             data, mime = PAGE, "text/html; charset=utf-8"
-        elif re.fullmatch(r"/(?:flower\.mp4|denied\.mp4|fixture\.m3u8|fixture\d+\.ts)", path):
-            name = "flower.mp4" if path == "/denied.mp4" else path[1:]
+        elif path == "/embedded":
+            data = f'<iframe src="http://localhost:{args.port}/player-frame"></iframe>'.encode()
+            mime = "text/html; charset=utf-8"
+        elif path == "/player-frame":
+            data, mime = b'<video preload="none" src="/flower.mp4?frame=a%2Fb"></video>', "text/html; charset=utf-8"
+        elif path == "/network":
+            data = b"<script>setTimeout(() => fetch(['/flower.', 'mp4?fetch=a%2Fb'].join('')).then(r => r.arrayBuffer()), 200)</script>"
+            mime = "text/html; charset=utf-8"
+        elif path == "/empty.mp4":
+            self.send_response(204)
+            self.send_header("Content-Type", "video/mp4")
+            self.end_headers()
+            return
+        elif re.fullmatch(r"/(?:flower\.mp4|denied\.mp4|(?:fixture|fallback|denied)\.m3u8|fixture\d+\.ts)", path):
+            if path == "/fallback.m3u8" and send_body:
+                nonce = parse_qs(location.query).get("case", ["default"])[0]
+                with fallback_lock:
+                    first = nonce not in fallback_requests
+                    fallback_requests.add(nonce)
+                if first:
+                    self.send_response(404)
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+            name = {"/denied.mp4": "flower.mp4", "/fallback.m3u8": "fixture.m3u8",
+                    "/denied.m3u8": "fixture.m3u8"}.get(path, path[1:])
             try:
                 data = (args.fixtures / name).read_bytes()
             except FileNotFoundError:
@@ -62,7 +95,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(end - start + 1))
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Cache-Control", "no-store")
-        if path != "/denied.mp4":
+        if path not in ("/denied.mp4", "/denied.m3u8"):
             self.send_header("Access-Control-Allow-Origin", "*")
         if match:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")

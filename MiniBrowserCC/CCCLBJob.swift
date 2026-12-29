@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 enum CCCLBPreset: Int, CaseIterable {
     case twelve = 12, sixteen = 16
@@ -32,7 +35,7 @@ struct CCCLBReport: Decodable {
 
 enum CCCLBStop: Error, Equatable {
     case user, dismissed, background, memory, timeout, terminated
-    case staleSource, sourcePending, sourceUnanchored, sourceHTTPFailure, unsupported, busy, pip, canvasAccess, protectedMedia, unsupportedPlayer, workerInit, mediaRequestTimeout, mediaMetadataTimeout, notSeekable, mediaLoad, mediaDecode, seekFailed, frameUnavailable, noFrames, invalidResult, worker
+    case staleSource, sourcePending, sourceUnanchored, sourceHTTPFailure, unsupported, busy, canvasAccess, protectedMedia, unsupportedPlayer, workerInit, mediaRequestTimeout, mediaMetadataTimeout, notSeekable, mediaLoad, mediaDecode, seekFailed, frameUnavailable, noFrames, invalidResult, worker
 
     var message: String {
         switch self {
@@ -48,7 +51,6 @@ enum CCCLBStop: Error, Equatable {
         case .sourceHTTPFailure: return "Trang nguồn trả lỗi HTTP. Kiểm tra trang rồi thử lại."
         case .unsupported: return "Chưa tìm được nguồn MP4 hoặc HLS phù hợp để lấy khung."
         case .busy: return "CCCLB đang dọn một tác vụ khác. Hãy thử lại."
-        case .pip: return "Đang có PiP. Quay lại trình duyệt để tự kết thúc PiP trước khi chạy CCCLB."
         case .canvasAccess: return "Đã tải video nhưng WebKit từ chối đọc ảnh từ canvas."
         case .protectedMedia: return "Video có bảo vệ nội dung."
         case .unsupportedPlayer: return "WebKit không nhận diện được định dạng video cho trình phát gốc."
@@ -147,7 +149,7 @@ struct CCCLBLifecycle {
 // already same-origin with the verified source document can use that context.
 enum CCCLBPlaybackContext {
     static func sameOriginBase(page: String, media: String, kind: String) -> URL? {
-        guard kind == "MP4", let pageOrigin = httpsOrigin(page), let mediaOrigin = httpsOrigin(media),
+        guard ["MP4", "HLS"].contains(kind), let pageOrigin = httpsOrigin(page), let mediaOrigin = httpsOrigin(media),
               pageOrigin.absoluteString == mediaOrigin.absoluteString else { return nil }
         return pageOrigin
     }
@@ -163,6 +165,20 @@ enum CCCLBPlaybackContext {
         parts.query = nil
         parts.fragment = nil
         return parts.url
+    }
+}
+
+enum MediaNavigationOutcome {
+    // Cocoa exposes APIError::Plugin::PlugInWillHandleLoad (204) in
+    // WebKitErrorDomain. This is unrelated to the HTTP 204 response status.
+    static func isMediaHandoff(_ error: NSError) -> Bool {
+        error.domain == "WebKitErrorDomain" && error.code == 204
+    }
+
+    static func responseIsMedia(_ response: HTTPURLResponse) -> Bool {
+        (response.statusCode == 200 || response.statusCode == 206) &&
+            ["video/mp4", "application/vnd.apple.mpegurl", "application/x-mpegurl",
+             "audio/mpegurl", "audio/x-mpegurl"].contains(response.mimeType?.lowercased() ?? "")
     }
 }
 
@@ -186,4 +202,18 @@ struct CCCLBRuntimeEvidence: Decodable {
             elapsed.count <= Stage.allCases.count &&
             elapsed.allSatisfy { Stage(rawValue: $0.key) != nil && (0...240_000).contains($0.value) }
     }
+}
+
+enum CCCLBHLSEvidence {
+    enum Milestone: String {
+        case loopbackDocument, attached, manifestLoaded, manifestParsed, segmentLoaded, segmentBuffered, playbackRejected
+    }
+
+    enum Stage: String {
+        case playlist, segment, codec, media
+    }
+
+    case capability(bundled: Bool, supported: Bool, mse: Bool, mms: Bool)
+    case milestone(Milestone)
+    case failure(Stage, status: Int?, fatal: Bool)
 }

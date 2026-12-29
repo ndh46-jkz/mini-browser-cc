@@ -1,4 +1,8 @@
 name: MiniBrowserCC
+configs:
+  Debug: debug
+  Release: release
+  EADiagnostic: release
 options:
   bundleIdPrefix: local.minibrowser
   deploymentTarget:
@@ -17,12 +21,15 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: local.minibrowser.cc
         INFOPLIST_FILE: MiniBrowserCC/Info.plist
         GENERATE_INFOPLIST_FILE: NO
-        MARKETING_VERSION: "1.4.5.7"
-        CURRENT_PROJECT_VERSION: "1040508"
+        MARKETING_VERSION: "1.4.5.8"
+        CURRENT_PROJECT_VERSION: "1040513"
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGN_IDENTITY: ""
+      configs:
+        EADiagnostic:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) MMS_DEVICE_DIAGNOSTIC"
   MediaRuntimeTests:
     type: bundle.unit-test
     platform: iOS
@@ -30,6 +37,8 @@ targets:
       - path: Tests/MediaRuntime
         includes:
           - MediaRuntimeTests.swift
+          - MMSIsolationTests.swift
+          - MMSDiagnosticLifecycleTests.swift
     dependencies:
       - target: MiniBrowserCC
     settings:
@@ -37,6 +46,9 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "5.9"
         CODE_SIGNING_ALLOWED: NO
+      configs:
+        EADiagnostic:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) MMS_DEVICE_DIAGNOSTIC"
 schemes:
   MiniBrowserCC:
     build:

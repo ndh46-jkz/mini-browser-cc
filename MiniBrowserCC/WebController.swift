@@ -96,6 +96,7 @@ final class WebController: ObservableObject {
     @Published private(set) var detectedMediaURLs: [String] = []
     @Published private(set) var mediaStatus = GetVideoStatus.idle
     private var mediaResults = GetVideoResults()
+    private var mediaRequestFrame: WKFrameInfo?
     private weak var mediaRequestView: WKWebView?
     private var mediaRequestID: UUID?
     private var mediaLocationWatch: NSKeyValueObservation?
@@ -253,10 +254,11 @@ final class WebController: ObservableObject {
         mediaLocationWatch?.invalidate()
         mediaLocationWatch = nil
         if let request = mediaRequestID, let view = mediaRequestView {
-            MediaDiscovery.read(in: view, mode: "clear", token: request.uuidString) { _ in }
+            clearMediaProbe(in: view, token: request)
         }
         mediaRequestID = nil
         mediaRequestView = nil
+        mediaRequestFrame = nil
         mediaResults = GetVideoResults()
         if mediaStatus != .idle { mediaStatus = .idle }
         if !detectedMediaURLs.isEmpty { detectedMediaURLs = [] }
@@ -294,6 +296,9 @@ final class WebController: ObservableObject {
         let request = UUID()
         mediaRequestID = request
         mediaRequestView = webView
+        let frame = poolRef?.mediaDiscoveryFrame(for: tabID, in: webView)
+        mediaRequestFrame = frame
+        let expectedResponses = frame == nil ? 2 : 3
         mediaStatus = .searching
         mediaLocationWatch = webView.observe(\.url, options: [.old, .new]) { [weak self] _, change in
             guard let self, self.mediaRequestID == request else { return }
@@ -309,24 +314,26 @@ final class WebController: ObservableObject {
         mediaDeadline = cutoff
         DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(5), execute: cutoff)
 
-        let receive = { [weak self] (urls: [String]?, isDOM: Bool) in
+        let receive = { [weak self] (urls: [String]?, isDOM: Bool, embedded: Bool) in
             guard let self, self.mediaRequestID == request, self.mediaStatus == .searching else { return }
             guard isCurrent() else { self.invalidateMediaScan(); return }
             if isDOM {
                 self.mediaResults.dom = urls
                 if let urls { Diagnostics.shared.quantity(.mediaDOM, UInt64(urls.count)) }
+            } else if embedded {
+                self.mediaResults.embedded = urls ?? []
             } else {
                 self.mediaResults.expanded = urls
             }
             self.mediaResults.completed += 1
-            if self.mediaResults.completed == 2 {
+            if self.mediaResults.completed == expectedResponses {
                 self.finishMediaScan(patterns: blockedPatterns, timing: timing)
             }
         }
         webView.evaluateJavaScript(MediaDiscovery.lightweightDOM) { result, error in
             DispatchQueue.main.async {
                 let links = result as? [String]
-                receive(error == nil && (links?.count ?? 65) <= 64 ? links : nil, true)
+                receive(error == nil && (links?.count ?? 65) <= 64 ? links : nil, true, false)
             }
         }
         MediaDiscovery.read(in: webView, mode: "links", directType: directType,
@@ -336,16 +343,37 @@ final class WebController: ObservableObject {
             guard case .success(let value) = result, let response = value as? [String: Any],
                   let href = response["href"] as? String,
                   let urls = response["urls"] as? [String], urls.count <= 16 else {
-                receive(nil, false)
+                receive(nil, false, false)
                 return
             }
             guard ExactResourceURL(href) == url else {
                 Diagnostics.shared.count(.getVideoStale)
-                receive(nil, false)
+                receive(nil, false, false)
                 return
             }
             Diagnostics.shared.recordMediaCounts(response["counts"] as? [String: Int])
-            receive(urls, false)
+            receive(urls, false, false)
+        }
+        if let frame {
+            MediaDiscovery.read(in: webView, mode: "links", frame: frame, token: request.uuidString) { [weak self] result in
+                guard let self, self.mediaRequestID == request, self.mediaStatus == .searching else { return }
+                guard isCurrent() else { self.invalidateMediaScan(); return }
+                guard case .success(let value) = result, let response = value as? [String: Any],
+                      let href = response["href"] as? String, MediaDiscovery.httpURL(href) != nil,
+                      let urls = response["urls"] as? [String], urls.count <= 16 else {
+                    receive(nil, false, true)
+                    return
+                }
+                Diagnostics.shared.recordMediaCounts(response["counts"] as? [String: Int])
+                receive(urls, false, true)
+            }
+        }
+    }
+
+    private func clearMediaProbe(in view: WKWebView, token: UUID) {
+        MediaDiscovery.read(in: view, mode: "clear", token: token.uuidString) { _ in }
+        if let mediaRequestFrame {
+            MediaDiscovery.read(in: view, mode: "clear", frame: mediaRequestFrame, token: token.uuidString) { _ in }
         }
     }
 
@@ -360,7 +388,7 @@ final class WebController: ObservableObject {
         mediaDeadline?.cancel()
         mediaDeadline = nil
         if timedOut, let view = mediaRequestView, let request = mediaRequestID {
-            MediaDiscovery.read(in: view, mode: "clear", token: request.uuidString) { _ in }
+            clearMediaProbe(in: view, token: request)
         }
         let result = mediaResults.filtered(using: patterns, timedOut: timedOut)
         mediaResults = GetVideoResults()

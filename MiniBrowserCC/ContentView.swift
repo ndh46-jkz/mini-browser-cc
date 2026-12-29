@@ -32,6 +32,37 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
+struct ToolbarSheetItem: Identifiable {
+    enum Kind { case tabs, settings }
+    let id = UUID()
+    let kind: Kind
+}
+
+struct ToolbarSheetPresentation {
+    private(set) var item: ToolbarSheetItem?
+    private var dismissing: ToolbarSheetItem?
+
+    var isActive: Bool { item != nil || dismissing != nil }
+
+    mutating func present(_ item: ToolbarSheetItem) {
+        guard !isActive else { return }
+        self.item = item
+    }
+
+    mutating func dismiss() {
+        guard let item else { return }
+        dismissing = item
+        self.item = nil
+    }
+
+    mutating func finishDismissal() -> ToolbarSheetItem? {
+        let dismissed = dismissing ?? item
+        dismissing = nil
+        item = nil
+        return dismissed
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject var store: BrowserStore
     @StateObject private var webController = WebController()
@@ -53,9 +84,7 @@ struct ContentView: View {
     @State private var home: (id: UUID, intent: NativeHomeIntent, origin: UUID?)?
     @State private var focusHomeSearch = false
     @State private var focusBottomURL = false
-    @State private var showTabs = false
-    @State private var tabsFeedbackID: UUID?
-    @State private var settingsFeedbackID: UUID?
+    @State private var toolbarSheet = ToolbarSheetPresentation()
     @State private var tabsSelection: BrowserTab?
     @State private var tabsSheetTiming = SheetTiming()
     @State private var tabsContinuity = TabsSheetContinuity()
@@ -64,7 +93,6 @@ struct ContentView: View {
         var start: Diagnostics.Timing?
     }
     @State private var closeConfirmation: TabCloseConfirmation?
-    @State private var showSettings = false
     @State private var showBasecore = false
     @State private var showMediaSheet = false
     @State private var authPopupWebView: WKWebView? = nil
@@ -537,19 +565,12 @@ struct ContentView: View {
         .sheet(item: $noteEditorIntent) { intent in
             TabNoteSheet(store: store, intent: intent)
         }
-        .sheet(isPresented: $showTabs, onDismiss: {
-            Diagnostics.shared.count(.tabsSheetClose)
-            Diagnostics.shared.configure([.tabSheet: 0, .searchActive: 0])
-            if let id = tabsFeedbackID { store.endFeedbackSurface(.tabs(id)) }
-            store.finishTabClosesAndSave()
-            if let tab = tabsSelection, store.presentedTabID == tab.id {
-                store.showSeenToastIfNeeded(for: tab.urlString)
-            }
-            tabsSelection = nil
-            tabsFeedbackID = nil
-        }) {
-            if let id = tabsFeedbackID {
-                TabsSheet(store: store, webPool: webPool, feedbackID: id, continuity: tabsContinuity,
+        .sheet(item: Binding(get: { toolbarSheet.item }, set: { item in
+            if item == nil { toolbarSheet.dismiss() }
+        }), onDismiss: finishToolbarSheet) { item in
+            switch item.kind {
+            case .tabs:
+                TabsSheet(store: store, webPool: webPool, feedbackID: item.id, continuity: tabsContinuity,
                           onSelect: {
                               home = nil
                               addressText = $0.urlString
@@ -561,14 +582,8 @@ struct ContentView: View {
                         Diagnostics.shared.end(.tabsSheet, tabsSheetTiming.start)
                         tabsSheetTiming.start = nil
                     }
-            }
-        }
-        .sheet(isPresented: $showSettings, onDismiss: {
-            if let id = settingsFeedbackID { store.endFeedbackSurface(.settings(id)) }
-            settingsFeedbackID = nil
-        }) {
-            if let id = settingsFeedbackID {
-                SettingsSheet(store: store, feedbackID: id, onTriggerPiP: {
+            case .settings:
+                SettingsSheet(store: store, feedbackID: item.id, onTriggerPiP: {
                     if let activeID = store.presentedTabID {
                         Diagnostics.shared.usage(.pipTrigger, surface: .settings)
                         webPool.triggerPiP(for: activeID)
@@ -643,7 +658,8 @@ struct ContentView: View {
             PersonalToolsSheetHost(presentation: personalTools,
                                    currentSource: currentPersonalToolsSource,
                                    mountedView: webPool.mountedWebView(for:),
-                                   isPiPActive: { webPool.activePiPTabID != nil }, store: store,
+                                   mediaFrame: { id, view in webPool.mediaDiscoveryFrame(for: id, in: view) },
+                                   store: store,
                                    openVaultSource: { source in
                                        if store.openVaultSource(source) { home = nil }
                                    })
@@ -789,17 +805,16 @@ struct ContentView: View {
     }
 
     private func openTabsSheet() {
-        guard tabsFeedbackID == nil, settingsFeedbackID == nil else { return }
+        guard !toolbarSheet.isActive, !personalTools.isPresented else { return }
         let operation = Diagnostics.shared.begin(operation: true)
         tabsSheetTiming.start = operation
         Diagnostics.shared.point(.tabsToolbar, in: operation)
         Diagnostics.shared.configure([.tabSheet: 1])
-        let id = UUID()
-        tabsFeedbackID = id
+        let item = ToolbarSheetItem(kind: .tabs)
         tabsSelection = nil
         Diagnostics.shared.usage(.tabsOpen, surface: .toolbar)
-        store.setFeedbackSurface(.tabs(id))
-        showTabs = true
+        store.setFeedbackSurface(.tabs(item.id))
+        toolbarSheet.present(item)
     }
 
     private func presentHome(_ intent: NativeHomeIntent, focusSearch: Bool) {
@@ -887,7 +902,7 @@ struct ContentView: View {
     }
 
     private func openPersonalTools(fromHome: Bool) {
-        guard settingsFeedbackID == nil, tabsFeedbackID == nil, !personalTools.isPresented else { return }
+        guard !toolbarSheet.isActive, !personalTools.isPresented else { return }
         let stopWatch = fromHome || activeTabIsHome ? nil : store.presentedTabID.flatMap(webPool.watchToolSource(for:))
         let source = fromHome ? nil : currentPersonalToolsSource()
         Diagnostics.shared.usage(.personalToolsOpen, surface: fromHome ? .home : .toolbar)
@@ -901,23 +916,40 @@ struct ContentView: View {
         let liveURL = presentedView?.url
         let http = ["http", "https"].contains(liveURL?.scheme?.lowercased() ?? "")
         let document = http ? presentedView.flatMap { webPool.toolDocument(for: tab.id, in: $0) } : nil
-        let readiness: PersonalToolsWorkspace.Readiness = (webController.lastHTTPStatus ?? 200) >= 400
+        let readiness: PersonalToolsWorkspace.Readiness = document?.mediaType == nil && (webController.lastHTTPStatus ?? 200) >= 400
             ? .httpFailure : document?.ready == true ? .ready : .navigation
         return store.personalToolsSource(tabID: tab.id,
                                          livePageURL: http ? liveURL?.absoluteString : nil,
                                          documentEpoch: document?.epoch, webLocationRevision: document?.location,
                                          selectionRevision: webController.selectionEpoch,
-                                         directMediaType: presentedView.flatMap { webPool.directMediaType(for: tab.id, in: $0) },
+                                         directMediaType: document?.mediaType,
                                          webReadiness: readiness)
     }
 
     private func openSettings() {
-        guard settingsFeedbackID == nil, tabsFeedbackID == nil, !personalTools.isPresented else { return }
-        let id = UUID()
-        settingsFeedbackID = id
+        guard !toolbarSheet.isActive, !personalTools.isPresented else { return }
+        let item = ToolbarSheetItem(kind: .settings)
         Diagnostics.shared.usage(.settingsOpen, surface: .toolbar)
-        store.setFeedbackSurface(.settings(id))
-        showSettings = true
+        store.setFeedbackSurface(.settings(item.id))
+        toolbarSheet.present(item)
+    }
+
+    private func finishToolbarSheet() {
+        guard let item = toolbarSheet.finishDismissal() else { return }
+        switch item.kind {
+        case .tabs:
+            Diagnostics.shared.count(.tabsSheetClose)
+            Diagnostics.shared.configure([.tabSheet: 0, .searchActive: 0])
+            tabsSheetTiming.start = nil
+            store.endFeedbackSurface(.tabs(item.id))
+            store.finishTabClosesAndSave()
+            if let tab = tabsSelection, store.presentedTabID == tab.id {
+                store.showSeenToastIfNeeded(for: tab.urlString)
+            }
+            tabsSelection = nil
+        case .settings:
+            store.endFeedbackSurface(.settings(item.id))
+        }
     }
 
     private func toolbarContext() -> ToolbarContext {

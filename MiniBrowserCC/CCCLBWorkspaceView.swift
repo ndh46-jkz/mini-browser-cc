@@ -11,15 +11,15 @@ struct CCCLBWorkspaceView: View {
 
     init(workspace: PersonalToolsWorkspace, presentation: PersonalToolsPresentation,
          currentSource: @escaping () -> PersonalToolsWorkspace.Source?, mountedView: @escaping (TabID) -> WKWebView?,
-         isPiPActive: @escaping () -> Bool, store: BrowserStore, done: @escaping () -> Void) {
+         mediaFrame: @escaping (TabID, WKWebView) -> WKFrameInfo?, store: BrowserStore, done: @escaping () -> Void) {
         self.workspace = workspace
         self.done = done
         _controller = StateObject(wrappedValue: CCCLBController(
             workspace: workspace,
             source: CCCLBSourceReader(workspace: workspace, presentation: presentation,
                                       currentSource: currentSource, blockedPatterns: { store.blockedMediaPatterns },
-                                      mountedView: mountedView),
-            isPiPActive: isPiPActive, store: store, workspaceIsCurrent: { presentation.workspace?.id == workspace.id }
+                                      mountedView: mountedView, mediaFrame: mediaFrame),
+            store: store, workspaceIsCurrent: { presentation.workspace?.id == workspace.id }
         ))
     }
 
@@ -148,6 +148,7 @@ struct CCCLBWorkspaceView: View {
         let origin: String
         switch row.evidence {
         case "direct": origin = "Trang video"
+        case "network": origin = "Yêu cầu của trình phát"
         case "timing": origin = "Tài nguyên đã tải"
         case "html": origin = "HTML"
         case "iframe": origin = "Khung nhúng"

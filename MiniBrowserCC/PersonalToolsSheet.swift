@@ -6,7 +6,7 @@ struct PersonalToolsSheetHost: View {
     @ObservedObject var presentation: PersonalToolsPresentation
     let currentSource: () -> PersonalToolsWorkspace.Source?
     let mountedView: (TabID) -> WKWebView?
-    let isPiPActive: () -> Bool
+    let mediaFrame: (TabID, WKWebView) -> WKFrameInfo?
     let store: BrowserStore
     let openVaultSource: (ExactResourceURL) -> Void
     @State private var pendingVaultSource: ExactResourceURL? = nil
@@ -21,7 +21,7 @@ struct PersonalToolsSheetHost: View {
                 openVaultSource(source)
             }) { workspace in
                 PersonalToolsSheet(workspace: workspace, presentation: presentation, currentSource: currentSource,
-                                   mountedView: mountedView, isPiPActive: isPiPActive, store: store,
+                                   mountedView: mountedView, mediaFrame: mediaFrame, store: store,
                                    queueVaultSource: { pendingVaultSource = $0 })
             }
     }
@@ -33,7 +33,7 @@ private struct PersonalToolsSheet: View {
     let presentation: PersonalToolsPresentation
     let currentSource: () -> PersonalToolsWorkspace.Source?
     let mountedView: (TabID) -> WKWebView?
-    let isPiPActive: () -> Bool
+    let mediaFrame: (TabID, WKWebView) -> WKFrameInfo?
     let store: BrowserStore
     let queueVaultSource: (ExactResourceURL) -> Void
 
@@ -43,7 +43,7 @@ private struct PersonalToolsSheet: View {
                 Section {
                     NavigationLink {
                         CCCLBWorkspaceView(workspace: workspace, presentation: presentation, currentSource: currentSource,
-                                           mountedView: mountedView, isPiPActive: isPiPActive, store: store, done: { dismiss() })
+                                           mountedView: mountedView, mediaFrame: mediaFrame, store: store, done: { dismiss() })
                     } label: {
                         Label("CCCLB", systemImage: "film")
                     }

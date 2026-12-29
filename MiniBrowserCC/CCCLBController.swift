@@ -22,9 +22,11 @@ final class CCCLBController: ObservableObject {
     var canSavePreview: Bool { vaultIntent != nil }
 
     private static var owner: CCCLBController?
+    #if MMS_DEVICE_DIAGNOSTIC
+    static var diagnosticJobActive: Bool { owner != nil }
+    #endif
     private let workspace: PersonalToolsWorkspace
     private let source: CCCLBSourceReader
-    private let isPiPActive: () -> Bool
     private var lifecycle = CCCLBLifecycle()
     private var deadline: DispatchWorkItem?
     private var deadlineTime: TimeInterval = 0
@@ -37,11 +39,10 @@ final class CCCLBController: ObservableObject {
     private var initializationTiming: Diagnostics.Timing?
     private var finalizeBegan: TimeInterval?
 
-    init(workspace: PersonalToolsWorkspace, source: CCCLBSourceReader, isPiPActive: @escaping () -> Bool,
+    init(workspace: PersonalToolsWorkspace, source: CCCLBSourceReader,
          store: BrowserStore, workspaceIsCurrent: @escaping () -> Bool) {
         self.workspace = workspace
         self.source = source
-        self.isPiPActive = isPiPActive
         self.store = store
         self.workspaceIsCurrent = workspaceIsCurrent
     }
@@ -75,7 +76,6 @@ final class CCCLBController: ObservableObject {
     func start() {
         guard visible, !sourceReleased, lifecycle.ticket == nil, UIApplication.shared.applicationState == .active else { return }
         guard Self.owner == nil else { phase = .stopped(.busy); return }
-        guard !isPiPActive() else { phase = .stopped(.pip); return }
         guard store.acquireCCCLBDataLease() else { phase = .stopped(.busy); return }
         guard let ticket = lifecycle.start(workspace: workspace.id) else {
             store.releaseCCCLBDataLease()
@@ -110,7 +110,6 @@ final class CCCLBController: ObservableObject {
         guard let ticket = lifecycle.ticket, lifecycle.accepts(ticket, phase: .selecting), !confirming,
               let candidate = candidates?.rows.first(where: { $0.index == index && $0.available }) else { return }
         guard UIApplication.shared.applicationState == .active else { return }
-        guard !isPiPActive() else { finish(ticket, reason: .pip); return }
         confirming = true
         endSelectionTiming()
         timeOut(ticket, seconds: 5)
@@ -132,7 +131,6 @@ final class CCCLBController: ObservableObject {
     private func launch(_ input: CCCLBInput) {
         let ticket = input.ticket
         guard UIApplication.shared.applicationState != .background else { finish(ticket, reason: .background); return }
-        guard !isPiPActive() else { finish(ticket, reason: .pip); return }
         let id = UUID()
         guard lifecycle.load(ticket, worker: id) else { return }
         vaultIntent = input.allowsSavingPage
@@ -153,7 +151,6 @@ final class CCCLBController: ObservableObject {
 
     func mountWorker(in view: UIView) {
         guard lifecycle.phase == .loading else { return }
-        if isPiPActive(), let ticket = lifecycle.ticket { finish(ticket, reason: .pip); return }
         worker?.mount(in: view)
     }
 
@@ -167,6 +164,12 @@ final class CCCLBController: ObservableObject {
             Diagnostics.shared.end(.ccclbWorkerInit, initializationTiming)
             Diagnostics.shared.quantity(.ccclbBackend, sameOrigin ? 1 : 0, in: totalTiming)
             initializationTiming = nil
+        case .hlsFallback:
+            Diagnostics.shared.quantity(.ccclbHLSFallback, 1, in: totalTiming)
+        case .hlsEvidence(let evidence):
+            if case .milestone(.loopbackDocument) = evidence {
+                Diagnostics.shared.quantity(.ccclbBackend, 2, in: totalTiming)
+            }
         case .runtime(let evidence):
             record(evidence)
         case .capture:
