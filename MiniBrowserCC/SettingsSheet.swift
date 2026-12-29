@@ -60,6 +60,13 @@ struct SettingsSheet: View {
                 }
 
                 Section("Chẩn đoán hiệu năng") {
+                    #if MMS_DEVICE_DIAGNOSTIC
+                    NavigationLink {
+                        MMSDiagnosticPanel(selectedMode: store.diagnosticsMode)
+                    } label: {
+                        Text("Chạy MMS DEVICE DIAGNOSTIC")
+                    }
+                    #endif
                     Picker("Chế độ", selection: Binding(get: { store.diagnosticsMode },
                                                         set: { store.setDiagnosticsMode($0) })) {
                         ForEach(DiagnosticsMode.allCases, id: \.self) { mode in

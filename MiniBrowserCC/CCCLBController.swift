@@ -22,6 +22,9 @@ final class CCCLBController: ObservableObject {
     var canSavePreview: Bool { vaultIntent != nil }
 
     private static var owner: CCCLBController?
+    #if MMS_DEVICE_DIAGNOSTIC
+    static var diagnosticJobActive: Bool { owner != nil }
+    #endif
     private let workspace: PersonalToolsWorkspace
     private let source: CCCLBSourceReader
     private var lifecycle = CCCLBLifecycle()

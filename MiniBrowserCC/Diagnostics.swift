@@ -14,6 +14,7 @@ enum DiagnosticsMode: String, CaseIterable {
 /// Local diagnostics accept only vocabulary owned by the app, counts, and measurements.
 final class Diagnostics {
     enum Event: String, CaseIterable {
+        case mmsDiagnosticCase, mmsDiagnosticEvent, mmsDiagnosticState, mmsDiagnosticResult
         case tabSelect, tabOpen, tabClose, tabCommit, tabUndo, tabDedup, tabsSheet
         case indexPrepend, indexURLDelta, indexRelationship, flatRowsBuild, flatRowsHit
         case closePlan, listHit, listMiss, listBuild, searchHit, searchMiss, searchBuild
