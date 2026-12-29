@@ -203,3 +203,17 @@ struct CCCLBRuntimeEvidence: Decodable {
             elapsed.allSatisfy { Stage(rawValue: $0.key) != nil && (0...240_000).contains($0.value) }
     }
 }
+
+enum CCCLBHLSEvidence {
+    enum Milestone: String {
+        case attached, manifestLoaded, manifestParsed, segmentLoaded, segmentBuffered, playbackRejected
+    }
+
+    enum Stage: String {
+        case playlist, segment, codec, media
+    }
+
+    case capability(bundled: Bool, supported: Bool, mse: Bool, mms: Bool)
+    case milestone(Milestone)
+    case failure(Stage, status: Int?, fatal: Bool)
+}

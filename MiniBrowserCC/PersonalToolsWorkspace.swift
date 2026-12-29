@@ -3,6 +3,23 @@ import Foundation
 import Combine
 #endif
 
+// Seed the watch from the URL we actually read. A delayed KVO notification
+// for that same URL is not a new location. Subsequent changes, including
+// A → B → A, still revoke the previous revision.
+struct ToolSourceLocation {
+    private var url: ExactResourceURL?
+    private(set) var revision = UUID()
+
+    init(_ url: URL?) { self.url = url.map { ExactResourceURL($0.absoluteString) } }
+
+    mutating func observe(_ newURL: URL?) {
+        let next = newURL.map { ExactResourceURL($0.absoluteString) }
+        guard url != next else { return }
+        url = next
+        revision = UUID()
+    }
+}
+
 struct PersonalToolsWorkspace: Identifiable {
     struct DocumentIdentity: Equatable {
         let webPageEpoch: UUID

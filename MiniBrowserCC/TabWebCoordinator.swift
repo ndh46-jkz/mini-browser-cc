@@ -56,7 +56,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
     private var mediaResponse: (epoch: UUID, location: SHA256.Digest, type: String)?
     private var committedPageEpoch: UUID?
     private var mediaHandoffEpoch: UUID?
-    private var toolSourceWatch: (id: UUID, location: UUID)?
+    private var toolSourceWatch: (id: UUID, location: ToolSourceLocation)?
 
     private func responseLocation(_ url: URL) -> SHA256.Digest {
         // Scope MIME evidence to the response path and query. A fragment is not sent over HTTP.
@@ -80,14 +80,12 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
     func watchToolSource(in view: WKWebView) -> (() -> Void)? {
         guard observes(view) else { return nil }
         let id = UUID()
-        toolSourceWatch = (id, UUID())
+        toolSourceWatch = (id, ToolSourceLocation(view.url))
         // Observe byte-distinct events before the browser's coalesced model sync.
         // Only the selected source is watched, while it can still be read.
-        let observer = view.observe(\.url, options: [.old, .new]) { [weak self] view, change in
+        let observer = view.observe(\.url, options: [.new]) { [weak self] view, change in
             guard let self, self.observes(view), self.toolSourceWatch?.id == id else { return }
-            let old = (change.oldValue ?? nil)?.absoluteString ?? ""
-            let new = (change.newValue ?? nil)?.absoluteString ?? ""
-            if !old.utf8.elementsEqual(new.utf8) { self.toolSourceWatch?.location = UUID() }
+            self.toolSourceWatch?.location.observe(change.newValue ?? nil)
         }
         return { [weak self] in
             observer.invalidate()
@@ -111,7 +109,7 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         } else {
             committedMediaURL = false
         }
-        return (pageEpoch.value, toolSourceWatch.location,
+        return (pageEpoch.value, toolSourceWatch.location.revision,
                 provisionalNavigation == nil && (finished || direct || committedMediaURL), mediaType)
     }
 

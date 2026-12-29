@@ -22,14 +22,16 @@
         addElapsed();
         stage = next;
     }
-    function runtime() {
-        addElapsed();
-        emit('runtime', { sample: {
-            stage, elapsed, verifiedFrame,
+    function playerSample() {
+        return {
             readyState: video.readyState, networkState: video.networkState, mediaError: video.error?.code ?? 0,
             metadata: metadataSeen || video.readyState >= 1, seekable: video.seekable.length > 0,
             decoded: video.readyState >= 2 && video.videoWidth > 0
-        } });
+        };
+    }
+    function runtime(player = playerSample()) {
+        addElapsed();
+        emit('runtime', { sample: { stage, elapsed, verifiedFrame, ...player } });
     }
     const sleep = ms => new Promise((resolve, reject) => {
         rejectSleep = reject;
@@ -88,6 +90,26 @@
         });
         hls = engine;
         const reported = new Set();
+        const point = value => {
+            if (!reported.has(value)) {
+                reported.add(value);
+                emit('hlsMilestone', { point: value });
+            }
+        };
+        engine.on(Hls.Events.MEDIA_ATTACHED, () => {
+            if (hls !== engine || state.stop) return;
+            point('attached');
+            // A play request made during attachment can reject before
+            // WebKit has opened its MediaSource. Start the attached player.
+            if (player.paused) player.play().catch(() => {
+                if (hls === engine) point('playbackRejected');
+            });
+        });
+        for (const [event, value] of [[Hls.Events.MANIFEST_LOADED, 'manifestLoaded'],
+            [Hls.Events.MANIFEST_PARSED, 'manifestParsed'], [Hls.Events.FRAG_LOADED, 'segmentLoaded'],
+            [Hls.Events.FRAG_BUFFERED, 'segmentBuffered']]) {
+            engine.on(event, () => { if (hls === engine) point(value); });
+        }
         engine.on(Hls.Events.ERROR, (_, data) => {
             if (hls !== engine || hlsFailure) return;
             const detail = data.details || '';
@@ -96,10 +118,11 @@
                 : /^(frag|key)/.test(detail) ? 'segment' : 'media';
             const status = data.response?.code ?? 0;
             // Report a failed request even when the library will retry it.
-            // Each phase contributes at most one record per player.
-            if ((phase !== 'media' || data.fatal) && !reported.has(phase)) {
-                reported.add(phase);
-                emit('hlsFailure', { stage: phase, status: Number.isInteger(status) ? status : 0 });
+            // Each phase contributes at most one record per severity.
+            const key = phase + (data.fatal ? ':fatal' : '');
+            if ((phase !== 'media' || data.fatal) && !reported.has(key)) {
+                reported.add(key);
+                emit('hlsFailure', { stage: phase, status: Number.isInteger(status) ? status : 0, fatal: !!data.fatal });
             }
             if (data.fatal) hlsFailure = codec ? 'unsupportedMedia' :
                 data.type === Hls.ErrorTypes.MEDIA_ERROR ? 'mediaDecode' : 'mediaLoad';
@@ -119,7 +142,10 @@
             ? video.canPlayType('application/vnd.apple.mpegurl') || video.canPlayType('application/x-mpegURL')
             : video.canPlayType('video/mp4');
         if (!useHLS && !supported) fail('unsupportedMedia');
-        video.crossOrigin = 'anonymous';
+        // hls.js attaches a blob owned by this document. Its manifest and
+        // segment requests still go through the anonymous CORS loader above.
+        if (useHLS) video.removeAttribute('crossorigin');
+        else video.crossOrigin = 'anonymous';
         video.muted = true;
         video.disablePictureInPicture = true;
         video.disableRemotePlayback = true;
@@ -386,6 +412,10 @@
         const began = now();
         const deadline = began + Math.min(240_000, budgetMs) - 2000;
         let loading = true;
+        const Hls = window.Hls;
+        const supportedHLS = kind === 'HLS' && Hls?.isSupported?.() === true;
+        if (kind === 'HLS') emit('hlsCapability', { bundled: !!Hls, supported: supportedHLS,
+            mse: typeof window.MediaSource === 'function', mms: typeof window.ManagedMediaSource === 'function' });
         try {
             const loadEnd = Math.min(deadline, began + 15_000);
             try {
@@ -393,7 +423,7 @@
             } catch (exception) {
                 if (state.stop || protectedMedia || video.mediaKeys || metadataSeen || now() >= deadline ||
                     kind !== 'HLS' || !['mediaLoad', 'unsupportedMedia', 'deadline'].includes(exception.message) ||
-                    !window.Hls?.isSupported()) throw exception;
+                    !supportedHLS) throw exception;
                 runtime();
                 emit('hlsFallback');
                 useHLS = true;
@@ -407,6 +437,7 @@
             let lastFrameFailure;
             const recovered = () => { recoveries++; };
             loading = false;
+            if (useHLS) runtime();
             emit('capture');
             const times = Array.from({ length: count }, (_, i) => (5 + 93 * i / (count - 1)) / 100 * duration);
             for (const [i, target] of times.entries()) {
@@ -452,12 +483,13 @@
             enter('compose');
             emit('finalize');
             if (state.stop) return false;
+            const sample = playerSample();
             releaseVideo();
             const jpeg = compose(frames);
             clearCanvas(grid);
             grid = null;
             state.shots = [];
-            runtime();
+            runtime(sample);
             emit('result', { jpeg, report: { duration, frames, loadMs: Math.round(loaded - began),
                 captureMs: Math.round(captured - loaded), composeMs: Math.round(now() - captured), recoveries } });
         } catch (exception) {

@@ -17,7 +17,9 @@ python3 Tests/MediaRuntime/serve.py /tmp/minicc-media-fixtures
 
 The flower asset SHA-256 is `0cd83d944a6ca7822b4a8306cecc60a36e859b041f6702c6a1ad9ead78924451`. The server binds to loopback and serves a flower asset with anonymous CORS, a denied route with identical bytes, a synthetic HLS VOD, a delayed player, a cross-origin frame fixture, a fetch fixture and a real HTTP 204 route. It supports byte ranges and keeps no request logs.
 
-The denied HLS route serves a valid manifest without CORS. The HLS fallback fixture returns 404 for the first manifest GET for a unique case and then serves the valid playlist and segments. The existing worker test requires the bundled fallback event, at least one verified decoded frame, a usable JPEG, and cleanup in the same test method. The hosted suite still contains eight tests.
+The denied HLS route serves a valid manifest without CORS. The HLS fallback fixture returns 404 for the first manifest GET for a unique case and then serves the valid playlist and segments. The worker test separately checks manifest parsing, segment buffering, metadata, seekability, decoded and verified frames, report validity, JPEG validity and cleanup. The hosted suite still contains eight tests.
+
+Retain the `CCCLB bundled HLS fixture` line and any `Direct media discovery` or `worker terminal state` failure from the hosted test log. The HLS line reports support and MSE/MMS availability, load milestones, bounded errors, player state, frame counts and the terminal result. Direct media failures report which identity fields still match through projection recovery. These records exclude media URLs.
 
 The shipped library is the unmodified `hls.js@1.7.5` light UMD bundle (`dist/hls.light.min.js` from npm, SHA-256 `f7e2119b620b9e46b765e9fb85c4ef8a6295b07cf29b87907425103d76518a7f`). Its upstream license is bundled beside it. MiniCC injects it only into the isolated capture worker for HLS jobs.
 

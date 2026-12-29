@@ -37,6 +37,7 @@ struct CCCLBPreview {
 final class CCCLBWorker: NSObject, WKNavigationDelegate {
     enum Event {
         case initialized(sameOrigin: Bool), hlsFallback, runtime(CCCLBRuntimeEvidence)
+        case hlsEvidence(CCCLBHLSEvidence)
         case capture, progress(Int), finalize
         case result(CCCLBReport, String)
         case failure(CCCLBStop)
@@ -242,17 +243,27 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         case "hlsFallback":
             triedHLS = true
             send(.hlsFallback)
+        case "hlsCapability":
+            if kind == "HLS", let bundled = body["bundled"] as? Bool, let supported = body["supported"] as? Bool,
+               let mse = body["mse"] as? Bool, let mms = body["mms"] as? Bool {
+                send(.hlsEvidence(.capability(bundled: bundled, supported: supported, mse: mse, mms: mms)))
+            }
+        case "hlsMilestone":
+            if triedHLS, let point = body["point"] as? String, let milestone = CCCLBHLSEvidence.Milestone(rawValue: point) {
+                send(.hlsEvidence(.milestone(milestone)))
+            }
         case "hlsFailure":
-            guard triedHLS else { return }
-            switch body["stage"] as? String {
-            case "playlist": Diagnostics.shared.count(.ccclbHLSPlaylistFailure)
-            case "segment": Diagnostics.shared.count(.ccclbHLSSegmentFailure)
-            case "codec": Diagnostics.shared.count(.ccclbHLSCodecFailure)
-            default: Diagnostics.shared.count(.ccclbHLSMediaFailure)
+            guard triedHLS, let raw = body["stage"] as? String, let stage = CCCLBHLSEvidence.Stage(rawValue: raw),
+                  let fatal = body["fatal"] as? Bool else { return }
+            let status = (body["status"] as? Int).flatMap { (100...599).contains($0) ? $0 : nil }
+            switch stage {
+            case .playlist: Diagnostics.shared.count(.ccclbHLSPlaylistFailure)
+            case .segment: Diagnostics.shared.count(.ccclbHLSSegmentFailure)
+            case .codec: Diagnostics.shared.count(.ccclbHLSCodecFailure)
+            case .media: Diagnostics.shared.count(.ccclbHLSMediaFailure)
             }
-            if let status = body["status"] as? Int, (100...599).contains(status) {
-                Diagnostics.shared.quantity(.ccclbHLSHTTPStatus, UInt64(status))
-            }
+            if let status { Diagnostics.shared.quantity(.ccclbHLSHTTPStatus, UInt64(status)) }
+            send(.hlsEvidence(.failure(stage, status: status, fatal: fatal)))
         case "capture":
             beganCapture = true
             send(.capture)

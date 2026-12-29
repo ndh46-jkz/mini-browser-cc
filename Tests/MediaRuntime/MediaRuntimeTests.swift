@@ -45,24 +45,36 @@ final class MediaRuntimeTests: XCTestCase {
         for query in ["", "?fixture=one%2Ftwo#t=0"] {
             let harness = try Harness(page: fixture + "/flower.mp4" + query)
             defer { harness.close() }
-            try await waitFor("mounted direct media URL") {
-                harness.view.url?.path == "/flower.mp4" && harness.view.window === harness.window
+            let stop = try XCTUnwrap(harness.coordinator.watchToolSource(in: harness.view))
+            var handedOff = false
+            defer { if !handedOff { stop() } }
+            try await waitFor("committed or handed-off direct media", state: { harness.sourceState() }) {
+                harness.view.url?.path == "/flower.mp4" && harness.view.window === harness.window &&
+                    harness.current()?.document != nil
             }
-            // Force the same late-projection state that can occur between WK URL
-            // KVO and BrowserStore synchronization. Keep WebKit ownership intact.
+            let ready = try XCTUnwrap(harness.current())
+            let currentURL = ready.pageURL.rawValue
+            // Isolate a projected-URL lag from a still-changing WK navigation.
             XCTAssertTrue(harness.store.updateMetadata(tabID: harness.tab, url: fixture + "/old", title: "Projection fixture"))
-            harness.openWorkspace()
-            XCTAssertNotNil(harness.presentation.workspace?.source?.identity)
+            let pending = try XCTUnwrap(harness.current())
+            XCTAssertEqual(pending.readiness, .projection, harness.sourceState(relativeTo: ready))
+            harness.presentation.open(source: pending, stopSourceWatch: stop)
+            handedOff = true
             let workspace = try XCTUnwrap(harness.presentation.workspace)
-            let reader = harness.reader(for: workspace)
+            var transitions = [harness.sourceState(relativeTo: pending)]
+            let reader = harness.reader(for: workspace, onRead: {
+                if transitions.count < 12 { transitions.append(harness.sourceState(relativeTo: pending)) }
+            })
             let ticket = CCCLBLifecycle.Ticket(workspace: workspace.id)
             defer { reader.discardDiscovery(ticket: ticket) }
-            let currentURL = try XCTUnwrap(harness.view.url?.absoluteString)
-            let list: CCCLBSourceList = try await withCheckedThrowingContinuation { continuation in
+            let result: Result<CCCLBSourceList, CCCLBStop> = await withCheckedContinuation { continuation in
                 DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) {
                     harness.store.updateMetadata(tabID: harness.tab, url: currentURL, title: "")
                 }
-                reader.discover(ticket: ticket, authority: { true }) { continuation.resume(with: $0) }
+                reader.discover(ticket: ticket, authority: { true }) { continuation.resume(returning: $0) }
+            }
+            guard case .success(let list) = result else {
+                return XCTFail("Direct media discovery: \(result); identity: \(transitions.joined(separator: " → "))")
             }
             let row = try XCTUnwrap(list.rows.first { $0.kind == "MP4" })
             let input: CCCLBInput = try await withCheckedThrowingContinuation { continuation in
@@ -74,6 +86,23 @@ final class MediaRuntimeTests: XCTestCase {
             XCTAssertFalse(input.allowsSavingPage)
             let state = harness.store.dataSummary()
             XCTAssertEqual(state.resources + state.assets + state.reservations, 0)
+            if !query.isEmpty {
+                // Reload the exact URL. Equal URL bytes must not revive an old navigation.
+                _ = harness.coordinator.load(URLRequest(url: try XCTUnwrap(URL(string: currentURL))), in: harness.view)
+                try await waitFor("replacement direct-media navigation", state: { harness.sourceState(relativeTo: pending) }) {
+                    guard let current = harness.current(), let identity = current.document else { return false }
+                    return identity.webPageEpoch != ready.document?.webPageEpoch
+                }
+                if case .stale = workspace.resolve(against: harness.current()) {} else {
+                    XCTFail("The original workspace accepted a new navigation at the same URL")
+                }
+                let stale: Result<CCCLBInput, CCCLBStop> = await withCheckedContinuation { continuation in
+                    reader.confirm(ticket: ticket, candidate: row, preset: .twelve, authority: { true }) {
+                        continuation.resume(returning: $0)
+                    }
+                }
+                guard case .failure(.staleSource) = stale else { return XCTFail("Stale direct locator was accepted") }
+            }
         }
     }
 
@@ -166,8 +195,19 @@ final class MediaRuntimeTests: XCTestCase {
             XCTAssertTrue(run.result, "Expected a validated contact sheet")
         }
         let alternate = try await capture(path: "/fallback.m3u8?case=\(UUID().uuidString)", kind: "HLS")
-        XCTAssertTrue(alternate.hlsFallback, "The worker must fall back after the fixture's first manifest request fails")
-        XCTAssertTrue(alternate.result && alternate.sample?.verifiedFrame == true, "Bundled hls.js must load and decode actual HLS")
+        let evidence = alternate.detail
+        print("CCCLB bundled HLS fixture: \(evidence)")
+        XCTAssertTrue(alternate.hlsFallback, evidence)
+        XCTAssertTrue(alternate.milestones.contains(.manifestParsed), evidence)
+        XCTAssertTrue(alternate.milestones.contains(.segmentBuffered), evidence)
+        XCTAssertEqual(alternate.captureSample?.metadata, true, evidence)
+        XCTAssertEqual(alternate.captureSample?.seekable, true, evidence)
+        XCTAssertEqual(alternate.captureSample?.decoded, true, evidence)
+        XCTAssertNil(alternate.failure, evidence)
+        XCTAssertTrue(alternate.resultReceived, evidence)
+        XCTAssertTrue(alternate.reportUsable, evidence)
+        XCTAssertTrue(alternate.jpegValid, evidence)
+        XCTAssertEqual(alternate.sample?.verifiedFrame, true, evidence)
         let deniedHLS = try await capture(path: "/denied.m3u8", kind: "HLS")
         XCTAssertFalse(deniedHLS.result)
         XCTAssertNotNil(deniedHLS.failure, "Cross-origin HLS still requires CORS")
@@ -321,9 +361,44 @@ final class MediaRuntimeTests: XCTestCase {
         var initialized = false
         var hlsFallback = false
         var sample: CCCLBRuntimeEvidence?
-        var result = false
+        var captureSample: CCCLBRuntimeEvidence?
+        var milestones: [CCCLBHLSEvidence.Milestone] = []
+        var hls: [String] = []
+        var resultReceived = false
+        var reportUsable = false
+        var jpegValid = false
+        var frameCounts = ""
         var failure: CCCLBStop?
         var done = false
+
+        var result: Bool { resultReceived && reportUsable && jpegValid }
+
+        var detail: String {
+            func describe(_ sample: CCCLBRuntimeEvidence?) -> String {
+                guard let sample else { return "none" }
+                return "\(sample.stage.rawValue), ready=\(sample.readyState), net=\(sample.networkState), "
+                    + "mediaError=\(sample.mediaError), metadata=\(sample.metadata), seekable=\(sample.seekable), "
+                    + "decoded=\(sample.decoded), verified=\(sample.verifiedFrame), ms=\(sample.elapsed)"
+            }
+            return "initialized=\(initialized), fallback=\(hlsFallback), hls=\(hls), "
+                + "capture=[\(describe(captureSample))], latest=[\(describe(sample))], "
+                + "result=\(resultReceived), report=\(reportUsable), JPEG=\(jpegValid), "
+                + "frames=\(frameCounts), failure=\(String(describing: failure))"
+        }
+
+        mutating func record(_ evidence: CCCLBHLSEvidence) {
+            let line: String
+            switch evidence {
+            case .capability(let bundled, let supported, let mse, let mms):
+                line = "bundled=\(bundled), isSupported=\(supported), MSE=\(mse), MMS=\(mms)"
+            case .milestone(let point):
+                if !milestones.contains(point) { milestones.append(point) }
+                line = point.rawValue
+            case .failure(let stage, let status, let fatal):
+                line = "\(stage.rawValue) failure, HTTP=\(status.map { String($0) } ?? "unavailable"), fatal=\(fatal)"
+            }
+            if hls.count < 24 { hls.append(line) }
+        }
     }
 
     @MainActor
@@ -338,10 +413,18 @@ final class MediaRuntimeTests: XCTestCase {
             switch event {
             case .initialized: run.initialized = true
             case .hlsFallback: run.hlsFallback = true
+            case .hlsEvidence(let evidence): run.record(evidence)
             case .runtime(let sample): run.sample = sample
-            case .capture where cancel: worker.stop { run.done = true }
+            case .capture:
+                run.captureSample = run.sample
+                if cancel { worker.stop { run.done = true } }
             case .result(let report, let jpeg):
-                run.result = report.isUsable(for: .twelve) && CCCLBImage.decode(jpeg) != nil
+                run.resultReceived = true
+                run.reportUsable = report.isUsable(for: .twelve)
+                run.jpegValid = CCCLBImage.decode(jpeg) != nil
+                run.frameCounts = CCCLBFrameStatus.allCases.map { status in
+                    "\(status.rawValue)=\(report.frames.filter { $0.status == status }.count)"
+                }.joined(separator: ",")
                 worker.stop { run.done = true }
             case .failure(let reason):
                 run.failure = reason
@@ -351,7 +434,7 @@ final class MediaRuntimeTests: XCTestCase {
         }
         defer { if !run.done { worker.stop {} } }
         worker.mount(in: view)
-        try await waitFor(seconds: 50) { run.done }
+        try await waitFor("worker terminal state", seconds: 50, state: { run.detail }) { run.done }
         XCTAssertTrue(view.subviews.isEmpty)
         return run
     }
@@ -484,9 +567,29 @@ final class MediaRuntimeTests: XCTestCase {
                                              webReadiness: stamp?.ready == true ? .ready : .navigation)
         }
 
-        func reader(for workspace: PersonalToolsWorkspace, frame: WKFrameInfo? = nil) -> CCCLBSourceReader {
-            CCCLBSourceReader(workspace: workspace, presentation: presentation, currentSource: { self.current() },
-                              blockedPatterns: { [] }, mountedView: { $0 == self.tab ? self.view : nil },
+        func sourceState(relativeTo anchor: PersonalToolsWorkspace.Source? = nil) -> String {
+            let live = current()
+            let before = anchor?.identity
+            let after = live?.identity
+            let historyMatches = view.backForwardList.currentItem.map {
+                ExactResourceURL($0.url.absoluteString) == live?.pageURL
+            }
+            return "readiness=\(String(describing: live?.readiness)), loading=\(view.isLoading), "
+                + "MIME=\(live?.directMediaType ?? "none"), historyMatches=\(String(describing: historyMatches)), "
+                + "sameTab=\(anchor?.tabID == live?.tabID), exactURL=\(anchor?.pageURL == live?.pageURL), "
+                + "navEpoch=\(before?.webPageEpoch == after?.webPageEpoch), "
+                + "urlWatchRevision=\(before?.webLocationRevision == after?.webLocationRevision), "
+                + "selectionRevision=\(before?.selectionRevision == after?.selectionRevision), "
+                + "storeRevision=\(before?.exactLocationRevision == after?.exactLocationRevision), "
+                + "projected=\(String(describing: after?.projectionWasCurrent))"
+        }
+
+        func reader(for workspace: PersonalToolsWorkspace, frame: WKFrameInfo? = nil,
+                    onRead: (() -> Void)? = nil) -> CCCLBSourceReader {
+            CCCLBSourceReader(workspace: workspace, presentation: presentation, currentSource: {
+                onRead?()
+                return self.current()
+            }, blockedPatterns: { [] }, mountedView: { $0 == self.tab ? self.view : nil },
                               mediaFrame: { _, view in frame?.webView === view ? frame : nil })
         }
 
