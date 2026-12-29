@@ -24,14 +24,14 @@ assert.match(swift('CCCLBController'), /source\.discardDiscovery\(ticket: ticket
 assert.match(swift('CCCLBController'), /store\.saveVault\(vaultIntent, capture: preview\.makeCapture/);
 assert.match(swift('CCCLBController'), /input\.allowsSavingPage/);
 assert.match(swift('CCCLBSource'), /allowsSavingPage: !isMediaPage/);
-assert.match(swift('TabWebCoordinator'), /responseLocation\(url\) == response\.url/);
-assert.match(swift('TabWebCoordinator'), /guard finished \|\| directMediaType\(in: view\) != nil/);
+assert.match(swift('TabWebCoordinator'), /responseLocation\(url\) == mediaResponse\.location/);
+assert.match(swift('TabWebCoordinator'), /provisionalNavigation == nil && \(finished \|\| direct \|\| committedMediaURL\)/);
 assert.doesNotMatch(swift('ContentView'), /pendingMediaURLs\.append/);
 assert.match(swift('CCCLBWorkspaceView'), /didReceiveMemoryWarningNotification[\s\S]*cancel\(\.memory\)/);
 assert.match(swift('CCCLBWorkspaceView'), /didEnterBackgroundNotification[\s\S]*cancel\(\.background\)/);
 assert.match(swift('CCCLBSource'), /mountedView\(source\.tabID\) === view/);
-assert.match(swift('CCCLBSource'), /validatedSource\(for: self\.workspace\.id, against: self\.currentSource\(\)\) == source/);
-assert.match(swift('WebController'), /MediaDiscovery\.read\(in: webView, mode: detailed \? "links" : "summary"/);
+assert.match(swift('CCCLBSource'), /self\.currentSource\(\), source\.matches\(current\)/);
+assert.match(swift('WebController'), /evaluateJavaScript\(MediaDiscovery\.lightweightDOM\)/);
 assert.match(swift('CCCLBSource'), /MediaDiscovery\.read\(in: view, mode: selection == -1 \? "capture" : "confirm"/);
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
@@ -66,7 +66,6 @@ async function discoveryFixtures() {
     assert.equal(result.rows[0].evidence, 'direct');
     assert.equal((await run('confirm', 'direct', 0)).url, direct);
     assert.equal(await run('confirm', 'direct', 0), null);
-    assert.equal((await run('summary', 'count')).count, 0); // no URL crosses WebKit on routine navigation.
     const extensionless = media + 'signed?token=short-lived';
     showDocument(doc(extensionless, { readyState: 'loading', videos: [video(extensionless)] }));
     result = await run('capture', 'mime', -1, 'video/mp4');
@@ -179,7 +178,8 @@ async function discoveryFixtures() {
 async function fixture(options = {}) {
     const { kind = 'mp4', count = 12, picture = () => 'valid', deny = false, blockLoad = false,
         cancelOn, recoverAt, budget = 240_000, badJPEG = false, portrait = false,
-        native = true, mediaError = 0, encrypted = false, seekableAfter = 0 } = options;
+        native = true, mediaError = 0, encrypted = false, seekableAfter = 0,
+        metadataOnly = false, frameStalled = false } = options;
     const duration = 3600, messages = [], cancellations = [], canvasDraws = [];
     const frames = new Map(), timers = new Map(), late = [];
     let clock = 0, counter = 0, video, api, reloads = 0, resolved = false, injectedLate = false;
@@ -187,7 +187,7 @@ async function fixture(options = {}) {
     function makeVideo() {
         let seek = 0, position = 0, nudges = 0;
         const player = {
-            src: '', readyState: 0, duration, error: null, seeking: false, playing: false,
+            src: '', readyState: 0, duration, error: null, networkState: 2, seeking: false, playing: false,
             buffered: { length: 1, start: () => 0, end: () => duration },
             get seekable() { return { length: clock >= seekableAfter ? 1 : 0 }; },
             canPlayType(type) {
@@ -214,12 +214,12 @@ async function fixture(options = {}) {
             },
             load() {
                 this.error = this.src && mediaError ? { code: mediaError } : null;
-                this.readyState = this.src && !blockLoad && !this.error ? 2 : 0;
+                this.readyState = this.src && !blockLoad && !this.error ? (metadataOnly ? 1 : 2) : 0;
                 if (this.src && encrypted) this.onEncrypted?.();
             },
             play() { this.playing = true; return Promise.resolve(); },
             pause() { this.playing = false; },
-            advance(ms) { if (this.playing && !this.seeking) position += ms / 1000; },
+            advance(ms) { if (this.playing && !this.seeking && !frameStalled) position += ms / 1000; },
             requestVideoFrameCallback(callback) {
                 const id = ++counter;
                 frames.set(id, { callback, player: this });
@@ -293,7 +293,7 @@ async function fixture(options = {}) {
             video.advance(task.at - clock);
             clock = task.at;
             for (const [handle, frame] of [...frames]) {
-                if (frame.player.playing && picture(video.index) !== 'unconfirmed') {
+                if (frame.player.playing && !frameStalled && picture(video.index) !== 'unconfirmed') {
                     frames.delete(handle);
                     frame.callback(0, { mediaTime: frame.player.currentTime });
                 }
@@ -320,7 +320,7 @@ async function fixture(options = {}) {
     for (const [kind, count] of [['mp4', 12], ['m3u8', 16]]) {
         const { messages, canvasDraws } = await fixture({ kind, count, portrait: count === 16, seekableAfter: 350 });
         const { report } = messages.at(-1);
-        assert.deepEqual(messages.slice(-2).map(message => message.phase), ['finalize', 'result']);
+        assert.deepEqual(messages.slice(-3).map(message => message.phase), ['finalize', 'runtime', 'result']);
         assert.equal(report.frames.length, count);
         assert.ok(report.frames.every(frame => frame.status === 'valid'));
         assert.ok(Math.abs(report.frames[0].time - 180) < 1);
@@ -341,13 +341,23 @@ async function fixture(options = {}) {
         [{ mediaError: 3 }, 'mediaDecode'],
         [{ encrypted: true }, 'protectedMedia'],
         [{ seekableAfter: Infinity }, 'notSeekable'],
-        [{ blockLoad: true }, 'loadTimeout'],
+        [{ blockLoad: true }, 'requestTimeout'],
+        [{ metadataOnly: true }, 'metadataTimeout'],
+        [{ picture: () => 'missing' }, 'seekFailed'],
+        [{ frameStalled: true }, 'frameUnavailable'],
         [{ picture: () => 'black' }, 'noFrames'],
         [{ picture: () => 'unconfirmed' }, 'noFrames'],
         [{ badJPEG: true }, 'invalidResult']
     ]) {
         const result = await fixture(args);
         assert.deepEqual(result.messages.at(-1), { phase: 'failure', code: expected });
+        const sample = result.messages.at(-2).sample;
+        assert.equal(typeof sample.readyState, 'number');
+        assert.equal(typeof sample.networkState, 'number');
+        if (expected === 'metadataTimeout') assert.ok(sample.metadata && !sample.decoded);
+        if (expected === 'frameUnavailable') assert.ok(sample.decoded && !sample.verifiedFrame);
+        if (args.mediaError) assert.equal(sample.mediaError, args.mediaError);
+        if (expected === 'canvasAccess') assert.equal(sample.stage, 'canvas');
         assert.ok(!JSON.stringify(result.messages).includes('private.example'));
     }
     for (const cancelOn of ['capture:', 'progress:1', 'finalize:']) {

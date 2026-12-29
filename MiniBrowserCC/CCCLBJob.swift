@@ -32,7 +32,7 @@ struct CCCLBReport: Decodable {
 
 enum CCCLBStop: Error, Equatable {
     case user, dismissed, background, memory, timeout, terminated
-    case staleSource, sourcePending, unsupported, busy, pip, canvasAccess, protectedMedia, unsupportedPlayer, notSeekable, mediaLoad, mediaDecode, noFrames, invalidResult, worker
+    case staleSource, sourcePending, sourceUnanchored, sourceHTTPFailure, unsupported, busy, pip, canvasAccess, protectedMedia, unsupportedPlayer, workerInit, mediaRequestTimeout, mediaMetadataTimeout, notSeekable, mediaLoad, mediaDecode, seekFailed, frameUnavailable, noFrames, invalidResult, worker
 
     var message: String {
         switch self {
@@ -43,16 +43,23 @@ enum CCCLBStop: Error, Equatable {
         case .timeout: return "Đã hết thời gian xử lý."
         case .terminated: return "WebKit đã dừng trình lấy khung."
         case .staleSource: return "Trang hoặc video nguồn đã thay đổi. Mở lại CCCLB từ trang hiện tại."
-        case .sourcePending: return "Trang nguồn chưa sẵn sàng. Chờ trang tải rồi mở lại CCCLB."
+        case .sourcePending: return "Trang nguồn chưa sẵn sàng. Chờ trang tải rồi bấm Dò lại."
+        case .sourceUnanchored: return "Chưa xác định được trang nguồn. Chờ trang hiện rồi mở lại Công cụ cá nhân."
+        case .sourceHTTPFailure: return "Trang nguồn trả lỗi HTTP. Kiểm tra trang rồi thử lại."
         case .unsupported: return "Chưa tìm được nguồn MP4 hoặc HLS phù hợp để lấy khung."
         case .busy: return "CCCLB đang dọn một tác vụ khác. Hãy thử lại."
         case .pip: return "Đang có PiP. Quay lại trình duyệt để tự kết thúc PiP trước khi chạy CCCLB."
         case .canvasAccess: return "Đã tải video nhưng WebKit từ chối đọc ảnh từ canvas."
         case .protectedMedia: return "Video có bảo vệ nội dung."
         case .unsupportedPlayer: return "WebKit không nhận diện được định dạng video cho trình phát gốc."
+        case .workerInit: return "WebKit không khởi tạo được trình lấy khung."
+        case .mediaRequestTimeout: return "Hết thời gian nhận phản hồi video."
+        case .mediaMetadataTimeout: return "Đã nhận video nhưng chưa có dữ liệu khung hình để lấy ảnh."
         case .notSeekable: return "Video trực tiếp hoặc chưa có vùng có thể tua để lấy khung."
         case .mediaLoad: return "Trình lấy khung không tải được video. Link có thể hết hạn, máy chủ từ chối hoặc định dạng không đọc được."
         case .mediaDecode: return "WebKit không giải mã được video."
+        case .seekFailed: return "Video đã tải nhưng không tua được tới vị trí cần lấy khung."
+        case .frameUnavailable: return "Đã tua video nhưng trình phát chưa cho khung hình xác minh được."
         case .noFrames: return "Không lấy được khung hình nào đã xác minh."
         case .invalidResult: return "Ảnh kết quả không hợp lệ hoặc vượt giới hạn."
         case .worker: return "Không thể chạy trình lấy khung."
@@ -133,5 +140,50 @@ struct CCCLBLifecycle {
         self.outcome = nil
         self.ticket = nil
         return true
+    }
+}
+
+// Scriptable tries the stream's origin unconditionally. Only a media locator
+// already same-origin with the verified source document can use that context.
+enum CCCLBPlaybackContext {
+    static func sameOriginBase(page: String, media: String, kind: String) -> URL? {
+        guard kind == "MP4", let pageOrigin = httpsOrigin(page), let mediaOrigin = httpsOrigin(media),
+              pageOrigin.absoluteString == mediaOrigin.absoluteString else { return nil }
+        return pageOrigin
+    }
+
+    private static func httpsOrigin(_ raw: String) -> URL? {
+        guard var parts = URLComponents(string: raw), parts.scheme?.lowercased() == "https",
+              let host = parts.host?.lowercased(), !host.isEmpty,
+              parts.user == nil, parts.password == nil else { return nil }
+        parts.scheme = "https"
+        parts.host = host
+        if parts.port == 443 { parts.port = nil }
+        parts.path = "/"
+        parts.query = nil
+        parts.fragment = nil
+        return parts.url
+    }
+}
+
+struct CCCLBRuntimeEvidence: Decodable {
+    enum Stage: String, CaseIterable, Decodable {
+        case request, metadata, seek, decode, canvas, compose
+    }
+
+    let stage: Stage
+    let readyState: Int
+    let networkState: Int
+    let mediaError: Int
+    let metadata: Bool
+    let seekable: Bool
+    let decoded: Bool
+    let verifiedFrame: Bool
+    let elapsed: [String: Int]
+
+    var isValid: Bool {
+        (0...4).contains(readyState) && (0...3).contains(networkState) && (0...4).contains(mediaError) &&
+            elapsed.count <= Stage.allCases.count &&
+            elapsed.allSatisfy { Stage(rawValue: $0.key) != nil && (0...240_000).contains($0.value) }
     }
 }

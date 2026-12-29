@@ -143,7 +143,8 @@ final class CCCLBController: ObservableObject {
         candidates = nil
         timeOut(ticket, seconds: 240)
         initializationTiming = Diagnostics.shared.begin(in: totalTiming)
-        worker = CCCLBWorker(id: id, url: input.mediaURL, kind: input.kind, preset: input.preset, deadline: deadlineTime) { [weak self] worker, result in
+        worker = CCCLBWorker(id: id, url: input.mediaURL, kind: input.kind,
+                             sourcePage: input.sourcePage, preset: input.preset, deadline: deadlineTime) { [weak self] worker, result in
             self?.receive(result, from: worker, ticket: ticket)
         }
         Diagnostics.shared.quantity(.ccclbWorkers, 1, in: totalTiming)
@@ -161,10 +162,13 @@ final class CCCLBController: ObservableObject {
         guard UIApplication.shared.applicationState != .background else { finish(ticket, reason: .background); return }
         guard ProcessInfo.processInfo.systemUptime < deadlineTime else { finish(ticket, reason: .timeout); return }
         switch event {
-        case .initialized:
-            guard lifecycle.accepts(ticket, phase: .loading, worker: worker.id) else { return }
+        case .initialized(let sameOrigin):
+            Diagnostics.shared.count(.ccclbWorkerInitOK)
             Diagnostics.shared.end(.ccclbWorkerInit, initializationTiming)
+            Diagnostics.shared.quantity(.ccclbBackend, sameOrigin ? 1 : 0, in: totalTiming)
             initializationTiming = nil
+        case .runtime(let evidence):
+            record(evidence)
         case .capture:
             guard lifecycle.capture(ticket, worker: worker.id) else { return }
             phase = lifecycle.phase
@@ -195,6 +199,9 @@ final class CCCLBController: ObservableObject {
             record(report)
             finish(ticket, reason: nil, preview: preview)
         case .failure(let reason):
+            if reason == .workerInit && initializationTiming == nil {
+                Diagnostics.shared.count(.ccclbWorkerInitFailed)
+            }
             finish(ticket, reason: reason)
         }
     }
@@ -247,6 +254,10 @@ final class CCCLBController: ObservableObject {
         candidates = nil
         input = nil
         endSelectionTiming()
+        if initializationTiming != nil {
+            Diagnostics.shared.end(.ccclbWorkerInit, initializationTiming)
+            Diagnostics.shared.count(.ccclbWorkerInitFailed)
+        }
         initializationTiming = nil
         finalizeBegan = nil
 
@@ -283,6 +294,27 @@ final class CCCLBController: ObservableObject {
         }
         if let worker { worker.stop(completion: cleaned) }
         else { cleaned() }
+    }
+
+    private func record(_ evidence: CCCLBRuntimeEvidence) {
+        let diagnostics = Diagnostics.shared
+        if let stage = CCCLBRuntimeEvidence.Stage.allCases.firstIndex(of: evidence.stage) {
+            diagnostics.quantity(.ccclbRuntimeStage, UInt64(stage), in: totalTiming)
+        }
+        for (event, value) in [(Diagnostics.Event.ccclbReadyState, evidence.readyState),
+                               (.ccclbNetworkState, evidence.networkState), (.ccclbMediaError, evidence.mediaError),
+                               (.ccclbMetadataAvailable, evidence.metadata ? 1 : 0),
+                               (.ccclbSeekable, evidence.seekable ? 1 : 0), (.ccclbDecoded, evidence.decoded ? 1 : 0),
+                               (.ccclbFrameVerified, evidence.verifiedFrame ? 1 : 0)] {
+            diagnostics.quantity(event, UInt64(value), in: totalTiming)
+        }
+        for (stage, event) in [(CCCLBRuntimeEvidence.Stage.request, Diagnostics.Event.ccclbMediaRequest),
+                               (.metadata, .ccclbMetadataWait), (.seek, .ccclbSeek), (.decode, .ccclbFrameDecode),
+                               (.canvas, .ccclbCanvas), (.compose, .ccclbRuntimeCompose)] {
+            if let elapsed = evidence.elapsed[stage.rawValue] {
+                diagnostics.operationValue(event, value: UInt64(elapsed) * 1000, unit: .us, operation: totalTiming)
+            }
+        }
     }
 
     private func record(_ report: CCCLBReport) {

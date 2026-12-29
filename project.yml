@@ -17,9 +17,31 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: local.minibrowser.cc
         INFOPLIST_FILE: MiniBrowserCC/Info.plist
         GENERATE_INFOPLIST_FILE: NO
-        MARKETING_VERSION: "1.4.5.6"
-        CURRENT_PROJECT_VERSION: "1040507"
+        MARKETING_VERSION: "1.4.5.7"
+        CURRENT_PROJECT_VERSION: "1040508"
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGN_IDENTITY: ""
+  MediaRuntimeTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/MediaRuntime
+        includes:
+          - MediaRuntimeTests.swift
+    dependencies:
+      - target: MiniBrowserCC
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.9"
+        CODE_SIGNING_ALLOWED: NO
+schemes:
+  MiniBrowserCC:
+    build:
+      targets:
+        MiniBrowserCC: all
+    test:
+      targets:
+        - MediaRuntimeTests

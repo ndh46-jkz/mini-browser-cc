@@ -104,6 +104,47 @@ struct PersonalToolsRegression {
         precondition(presentation.validatedSource(for: directID, against: currentSource(url: pageURL, epoch: UUID())) == nil)
         presentation.workspace = nil
 
+        var pendingWatchReleased = false
+        let pending = store.personalToolsSource(tabID: source.id, livePageURL: pageURL,
+                                                documentEpoch: epoch, webLocationRevision: observed,
+                                                selectionRevision: observed, webReadiness: .navigation)!
+        presentation.open(source: pending, stopSourceWatch: { pendingWatchReleased = true })
+        precondition(!pendingWatchReleased)
+        let pendingID = presentation.workspace!.id
+        precondition(presentation.validatedSource(for: pendingID, against: pending) == nil)
+        precondition(presentation.validatedSource(for: pendingID, against: direct) == direct)
+        precondition(presentation.validatedSource(for: pendingID, against: reselected) == nil)
+        let differentNavigation = store.personalToolsSource(tabID: source.id, livePageURL: pageURL,
+                                                            documentEpoch: UUID(), webLocationRevision: observed,
+                                                            selectionRevision: observed)
+        precondition(presentation.validatedSource(for: pendingID, against: differentNavigation) == nil)
+        presentation.workspace = nil
+        precondition(pendingWatchReleased)
+
+        let newURL = "https://example.test/flower.mp4?one=%2F#view"
+        let behind = store.personalToolsSource(tabID: source.id, livePageURL: newURL,
+                                               documentEpoch: epoch, webLocationRevision: observed,
+                                               selectionRevision: observed, directMediaType: "video/mp4")!
+        precondition(behind.readiness == .projection)
+        let awaitingProjection = PersonalToolsWorkspace(source: behind)
+        store.updateMetadata(tabID: source.id, url: newURL, title: source.title)
+        let caughtUp = store.personalToolsSource(tabID: source.id, livePageURL: newURL,
+                                                 documentEpoch: epoch, webLocationRevision: observed,
+                                                 selectionRevision: observed, directMediaType: "video/mp4")
+        precondition(awaitingProjection.validatedSource(against: caughtUp) == caughtUp)
+        store.updateMetadata(tabID: source.id, url: pageURL, title: source.title)
+
+        let mediaWithQuery = "https://cdn.example.test/clip.mp4?a=%2F#t=0"
+        let videoResults = GetVideoResults(dom: [mediaWithQuery, mediaURL], expanded: [mediaWithQuery, "blob:opaque"])
+        let merged = videoResults.filtered(using: ["ASSET.MP4"])
+        precondition(merged.urls == [mediaWithQuery] && merged.status == .found)
+        precondition(videoResults.filtered(using: ["cdn.example"]).status == .filtered)
+        precondition(GetVideoResults(dom: [], expanded: []).filtered(using: []).status == .empty)
+        precondition(GetVideoResults().filtered(using: []).status == .failed)
+        precondition(GetVideoResults(dom: [mediaWithQuery]).filtered(using: []).status == .partial)
+        precondition(GetVideoResults(dom: [mediaWithQuery]).filtered(using: [], timedOut: true).status == .partialTimeout)
+        precondition(GetVideoResults().filtered(using: [], timedOut: true).status == .timedOut)
+
         var releasedWatches = 0
         presentation.open(source: beforeCoalescing, stopSourceWatch: { releasedWatches += 1 })
         let watchedID = presentation.workspace!.id

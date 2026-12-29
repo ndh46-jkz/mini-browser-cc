@@ -8,6 +8,26 @@ import UniformTypeIdentifiers
 @main
 struct CCCLBLifecycleRegression {
     static func main() throws {
+        let page = "https://media.example:443/view?key=short-lived#exact"
+        let matching = "https://media.example/flower.mp4?key=short-lived#t=0"
+        let origin = CCCLBPlaybackContext.sameOriginBase(page: page, media: matching, kind: "MP4")
+        precondition(origin?.absoluteString == "https://media.example/")
+        for media in ["http://media.example/flower.mp4", "https://media.example:444/flower.mp4",
+                      "https://cdn.example/flower.mp4", "https://user:pass@media.example/flower.mp4"] {
+            precondition(CCCLBPlaybackContext.sameOriginBase(page: page, media: media, kind: "MP4") == nil)
+        }
+        precondition(CCCLBPlaybackContext.sameOriginBase(page: page, media: matching, kind: "HLS") == nil)
+
+        let numericEvidence = """
+            {"stage":"request","readyState":0,"networkState":3,"mediaError":4,"metadata":false,
+            "seekable":false,"decoded":false,"verifiedFrame":false,"elapsed":{"request":25}}
+            """
+        let evidence = try JSONDecoder().decode(CCCLBRuntimeEvidence.self, from: Data(numericEvidence.utf8))
+        precondition(evidence.isValid && evidence.mediaError == 4)
+        let unknownStage = numericEvidence.replacingOccurrences(of: "\"request\":25", with: "\"unknown\":25")
+        let invalid = try JSONDecoder().decode(CCCLBRuntimeEvidence.self, from: Data(unknownStage.utf8))
+        precondition(!invalid.isValid)
+
         let workspace = UUID()
         let worker = UUID()
         var state = CCCLBLifecycle()

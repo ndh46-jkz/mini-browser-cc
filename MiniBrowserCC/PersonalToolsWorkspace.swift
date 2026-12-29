@@ -7,24 +7,55 @@ struct PersonalToolsWorkspace: Identifiable {
     struct DocumentIdentity: Equatable {
         let webPageEpoch: UUID
         let exactLocationRevision: UUID?
+        let projectionWasCurrent: Bool
         let webLocationRevision: UUID?
         let selectionRevision: UUID?
-        let directMediaType: String?
+
+        func canResolve(to current: Self) -> Bool {
+            webPageEpoch == current.webPageEpoch &&
+                webLocationRevision == current.webLocationRevision &&
+                selectionRevision == current.selectionRevision &&
+                (!projectionWasCurrent || exactLocationRevision == current.exactLocationRevision)
+        }
+    }
+
+    enum Readiness: UInt64 {
+        case ready, unmounted, navigation, projection, httpFailure
     }
 
     struct Source: Equatable {
         let tabID: TabID
         let pageURL: ExactResourceURL
-        let document: DocumentIdentity?
+        let identity: DocumentIdentity?
+        let readiness: Readiness
+        let directMediaType: String?
+
+        var document: DocumentIdentity? { readiness == .ready ? identity : nil }
+
+        func matches(_ other: Self) -> Bool {
+            tabID == other.tabID && pageURL == other.pageURL && document != nil && document == other.document
+        }
+    }
+
+    enum Resolution {
+        case ready(Source), pending(Readiness), stale
     }
 
     let id = UUID()
     let source: Source?
 
-    // Re-read the currently presented source on demand. Matching the captured
-    // value is a freshness check. WebKit access still requires the caller's own authorization.
+    func resolve(against current: Source?) -> Resolution {
+        guard let source, let current, source.tabID == current.tabID, source.pageURL == current.pageURL else {
+            return source?.identity == nil && current == nil ? .pending(.unmounted) : .stale
+        }
+        guard let original = source.identity else { return .pending(.unmounted) }
+        guard let next = current.identity, original.canResolve(to: next) else { return .stale }
+        if let document = source.document, document != next { return .stale }
+        return current.document != nil ? .ready(current) : .pending(current.readiness)
+    }
+
     func validatedSource(against current: Source?) -> Source? {
-        guard let source, source.document != nil, source == current else { return nil }
+        guard case .ready(let source) = resolve(against: current) else { return nil }
         return source
     }
 }
@@ -41,7 +72,7 @@ final class PersonalToolsPresentation: ObservableObject {
 
     func open(source: PersonalToolsWorkspace.Source?, stopSourceWatch: (() -> Void)? = nil) {
         guard !isPresented else { stopSourceWatch?(); return }
-        if source?.document == nil { stopSourceWatch?() }
+        if source?.identity == nil { stopSourceWatch?() }
         else { self.stopSourceWatch = stopSourceWatch }
         workspace = PersonalToolsWorkspace(source: source)
     }
@@ -66,17 +97,22 @@ final class PersonalToolsPresentation: ObservableObject {
 extension BrowserStore {
     func personalToolsSource(tabID: TabID, livePageURL: String?,
                              documentEpoch: UUID?, webLocationRevision: UUID? = nil,
-                             selectionRevision: UUID? = nil, directMediaType: String? = nil) -> PersonalToolsWorkspace.Source? {
+                             selectionRevision: UUID? = nil, directMediaType: String? = nil,
+                             webReadiness: PersonalToolsWorkspace.Readiness = .ready) -> PersonalToolsWorkspace.Source? {
         guard presentedTabID == tabID, !pendingDeletedIDs.contains(tabID),
               let tab = presentedTab, !tab.isHome else { return nil }
         let pageURL = livePageURL.map(ExactResourceURL.init) ?? tab.exactResourceURL
-        let document = documentEpoch.flatMap { epoch -> PersonalToolsWorkspace.DocumentIdentity? in
-            // A mismatch means the session projection has yet to catch up with WebKit.
-            guard livePageURL != nil, pageURL == tab.exactResourceURL else { return nil }
-            return .init(webPageEpoch: epoch, exactLocationRevision: exactLocationRevision(for: tabID),
-                         webLocationRevision: webLocationRevision, selectionRevision: selectionRevision,
-                         directMediaType: directMediaType)
+        let projected = pageURL == tab.exactResourceURL
+        let identity = documentEpoch.flatMap { epoch -> PersonalToolsWorkspace.DocumentIdentity? in
+            guard livePageURL != nil else { return nil }
+            return .init(webPageEpoch: epoch,
+                         exactLocationRevision: projected ? exactLocationRevision(for: tabID) : nil,
+                         projectionWasCurrent: projected,
+                         webLocationRevision: webLocationRevision, selectionRevision: selectionRevision)
         }
-        return .init(tabID: tabID, pageURL: pageURL, document: document)
+        let readiness: PersonalToolsWorkspace.Readiness = identity == nil ? .unmounted :
+            webReadiness != .ready ? webReadiness : projected ? .ready : .projection
+        return .init(tabID: tabID, pageURL: pageURL, identity: identity, readiness: readiness,
+                     directMediaType: directMediaType)
     }
 }

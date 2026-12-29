@@ -37,7 +37,7 @@ function media(raw, base, type = '', attached = false) {
     } catch { return null; }
 }
 
-function inspect(shallow, match) {
+function inspect(match) {
     const found = new Map();
     const restricted = new Set();
     let inspectedDocs = 0;
@@ -49,7 +49,7 @@ function inspect(shallow, match) {
         function add(raw, evidence, trust, node, type = '', attached = false, blocked = false, sourceNode = null) {
             if (match && evidence !== match.evidence) return;
             const value = media(raw, base, type, attached);
-            if (!value || (shallow && /[?#]/.test(value.url))) return;
+            if (!value) return;
             if (patterns.length) {
                 const lowerURL = value.url.toLowerCase();
                 if (patterns.some(pattern => lowerURL.includes(pattern))) return;
@@ -125,8 +125,6 @@ function inspect(shallow, match) {
                 if (child.localName === 'source') add(child.getAttribute('src'), 'audio', 8, audio, child.type, true, false, child);
             }
         }
-        if (shallow) return;
-
         const frames = doc.getElementsByTagName('iframe');
         for (let i = 0; depth < 2 && i < Math.min(frames.length, 8) && inspectedDocs < 6; i++) {
             const frame = frames[i];
@@ -187,17 +185,16 @@ if (mode === 'confirm') {
     const valid = snapshot.identity.every((value, index) => value === identity[index]);
     clear(snapshot);
     if (!valid || !entry || !entry.capture) return null;
-    const [candidate] = inspect(false, entry);
+    const [candidate] = inspect(entry);
     return candidate?.capture ? { href, url: candidate.url, kind: candidate.kind } : null;
 }
-if (mode === 'summary') return { href, count: inspect(true).length };
 
 const slot = mode === 'capture' ? 'mediaDiscoveryJob' : 'mediaLinkJob';
 clear(root[slot]);
 const snapshot = { slot, token, identity, entries: [], expiry: null, cancelWait: null };
 root[slot] = snapshot;
 snapshot.expiry = setTimeout(() => clear(snapshot), mode === 'capture' ? 305_000 : 4_000);
-let entries = inspect(false);
+let entries = inspect();
 if (!entries.some(entry => entry.capture && entry.strong)) {
     // Two bounded retries for a late player or playlist. No DOM/network hooks.
     for (const delay of [350, 1_250]) {
@@ -209,24 +206,26 @@ if (!entries.some(entry => entry.capture && entry.strong)) {
             clear(snapshot);
             return null;
         }
-        entries = inspect(false);
+        entries = inspect();
         if (entries.some(entry => entry.capture && entry.strong)) break;
     }
 }
+const counts = {};
+for (const { evidence } of entries) counts[evidence] = (counts[evidence] ?? 0) + 1;
 if (mode === 'links') {
     clear(snapshot);
-    return { href, urls: entries.map(entry => entry.url) };
+    return { href, counts, urls: entries.map(entry => entry.url) };
 }
 const capturable = entries.filter(entry => entry.capture);
 if (!capturable.length) {
     clear(snapshot);
-    return { href, status: document.readyState === 'loading' ? 'pending' : 'unsupported' };
+    return { href, counts, status: document.readyState === 'loading' ? 'pending' : 'unsupported' };
 }
 snapshot.cancelWait = null;
 snapshot.entries = capturable.map(({ node, sourceNode, doc, chain, ...entry }) => ({
     ...entry, node: node ? new WeakRef(node) : null, sourceNode: sourceNode ? new WeakRef(sourceNode) : null,
     doc: new WeakRef(doc), chain: chain.map(frame => new WeakRef(frame))
 }));
-return { href, rows: capturable.map(({ kind, duration, width, height, evidence }, index) => ({
+return { href, counts, rows: capturable.map(({ kind, duration, width, height, evidence }, index) => ({
     index, kind, duration, width, height, evidence
 })) };

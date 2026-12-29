@@ -82,8 +82,8 @@ struct CCCLBWorkspaceView: View {
                     Text(reason.message)
                     if controller.sourceReleased {
                         Text("Mở lại Công cụ cá nhân để chạy lần khác.").font(.footnote)
-                    } else if reason != .staleSource && reason != .sourcePending {
-                        Button("Thử lại") {
+                    } else if reason != .staleSource && reason != .sourceUnanchored {
+                        Button("Dò lại") {
                             candidate = nil
                             controller.start()
                         }
