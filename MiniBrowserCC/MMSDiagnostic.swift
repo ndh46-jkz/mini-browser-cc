@@ -120,14 +120,16 @@ final class MMSDiagnostic: ObservableObject {
                     }
                     let world: WKContentWorld = ["pageWorld", "standardControl"].contains(variant) ? .page : .world(name: "MiniCC.CCCLB.Capture")
                     let scriptName = index == 12 ? "MMSHLSProbe" : "MMSProbe"
-                    let script = try String(contentsOf: Bundle.main.url(forResource: scriptName, withExtension: "js")!, encoding: .utf8)
+                    var script = try String(contentsOf: Bundle.main.url(forResource: scriptName, withExtension: "js")!, encoding: .utf8)
                     let code = origin * 13 + index
                     let timing = Diagnostics.shared.begin(operation: true)
                     Diagnostics.shared.quantity(.mmsDiagnosticCase, UInt64(code), in: timing)
                     if index == 12 {
                         let hls = try String(contentsOf: Bundle.main.url(forResource: "ccclb-hls-1.7.5", withExtension: "js")!, encoding: .utf8)
-                        _ = try await worker.evaluateJavaScript(hls + ";void 0", in: nil, in: world)
+                        // The bundle executes synchronously before the probe in the same content world.
+                        script = hls + "\n;" + script
                     }
+                    try Task.checkCancellation()
                     let result = await evaluate(script, arguments: ["variant": variant, "manifest": server.root + "/mms.m3u8", "expectedOrigin": origin == 1 ? server.root : "null"], in: worker, world: world)
                     record(result, timing: timing)
                     worker.removeFromSuperview(); self.view = nil
@@ -145,9 +147,11 @@ final class MMSDiagnostic: ObservableObject {
             let timeout = DispatchWorkItem { finish(nil) }
             pending = { timeout.cancel(); finish(nil) }
             DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: timeout)
-            view.callAsyncJavaScript(script, arguments: arguments, in: nil, contentWorld: world) { result in
-                timeout.cancel(); finish((try? result.get()) as? [String: Any])
-            }
+            view.callAsyncJavaScript(script, arguments: arguments, in: nil, in: world,
+                                     completionHandler: { (result: Result<Any, Error>) in
+                timeout.cancel()
+                finish((try? result.get()) as? [String: Any])
+            })
         }
     }
     private func record(_ result: [String: Any]?, timing: Diagnostics.Timing?) {
