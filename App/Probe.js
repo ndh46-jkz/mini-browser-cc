@@ -2,7 +2,8 @@
   const send = (event, value = 0, more = {}) =>
     webkit.messageHandlers.lab.postMessage({event, value, ...more});
   const token = crypto.getRandomValues(new Uint32Array(2)).join('-');
-  let selected, candidates = [], previous = [], ticks = 0, entered = false;
+  const ids = new WeakMap();
+  let next = 0, selected, candidates = new Map(), previous = new Map(), ticks = 0, entered = false;
   const active = () => navigator.userActivation ? +navigator.userActivation.isActive : -1;
   const fail = (step, e) => send(step + 'Error',
     ['NotAllowedError','NotSupportedError','InvalidStateError','AbortError','SecurityError'].indexOf(e?.name)+1);
@@ -10,22 +11,28 @@
   function scan() {
     if (++ticks >= 55 || selected) clearInterval(timer);
     if (selected) return;
-    candidates = Array.from(document.querySelectorAll('video')).slice(0,32);
-    candidates.forEach((v,i) => {
+    candidates.clear();
+    Array.from(document.querySelectorAll('video')).slice(0,32).forEach(v => {
       const r = v.getBoundingClientRect();
       const area = Math.round(Math.min(1000000, r.width*r.height));
       const url = source(v);
       const score = area + (v.readyState ? 200000 : 0) + (!v.paused ? 100000 : 0);
-      const key = [i,url,score,!!v.mediaKeys].join('|');
-      if (previous[i] === key) return;
-      previous[i] = key;
+      let id = ids.get(v);
+      if (!id || id.url !== url || id.protected !== !!v.mediaKeys) {
+        id = {i: ++next, url, protected:!!v.mediaKeys};
+        ids.set(v,id);
+      }
+      const i = id.i;
+      candidates.set(i,v);
+      if (previous.get(i) === score) return;
+      previous.set(i,score);
       if (url || v.srcObject || v.readyState)
         send('candidate', score, {token,i,url:url.length <= 8192 ? url : '',protected:!!v.mediaKeys});
     });
-    previous = Array.from(previous).slice(0,candidates.length);
+    for (const id of previous.keys()) if (!candidates.has(id)) previous.delete(id);
   }
   const timer = setInterval(scan, 400);
-  send('frame', +document.hidden);
+  send('frame', +document.hidden, {ua:navigator.userAgent || ''});
   document.addEventListener('visibilitychange', () => send('visibility', +document.hidden));
   document.addEventListener('playing', e => {
     if (e.target !== selected) send('sitePlaying', +!!e.target.muted);
@@ -39,6 +46,8 @@
     selected = v;
     clearInterval(timer);
     v.playsInline = true;
+    send('ready',v.readyState);
+    send('muted',+v.muted);
     for (const name of ['playing','pause','waiting','ended','error','encrypted'])
       v.addEventListener(name, () => send(name, name === 'error' ? v.error?.code || 0 : v.readyState));
     for (const name of ['webkitpresentationmodechanged','enterpictureinpicture','leavepictureinpicture'])
@@ -54,8 +63,9 @@
     },300);
   }
   globalThis.lab = (key,i,step,delay) => {
-    const v = selected || candidates[i];
-    if (key !== token || !v?.isConnected || v.mediaKeys) return false;
+    const v = selected || candidates.get(i);
+    if (key !== token || !v?.isConnected || v.mediaKeys || (!selected && ids.get(v).url !== source(v))) return false;
+    if (step === 'check') return true;
     if (!selected) watch(v);
     function perform() {
       send(step === 'play' ? 'playCall' : 'pipCall',active());

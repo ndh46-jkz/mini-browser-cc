@@ -2,8 +2,9 @@ import Foundation
 
 enum Mode: String, CaseIterable {
     case web = "Web · all", timer = "Web · timer", relaxed = "Web · [] ⚠︎"
+    case agent = "AV · cookie + UA"
     case manual = "Web · chạm", tap = "AV · chạm", hidden = "Web · ẩn", native = "AV · sạch", session = "AV · cookie"
-    var av: Bool { self == .tap || self == .native || self == .session }
+    var av: Bool { self == .agent || self == .tap || self == .native || self == .session }
 }
 
 func secure(_ url: URL) -> Bool {

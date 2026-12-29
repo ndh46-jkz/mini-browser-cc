@@ -14,15 +14,19 @@ async function test(delay,blocked) {
   const token=events.at(-1).token
   assert(token)
   assert.equal(ctx.lab('stale',0,'play',false),false)
-  assert(ctx.lab(token,0,'play',delay))
-  if(delay){ assert.equal(events.at(-1).event,'candidate'); timeouts.shift()() }
+  const old = video.currentSrc
+  video.currentSrc = 'https://media.invalid/new.mp4'
+  assert.equal(ctx.lab(token,1,'play',false),false)
+  video.currentSrc = old
+  assert(ctx.lab(token,1,'play',delay))
+  if(delay){ assert(!events.some(e=>e.event==='playCall')); timeouts.shift()() }
   await new Promise(setImmediate)
   assert.equal(events.at(-1).event,blocked?'playError':'playResolved')
   if(blocked){assert.equal(events.at(-1).value,1);return}
   video.currentTime=1
   intervals[1]()
   assert.equal(events.at(-1).event,'advanced')
-  ctx.lab(token,0,'pip',false)
+  ctx.lab(token,1,'pip',false)
   assert.equal(events.at(-1).event,'webkitReturned')
   assert(!events.some(e=>e.event==='entered'))
   video.webkitPresentationMode='picture-in-picture'

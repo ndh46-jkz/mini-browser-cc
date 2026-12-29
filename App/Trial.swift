@@ -1,3 +1,4 @@
+import AVFoundation
 import UIKit
 import WebKit
 import AVKit
@@ -32,7 +33,8 @@ final class Trial: NSObject, WKNavigationDelegate, WKScriptMessageHandler, AVPic
     var stopped = false, requested = false, active = false, audio = false
     var deciding = false, moved = false, rendered = false, possible = false
     var poll: Timer?
-    var lastStatus = -1
+    var lastStatus = -1, itemStatus = -1
+    var userAgent: String?
     var clock: Double?
     var generation = 0
 
@@ -51,7 +53,7 @@ final class Trial: NSObject, WKNavigationDelegate, WKScriptMessageHandler, AVPic
     func start(_ url: URL) {
         guard allowed(url) else { stop("invalid"); return }
         later(30) { if !$0.active { $0.log("timeout"); $0.stop("deadline") } }
-        if mode.av && secure(url) && ["mp4","hls"].contains(kind(url)) {
+        if mode.av && mode != .agent && secure(url) && ["mp4","hls"].contains(kind(url)) {
             log("direct." + kind(url))
             prepare(url)
             return
@@ -121,7 +123,11 @@ final class Trial: NSObject, WKNavigationDelegate, WKScriptMessageHandler, AVPic
                 let id = generation
                 later(0.8) { if $0.generation == id { $0.select() } }
             }
-        case "frame","sitePlaying","visibility","playCall","playResolved","playError","pipCall",
+        case "frame":
+            if message.frameInfo.isMainFrame, let ua = d["ua"] as? String, ua.utf8.count <= 512,
+               ua.utf8.allSatisfy({ $0 >= 32 && $0 < 127 }) { userAgent = ua }
+            log(event,value)
+        case "ready","muted","sitePlaying","visibility","playCall","playResolved","playError","pipCall",
              "pipError","webkitReturned","standardResolved","unsupported","pause","waiting","error":
             log(event,value)
         case "advanced","playing":
@@ -138,16 +144,24 @@ final class Trial: NSObject, WKNavigationDelegate, WKScriptMessageHandler, AVPic
         chosen = p
         log(p.frame.isMainFrame ? "selected.main" : "selected.iframe",p.index)
         log("source." + kind(p.url))
-        if mode.av, let url = p.url { releaseWeb(); prepare(url) }
-        else if mode != .manual { invoke("play") } else { log("tap.play") }
+        if mode.av { invoke("check") }
+        else if mode != .manual { invoke("play") } else { log("awaitingTap") }
     }
     func invoke(_ step: String) {
-        guard let p = chosen, let web else { return }
+        guard !stopped, let p = chosen, let web else { return }
         log("eval." + step)
         let js = "lab('\(p.token)',\(p.index),'\(step)',\(mode == .timer))"
         web.evaluateJavaScript(js,in:p.frame,in:world) { [weak self] result in
             switch result {
-            case .success(let ok): self?.log("evalReturned",ok as? Bool == true ? 1 : 0)
+            case .success(let ok):
+                guard let self, !self.stopped else { return }
+                let valid = ok as? Bool == true
+                self.log("evalReturned",valid ? 1 : 0)
+                if !valid { self.stop("staleCandidate"); return }
+                if step == "check", let url = p.url {
+                    self.releaseWeb()
+                    self.prepare(url)
+                }
             case .failure(let e): self?.log("evalError",(e as NSError).code)
             }
         }
@@ -163,7 +177,7 @@ final class Trial: NSObject, WKNavigationDelegate, WKScriptMessageHandler, AVPic
     }
     func prepare(_ url: URL) {
         log("prepare")
-        guard mode == .session, secure(url) else { install(url,[:]); return }
+        guard mode == .session || mode == .agent, secure(url) else { install(url,[:]); return }
         web = nil
         store.httpCookieStore.getAllCookies { [weak self] cookies in
             guard let self, !self.stopped else { return }
@@ -174,7 +188,12 @@ final class Trial: NSObject, WKNavigationDelegate, WKScriptMessageHandler, AVPic
                     ($0.expiresDate ?? .distantFuture) > Date()
             }
             self.log("cookieCount",matching.count)
-            self.install(url,[AVURLAssetHTTPCookiesKey:matching])
+            var options: [String:Any] = [AVURLAssetHTTPCookiesKey:matching]
+            if self.mode == .agent, let ua = self.userAgent, !ua.isEmpty {
+                options[AVURLAssetHTTPUserAgentKey] = ua
+                self.log("uaApplied")
+            }
+            self.install(url,options)
         }
     }
     func install(_ url: URL, _ options: [String:Any]) {
@@ -199,12 +218,17 @@ final class Trial: NSObject, WKNavigationDelegate, WKScriptMessageHandler, AVPic
     }
     func tick() {
         guard !stopped, let p = player, let item = p.currentItem else { return }
+        if item.status.rawValue != itemStatus {
+            itemStatus = item.status.rawValue
+            log("itemStatus",itemStatus)
+        }
         if item.status == .failed {
+            if let code = item.errorLog()?.events.last?.errorStatusCode { log("transport",code) }
             log("itemError",(item.error as NSError?)?.code ?? 0)
             stop("failed")
             return
         }
-        if item.asset.hasProtectedContent { stop("protected"); return }
+        if item.status == .readyToPlay && !moved && item.asset.hasProtectedContent { stop("protected"); return }
         let status = p.timeControlStatus.rawValue
         if status != lastStatus { log("timeControl",status); lastStatus = status }
         if !rendered && layer?.isReadyForDisplay == true { rendered = true; log("firstFrame") }

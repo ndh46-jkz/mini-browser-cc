@@ -14,7 +14,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: local.minicc.research.medialab
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
-        CURRENT_PROJECT_VERSION: "101"
+        CURRENT_PROJECT_VERSION: "102"
         MARKETING_VERSION: "0.1.0"
         CODE_SIGNING_ALLOWED: NO
         INFOPLIST_FILE: Info.plist
