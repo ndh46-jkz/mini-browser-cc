@@ -16,7 +16,10 @@ assert.match(workerSource, /self\.sameOriginBase = origin/);
 assert.match(workerSource, /ccclb-hls-1\.7\.5/);
 assert.match(workerSource, /blob:; connect-src https: http:/);
 assert.match(workerSource, /!retriedContext, event != nil, !beganCapture, !sawMetadata/);
-assert.doesNotMatch(workerSource, /BridgeManager|KeychainStore|WebViewPool|URLRequest|loadFileURL/);
+assert.doesNotMatch(workerSource, /BridgeManager|KeychainStore|WebViewPool|loadFileURL/);
+assert.deepEqual([...workerSource.matchAll(/URLRequest\(url: ([^,)]+)/g)].map(match => match[1]), ['url']);
+assert.match(workerSource, /URL\(string: root \+ route\)/);
+assert.match(swift('CCCLBLoopbackServer'), /requiredLocalEndpoint = \.hostPort\(host: "127\.0\.0\.1", port: \.any\)/);
 assert.doesNotMatch(read('CCCLBDiscovery'), /\.play\(|\.pause\(|currentTime|fetch\(|XMLHttpRequest|document\.cookie/);
 for (const name of ['CCCLBController', 'CCCLBSource', 'CCCLBWorkspaceView']) {
     assert.doesNotMatch(swift(name), /saveResource|saveEntry|openNewTab|objectWillChange/);
@@ -210,7 +213,8 @@ async function fixture(options = {}) {
     const { kind = 'mp4', count = 12, picture = () => 'valid', deny = false, blockLoad = false,
         cancelOn, recoverAt, budget = 240_000, badJPEG = false, portrait = false,
         native = true, mediaError = 0, encrypted = false, seekableAfter = 0,
-        metadataOnly = false, frameStalled = false } = options;
+        metadataOnly = false, frameStalled = false, bundledOnly = false, mms = false, hls = false,
+        origin = 'null', stallAttach = false } = options;
     const duration = 3600, messages = [], cancellations = [], canvasDraws = [];
     const frames = new Map(), timers = new Map(), late = [];
     let clock = 0, counter = 0, video, api, reloads = 0, resolved = false, injectedLate = false;
@@ -239,7 +243,10 @@ async function fixture(options = {}) {
             },
             cloneNode() { return makeVideo(); },
             replaceWith(other) { video = other; reloads++; },
-            removeAttribute(name) { assert.equal(name, 'src'); this.src = ''; },
+            removeAttribute(name) {
+                if (name === 'src') this.src = '';
+                else assert.equal(name, 'crossorigin');
+            },
             addEventListener(name, callback) {
                 if (name === 'encrypted') this.onEncrypted = callback;
             },
@@ -310,10 +317,37 @@ async function fixture(options = {}) {
         },
         clearTimeout(id) { timers.delete(id); }
     };
+    world.window.origin = origin;
+    if (mms) world.window.ManagedMediaSource = class {};
+    if (hls) {
+        world.window.Hls = class {
+            static isSupported() { return true; }
+            static Events = Object.fromEntries(
+                ['MEDIA_ATTACHED', 'MANIFEST_LOADED', 'MANIFEST_PARSED', 'FRAG_LOADED', 'FRAG_BUFFERED', 'ERROR']
+                    .map(name => [name, name]));
+            handlers = {};
+            on(event, callback) { this.handlers[event] = callback; }
+            loadSource(url) {
+                assert.equal(url, 'https://media.example/fixture.m3u8?token=short-lived#t=0');
+                this.handlers.MANIFEST_LOADED();
+                this.handlers.MANIFEST_PARSED();
+            }
+            attachMedia(player) {
+                assert.equal(player.disableRemotePlayback, true);
+                if (stallAttach) return;
+                this.player = player;
+                player.readyState = 2;
+                this.handlers.MEDIA_ATTACHED();
+                this.handlers.FRAG_LOADED();
+                this.handlers.FRAG_BUFFERED();
+            }
+            destroy() { if (this.player) this.player.readyState = 0; }
+        };
+    }
     vm.runInNewContext(read('CCCLBCapture'), world);
     api = world.window.ccclbCapture;
     const run = api.start(`https://media.example/fixture.${kind}?token=short-lived#t=0`,
-        kind === 'm3u8' ? 'HLS' : 'MP4', count, budget);
+        kind === 'm3u8' ? 'HLS' : 'MP4', count, budget, bundledOnly);
     const duplicate = api.start('https://media.example/other.mp4', 'MP4', count, budget);
     assert.equal(await duplicate, false);
     run.then(() => { resolved = true; });
@@ -358,6 +392,22 @@ async function fixture(options = {}) {
         assert.ok(Math.abs(report.frames.at(-1).time - 3528) < 1);
         assert.ok(canvasDraws.every(([, , w, h, , , dw, dh]) => Math.abs(w / h - dw / dh) < 0.001));
     }
+    for (const options of [
+        { kind: 'm3u8', native: false, mms: true, hls: true },
+        { kind: 'm3u8', native: false, mms: true, hls: true, origin: 'https://media.example', stallAttach: true }
+    ]) {
+        const { messages } = await fixture(options);
+        assert.equal(messages.filter(message => message.phase === 'hlsFallback').length, 1);
+        assert.equal(messages.at(-1).phase, 'hlsNeedsDocument');
+        assert.ok(!messages.some(message => message.phase === 'capture'));
+    }
+    const bundled = await fixture({
+        kind: 'm3u8', mms: true, hls: true, origin: 'http://127.0.0.1:49152', bundledOnly: true, mediaError: 4
+    });
+    assert.equal(bundled.messages.at(-1).phase, 'result');
+    assert.ok(bundled.messages.at(-1).report.frames.every(frame => frame.status === 'valid'));
+    assert.ok(bundled.messages.some(message => message.point === 'segmentBuffered'));
+    assert.ok(!bundled.messages.some(message => message.phase === 'hlsNeedsDocument'));
     const partial = await fixture({
         recoverAt: 5, picture: i => ['valid', 'black', 'duplicate', 'unconfirmed', 'missing', 'valid', 'throw'][i] || 'valid'
     });

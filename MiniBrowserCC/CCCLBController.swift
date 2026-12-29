@@ -166,8 +166,10 @@ final class CCCLBController: ObservableObject {
             initializationTiming = nil
         case .hlsFallback:
             Diagnostics.shared.quantity(.ccclbHLSFallback, 1, in: totalTiming)
-        case .hlsEvidence:
-            break
+        case .hlsEvidence(let evidence):
+            if case .milestone(.loopbackDocument) = evidence {
+                Diagnostics.shared.quantity(.ccclbBackend, 2, in: totalTiming)
+            }
         case .runtime(let evidence):
             record(evidence)
         case .capture:

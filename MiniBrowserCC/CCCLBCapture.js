@@ -11,6 +11,7 @@
     let sleepTimer, rejectSleep, cancelFrame, grid;
     let protectedMedia = false;
     let hls, hlsFailure, useHLS = false, metadataSeen = false;
+    let hlsAttached = false, hlsManifestParsed = false;
     let stage = 'request', stageStart = now(), verifiedFrame = false;
     const elapsed = {};
     function addElapsed() {
@@ -89,6 +90,8 @@
             xhrSetup: xhr => { xhr.withCredentials = false; }
         });
         hls = engine;
+        hlsAttached = hlsManifestParsed = false;
+        let recoveries = 0;
         const reported = new Set();
         const point = value => {
             if (!reported.has(value)) {
@@ -98,6 +101,7 @@
         };
         engine.on(Hls.Events.MEDIA_ATTACHED, () => {
             if (hls !== engine || state.stop) return;
+            hlsAttached = true;
             point('attached');
             // A play request made during attachment can reject before
             // WebKit has opened its MediaSource. Start the attached player.
@@ -108,7 +112,11 @@
         for (const [event, value] of [[Hls.Events.MANIFEST_LOADED, 'manifestLoaded'],
             [Hls.Events.MANIFEST_PARSED, 'manifestParsed'], [Hls.Events.FRAG_LOADED, 'segmentLoaded'],
             [Hls.Events.FRAG_BUFFERED, 'segmentBuffered']]) {
-            engine.on(event, () => { if (hls === engine) point(value); });
+            engine.on(event, () => {
+                if (hls !== engine) return;
+                if (value === 'manifestParsed') hlsManifestParsed = true;
+                point(value);
+            });
         }
         engine.on(Hls.Events.ERROR, (_, data) => {
             if (hls !== engine || hlsFailure) return;
@@ -124,7 +132,21 @@
                 reported.add(key);
                 emit('hlsFailure', { stage: phase, status: Number.isInteger(status) ? status : 0, fatal: !!data.fatal });
             }
-            if (data.fatal) hlsFailure = codec ? 'unsupportedMedia' :
+            if (!data.fatal) return;
+            // Scriptable bounds recovery to non-manifest network or media failures.
+            if (!codec && recoveries < 2) {
+                if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !/^manifest/i.test(detail)) {
+                    recoveries++;
+                    engine.startLoad();
+                    return;
+                }
+                if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hlsAttached) {
+                    recoveries++;
+                    engine.recoverMediaError();
+                    return;
+                }
+            }
+            hlsFailure = codec ? 'unsupportedMedia' :
                 data.type === Hls.ErrorTypes.MEDIA_ERROR ? 'mediaDecode' : 'mediaLoad';
         });
         engine.loadSource(url);
@@ -406,7 +428,7 @@
     }
 
     let started = false;
-    async function start(url, kind, count, budgetMs) {
+    async function start(url, kind, count, budgetMs, bundledOnly = false) {
         if (started || state.stop) return false;
         started = true;
         const began = now();
@@ -414,22 +436,43 @@
         let loading = true;
         const Hls = window.Hls;
         const supportedHLS = kind === 'HLS' && Hls?.isSupported?.() === true;
+        const mms = typeof window.ManagedMediaSource === 'function';
         if (kind === 'HLS') emit('hlsCapability', { bundled: !!Hls, supported: supportedHLS,
-            mse: typeof window.MediaSource === 'function', mms: typeof window.ManagedMediaSource === 'function' });
+            mse: typeof window.MediaSource === 'function', mms });
         try {
-            const loadEnd = Math.min(deadline, began + 15_000);
-            try {
-                await openPlayer(url, kind, loadEnd);
-            } catch (exception) {
-                if (state.stop || protectedMedia || video.mediaKeys || metadataSeen || now() >= deadline ||
-                    kind !== 'HLS' || !['mediaLoad', 'unsupportedMedia', 'deadline'].includes(exception.message) ||
-                    !supportedHLS) throw exception;
-                runtime();
-                emit('hlsFallback');
+            const loadEnd = () => Math.min(deadline, now() + 15_000);
+            if (bundledOnly) {
+                if (!supportedHLS) fail('unsupportedMedia');
                 useHLS = true;
-                // A different player needs a load window of its own. Keep
-                // Scriptable's 15 s per attempt and the existing job deadline.
-                await openPlayer(url, kind, Math.min(deadline, now() + 15_000));
+                await openPlayer(url, kind, loadEnd());
+            } else {
+                try {
+                    await openPlayer(url, kind, loadEnd());
+                } catch (exception) {
+                    if (state.stop || protectedMedia || video.mediaKeys || metadataSeen || now() >= deadline ||
+                        !['mediaLoad', 'unsupportedMedia', 'deadline'].includes(exception.message) ||
+                        !supportedHLS) throw exception;
+                    runtime();
+                    emit('hlsFallback');
+                    if (mms && window.origin === 'null') {
+                        emit('hlsNeedsDocument');
+                        return false;
+                    }
+                    useHLS = true;
+                    try {
+                        await openPlayer(url, kind, loadEnd());
+                    } catch (fallbackError) {
+                        // Keep the verified site context when it works. Try an
+                        // actual HTTP document only if MMS stalled on attachment.
+                        if (state.stop || protectedMedia || video.mediaKeys || metadataSeen ||
+                            !mms || hlsAttached || !hlsManifestParsed ||
+                            fallbackError.message !== 'deadline' || now() >= deadline - 2_000)
+                            throw fallbackError;
+                        runtime();
+                        emit('hlsNeedsDocument');
+                        return false;
+                    }
+                }
             }
             const duration = video.duration;
             const loaded = now();

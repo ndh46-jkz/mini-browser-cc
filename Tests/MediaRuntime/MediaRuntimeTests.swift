@@ -193,11 +193,16 @@ final class MediaRuntimeTests: XCTestCase {
             let run = try await capture(path: path, kind: kind)
             XCTAssertTrue(run.initialized && run.sample?.verifiedFrame == true)
             XCTAssertTrue(run.result, "Expected a validated contact sheet")
+            XCTAssertFalse(run.hlsFallback, "Native media must retain its existing path")
         }
         let alternate = try await capture(path: "/fallback.m3u8?case=\(UUID().uuidString)", kind: "HLS")
         let evidence = alternate.detail
         print("CCCLB bundled HLS fixture: \(evidence)")
         XCTAssertTrue(alternate.hlsFallback, evidence)
+        if alternate.sawMMS {
+            XCTAssertTrue(alternate.milestones.contains(.loopbackDocument), evidence)
+        }
+        XCTAssertTrue(alternate.milestones.contains(.attached), evidence)
         XCTAssertTrue(alternate.milestones.contains(.manifestParsed), evidence)
         XCTAssertTrue(alternate.milestones.contains(.segmentBuffered), evidence)
         XCTAssertEqual(alternate.captureSample?.metadata, true, evidence)
@@ -360,6 +365,7 @@ final class MediaRuntimeTests: XCTestCase {
     private struct CaptureRun {
         var initialized = false
         var hlsFallback = false
+        var sawMMS = false
         var sample: CCCLBRuntimeEvidence?
         var captureSample: CCCLBRuntimeEvidence?
         var milestones: [CCCLBHLSEvidence.Milestone] = []
@@ -390,6 +396,7 @@ final class MediaRuntimeTests: XCTestCase {
             let line: String
             switch evidence {
             case .capability(let bundled, let supported, let mse, let mms):
+                sawMMS = sawMMS || mms
                 line = "bundled=\(bundled), isSupported=\(supported), MSE=\(mse), MMS=\(mms)"
             case .milestone(let point):
                 if !milestones.contains(point) { milestones.append(point) }

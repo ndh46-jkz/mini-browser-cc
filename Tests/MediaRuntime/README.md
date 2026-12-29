@@ -21,7 +21,7 @@ The denied HLS route serves a valid manifest without CORS. The HLS fallback fixt
 
 Retain the `CCCLB bundled HLS fixture` line and any `Direct media discovery` or `worker terminal state` failure from the hosted test log. The HLS line reports support and MSE/MMS availability, load milestones, bounded errors, player state, frame counts and the terminal result. Direct media failures report which identity fields still match through projection recovery. These records exclude media URLs.
 
-The shipped library is the unmodified `hls.js@1.7.5` light UMD bundle (`dist/hls.light.min.js` from npm, SHA-256 `f7e2119b620b9e46b765e9fb85c4ef8a6295b07cf29b87907425103d76518a7f`). Its upstream license is bundled beside it. MiniCC injects it only into the isolated capture worker for HLS jobs.
+The shipped library is the unmodified `hls.js@1.7.5` light UMD bundle (`dist/hls.light.min.js` from npm, SHA-256 `f7e2119b620b9e46b765e9fb85c4ef8a6295b07cf29b87907425103d76518a7f`). Its upstream license is bundled beside it. MiniCC injects it only into the isolated capture worker for HLS jobs. Native MP4 and HLS retain their existing player. When bundled HLS needs Managed Media Source after an opaque native document fails, the worker navigates once to static app HTML on a temporary loopback port. The server closes after bootstrap. WebKit still requests the original manifest and segments under CORS. The hosted fallback checks the `loopbackDocument` milestone when MMS is present, then requires attachment, buffering, a decoded frame and a validated JPEG. Device TRACE records `ccclbBackend=2` after verifying the loopback document origin.
 
 ## Run the Apple integration tests
 

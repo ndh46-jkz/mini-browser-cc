@@ -206,7 +206,7 @@ struct CCCLBRuntimeEvidence: Decodable {
 
 enum CCCLBHLSEvidence {
     enum Milestone: String {
-        case attached, manifestLoaded, manifestParsed, segmentLoaded, segmentBuffered, playbackRejected
+        case loopbackDocument, attached, manifestLoaded, manifestParsed, segmentLoaded, segmentBuffered, playbackRejected
     }
 
     enum Stage: String {
