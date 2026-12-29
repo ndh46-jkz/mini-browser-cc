@@ -22,10 +22,8 @@ struct CCCLBLifecycleRegression {
         precondition(CCCLBPlaybackContext.sameOriginBase(page: page, media: matching, kind: "HLS") == origin)
         precondition(CCCLBPlaybackContext.sameOriginBase(page: page, media: "https://cdn.example/fixture.m3u8", kind: "HLS") == nil)
         precondition(CCCLBPlaybackContext.sameOriginBase(page: page, media: matching, kind: "other") == nil)
-        for domain in ["WebKitErrorDomain", "WebKitMediaError", "WebKitPluginError"] {
-            precondition(MediaNavigationOutcome.isMediaHandoff(NSError(domain: domain, code: 204)))
-            precondition(!MediaNavigationOutcome.isMediaHandoff(NSError(domain: domain, code: 102)))
-        }
+        precondition(MediaNavigationOutcome.isMediaHandoff(NSError(domain: "WebKitErrorDomain", code: 204)))
+        precondition(!MediaNavigationOutcome.isMediaHandoff(NSError(domain: "WebKitErrorDomain", code: 102)))
         precondition(!MediaNavigationOutcome.isMediaHandoff(NSError(domain: NSURLErrorDomain, code: 204)))
         for status in [200, 206, 204, 403] {
             let response = HTTPURLResponse(url: URL(string: matching)!, statusCode: status, httpVersion: nil,

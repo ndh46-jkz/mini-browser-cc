@@ -169,10 +169,10 @@ enum CCCLBPlaybackContext {
 }
 
 enum MediaNavigationOutcome {
-    // WebKit APIError::Plugin::PlugInWillHandleLoad (204). Cocoa builds
-    // have used the legacy WebKit domain and the dedicated media domain.
+    // Cocoa exposes APIError::Plugin::PlugInWillHandleLoad (204) in
+    // WebKitErrorDomain. This is unrelated to the HTTP 204 response status.
     static func isMediaHandoff(_ error: NSError) -> Bool {
-        error.code == 204 && ["WebKitErrorDomain", "WebKitMediaError", "WebKitPluginError"].contains(error.domain)
+        error.domain == "WebKitErrorDomain" && error.code == 204
     }
 
     static func responseIsMedia(_ response: HTTPURLResponse) -> Bool {
