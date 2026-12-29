@@ -426,9 +426,9 @@ final class WebViewPool: ObservableObject {
         return coordinators[tabID]?.watchToolSource(in: view)
     }
 
-    func readableToolDocument(for tabID: UUID, in view: WKWebView) -> (epoch: UUID, location: UUID)? {
+    func toolDocument(for tabID: UUID, in view: WKWebView) -> (epoch: UUID, location: UUID, ready: Bool)? {
         guard entries[tabID] === view else { return nil }
-        return coordinators[tabID]?.readableToolDocument(in: view)
+        return coordinators[tabID]?.toolDocument(in: view)
     }
 
     func navigationEpoch(for tabID: UUID) -> UUID? { coordinators[tabID]?.pageEpoch.value }

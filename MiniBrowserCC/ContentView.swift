@@ -588,7 +588,7 @@ struct ContentView: View {
         .sheet(isPresented: $showMediaSheet, onDismiss: { webController.endMediaDiscovery() }) {
             MediaListSheet(
                 urls: webController.detectedMediaURLs,
-                isSearching: webController.isDiscoveringMedia,
+                status: webController.mediaStatus,
                 onRefresh: { scanGetVideo(detailed: true) },
                 onCopy: { msg in showQuickNotice(msg) },
                 onBlockPattern: blockMediaPatternFromList,
@@ -899,18 +899,16 @@ struct ContentView: View {
         let view = webPool.mountedWebView(for: tab.id)
         let presentedView = view.flatMap { webController.presents($0, tabID: tab.id) ? $0 : nil }
         let liveURL = presentedView?.url
-        var documentIdentity: (epoch: UUID, location: UUID)?
-        if let view = presentedView, (webController.lastHTTPStatus ?? 200) < 400,
-           let scheme = liveURL?.scheme?.lowercased(), scheme == "http" || scheme == "https" {
-            documentIdentity = webPool.readableToolDocument(for: tab.id, in: view)
-        }
-        let location = liveURL?.absoluteString
+        let http = ["http", "https"].contains(liveURL?.scheme?.lowercased() ?? "")
+        let document = http ? presentedView.flatMap { webPool.toolDocument(for: tab.id, in: $0) } : nil
+        let readiness: PersonalToolsWorkspace.Readiness = (webController.lastHTTPStatus ?? 200) >= 400
+            ? .httpFailure : document?.ready == true ? .ready : .navigation
         return store.personalToolsSource(tabID: tab.id,
-                                         livePageURL: location == "about:blank" ? nil : location,
-                                         documentEpoch: documentIdentity?.epoch,
-                                         webLocationRevision: documentIdentity?.location,
+                                         livePageURL: http ? liveURL?.absoluteString : nil,
+                                         documentEpoch: document?.epoch, webLocationRevision: document?.location,
                                          selectionRevision: webController.selectionEpoch,
-                                         directMediaType: presentedView.flatMap { webPool.directMediaType(for: tab.id, in: $0) })
+                                         directMediaType: presentedView.flatMap { webPool.directMediaType(for: tab.id, in: $0) },
+                                         webReadiness: readiness)
     }
 
     private func openSettings() {

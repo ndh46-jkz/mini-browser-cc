@@ -3,7 +3,7 @@ import SwiftUI
 
 struct MediaListSheet: View {
     let urls: [String]
-    let isSearching: Bool
+    let status: GetVideoStatus
     var onRefresh: () -> Void
     var onCopy: (String) -> Void
     var onBlockPattern: (String) -> Void
@@ -17,13 +17,13 @@ struct MediaListSheet: View {
     var body: some View {
         NavigationView {
             List {
-                if isSearching {
+                if status == .searching {
                     ProgressView("Đang dò video…")
-                } else if urls.isEmpty {
-                    Text("Chưa bắt được URL stream nào trên trang hiện tại.")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                } else {
+                }
+                if let message = status.message {
+                    Text(message).font(.footnote).foregroundColor(.secondary)
+                }
+                if !urls.isEmpty {
                     ForEach(Array(urls.enumerated()), id: \.offset) { _, urlString in
                         HStack(alignment: .top, spacing: 10) {
                             VStack(alignment: .leading, spacing: 4) {
@@ -66,7 +66,7 @@ struct MediaListSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("Media (\(urls.count))")
+            .navigationTitle(urls.isEmpty ? "Get Video" : "Media (\(urls.count))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarLeading) {
@@ -86,7 +86,7 @@ struct MediaListSheet: View {
                 }
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     Button(action: onRefresh) { Image(systemName: "arrow.clockwise") }
-                        .accessibilityLabel("Dò lại video").disabled(isSearching)
+                        .accessibilityLabel("Dò lại video").disabled(status == .searching)
                     Button("Đóng") { dismiss() }
                 }
             }

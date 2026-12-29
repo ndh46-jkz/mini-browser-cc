@@ -10,6 +10,26 @@
     let video = document.getElementById('v');
     let sleepTimer, rejectSleep, cancelFrame, grid;
     let protectedMedia = false;
+    let stage = 'request', stageStart = now(), verifiedFrame = false;
+    const elapsed = {};
+    function addElapsed() {
+        elapsed[stage] = Math.min(240_000, (elapsed[stage] ?? 0) + Math.round(now() - stageStart));
+        stageStart = now();
+    }
+    function enter(next) {
+        if (stage === next) return;
+        addElapsed();
+        stage = next;
+    }
+    function runtime() {
+        addElapsed();
+        emit('runtime', { sample: {
+            stage, elapsed, verifiedFrame,
+            readyState: video.readyState, networkState: video.networkState, mediaError: video.error?.code ?? 0,
+            metadata: video.readyState >= 1, seekable: video.seekable.length > 0,
+            decoded: video.readyState >= 2 && video.videoWidth > 0
+        } });
+    }
     const sleep = ms => new Promise((resolve, reject) => {
         rejectSleep = reject;
         sleepTimer = setTimeout(() => {
@@ -50,6 +70,7 @@
     }
 
     async function openPlayer(url, kind, end) {
+        enter('request');
         const next = video.cloneNode(false);
         next.removeAttribute('src');
         releaseVideo();
@@ -73,6 +94,7 @@
         video.play().catch(() => {});
         try {
             while (true) {
+                if (video.readyState >= 1) enter('metadata');
                 const hasVideo = video.readyState >= 2 && video.videoWidth > 0;
                 const seekable = Number.isFinite(video.duration) && video.duration > 0 && video.seekable.length > 0;
                 if (now() >= end && hasVideo && !seekable && !video.error && !protectedMedia && !state.stop)
@@ -108,6 +130,7 @@
     }
 
     async function drawFresh(ctx, canvas, target, end, prior) {
+        enter('decode');
         const player = video;
         let rendered = null, frameID, active = true, error;
         const draw = () => ctx.drawImage(player, 0, 0, canvas.width, canvas.height);
@@ -118,6 +141,7 @@
                 if (meta.mediaTime >= target - 0.5 && meta.mediaTime <= target + 2.5) {
                     draw();
                     rendered = meta.mediaTime;
+                    verifiedFrame = true;
                 } else {
                     frameID = player.requestVideoFrameCallback(drawFrame);
                 }
@@ -189,6 +213,7 @@
     }
 
     async function capture(target, end, duration, recovered) {
+        enter('seek');
         let seek = target, nudged = false, jumps = 0;
         if (Math.abs(video.currentTime - seek) > 0.01) video.currentTime = seek;
         await sleep(100);
@@ -225,6 +250,7 @@
             const ctx = canvas.getContext('2d', { willReadFrequently: true });
             const previous = state.shots.slice().reverse().find(shot => shot?.sig);
             const shown = await drawFresh(ctx, canvas, seek, end, previous?.sig);
+            enter('canvas');
             const box = bounds(ctx, canvas.width, canvas.height);
             const time = Math.min(duration, Math.max(0, shown.time));
             if (!box) return { time, status: 'black' };
@@ -311,14 +337,15 @@
         started = true;
         const began = now();
         const deadline = began + Math.min(240_000, budgetMs) - 2000;
-        let stage = 'loading';
+        let loading = true;
         try {
             await openPlayer(url, kind, Math.min(deadline, began + 15_000));
             const duration = video.duration;
             const loaded = now();
             let recoveries = 0, failures = 0, playerReloaded = false;
+            let lastFrameFailure;
             const recovered = () => { recoveries++; };
-            stage = 'capture';
+            loading = false;
             emit('capture');
             const times = Array.from({ length: count }, (_, i) => (5 + 93 * i / (count - 1)) / 100 * duration);
             for (const [i, target] of times.entries()) {
@@ -342,6 +369,10 @@
                     failures = 0;
                 } catch (exception) {
                     if (state.stop || exception.name === 'SecurityError' || playerFailures.has(exception.message)) throw exception;
+                    if (exception.message === 'deadline') {
+                        lastFrameFailure = stage === 'seek' ? 'seekFailed' :
+                            stage === 'decode' ? 'frameUnavailable' : undefined;
+                    }
                     state.shots[i] = { time: target, status: 'missing' };
                     failures++;
                 }
@@ -353,8 +384,11 @@
                 const shot = state.shots[i] ??= { time, status: 'missing' };
                 return { time: shot.time, status: shot.status };
             });
-            if (!frames.some(frame => frame.status === 'valid')) fail(now() >= deadline ? 'deadline' : 'noFrames');
-            stage = 'compose';
+            if (!frames.some(frame => frame.status === 'valid')) {
+                const reason = frames.every(frame => frame.status === 'missing') ? lastFrameFailure : undefined;
+                fail(now() >= deadline ? 'deadline' : reason ?? 'noFrames');
+            }
+            enter('compose');
             emit('finalize');
             if (state.stop) return false;
             releaseVideo();
@@ -362,14 +396,17 @@
             clearCanvas(grid);
             grid = null;
             state.shots = [];
+            runtime();
             emit('result', { jpeg, report: { duration, frames, loadMs: Math.round(loaded - began),
                 captureMs: Math.round(captured - loaded), composeMs: Math.round(now() - captured), recoveries } });
         } catch (exception) {
+            if (exception.name === 'SecurityError') enter('canvas');
             const code = exception.name === 'SecurityError' ? 'canvasAccess' :
                 playerFailures.has(exception.message) ? exception.message :
-                exception.message === 'deadline' ? (stage === 'loading' ? 'loadTimeout' : 'timeout') :
-                exception.message === 'noFrames' ? 'noFrames' :
+                exception.message === 'deadline' ? (loading ? (stage === 'request' ? 'requestTimeout' : 'metadataTimeout') : 'timeout') :
+                ['noFrames', 'seekFailed', 'frameUnavailable'].includes(exception.message) ? exception.message :
                 stage === 'compose' ? 'invalidResult' : 'worker';
+            if (!state.stop) runtime();
             emit('failure', { code });
         } finally {
             cancel();

@@ -99,7 +99,7 @@ jobs:
 
       - name: Test Personal Tools workspace
         run: |
-          swiftc -O MiniBrowserCC/Diagnostics.swift MiniBrowserCC/Models.swift MiniBrowserCC/VaultStorage.swift MiniBrowserCC/DataBackup.swift MiniBrowserCC/CCCLBImage.swift MiniBrowserCC/PersonalToolsWorkspace.swift Tests/PersonalToolsRegression.swift -o "$RUNNER_TEMP/personal-tools-tests"
+          swiftc -O MiniBrowserCC/Diagnostics.swift MiniBrowserCC/Models.swift MiniBrowserCC/VaultStorage.swift MiniBrowserCC/DataBackup.swift MiniBrowserCC/CCCLBImage.swift MiniBrowserCC/PersonalToolsWorkspace.swift MiniBrowserCC/MediaDiscovery.swift Tests/PersonalToolsRegression.swift -o "$RUNNER_TEMP/personal-tools-tests"
           "$RUNNER_TEMP/personal-tools-tests"
           node Tests/PersonalToolsRoutingRegression.js
 

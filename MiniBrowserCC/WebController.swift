@@ -77,7 +77,9 @@ final class WebController: ObservableObject {
     private func clearPresentation() {
         navigation.invalidate()
         cancelStallTimer()
+        let sourceChanged = mediaRequestID != nil
         endMediaDiscovery()
+        if sourceChanged { mediaStatus = .stale }
         if detectedMediaCount != 0 { detectedMediaCount = 0 }
         if lastHTTPStatus != nil { lastHTTPStatus = nil }
         if lastErrorText != nil { lastErrorText = nil }
@@ -92,7 +94,8 @@ final class WebController: ObservableObject {
     @Published private(set) var canGoBack = false
     @Published private(set) var detectedMediaCount = 0
     @Published private(set) var detectedMediaURLs: [String] = []
-    @Published private(set) var isDiscoveringMedia = false
+    @Published private(set) var mediaStatus = GetVideoStatus.idle
+    private var mediaResults = GetVideoResults()
     private weak var mediaRequestView: WKWebView?
     private var mediaRequestID: UUID?
     private var mediaLocationWatch: NSKeyValueObservation?
@@ -254,59 +257,127 @@ final class WebController: ObservableObject {
         }
         mediaRequestID = nil
         mediaRequestView = nil
-        if isDiscoveringMedia { isDiscoveringMedia = false }
+        mediaResults = GetVideoResults()
+        if mediaStatus != .idle { mediaStatus = .idle }
         if !detectedMediaURLs.isEmpty { detectedMediaURLs = [] }
     }
 
     func scanMedia(directType: String? = nil, blockedPatterns: [String] = [], detailed: Bool = false) {
         guard let webView, let tabID = activeTabID, presents(webView, tabID: tabID),
-              let url = webView.url.map({ ExactResourceURL($0.absoluteString) }) else { return }
+              let url = webView.url.map({ ExactResourceURL($0.absoluteString) }) else {
+            if detailed { endMediaDiscovery(); mediaStatus = .stale }
+            return
+        }
         let epoch = selection.value
         let page = navigation.value
-        let request = UUID()
-        if detailed {
-            endMediaDiscovery()
-            mediaRequestID = request
-            mediaRequestView = webView
-            mediaLocationWatch = webView.observe(\.url, options: [.old, .new]) { [weak self] _, change in
-                guard let self, self.mediaRequestID == request else { return }
-                let previous = (change.oldValue ?? nil)?.absoluteString ?? ""
-                let current = (change.newValue ?? nil)?.absoluteString ?? ""
-                if !previous.utf8.elementsEqual(current.utf8) { self.endMediaDiscovery() }
-            }
-            isDiscoveringMedia = true
-            let cutoff = DispatchWorkItem { [weak self] in
-                guard self?.mediaRequestID == request else { return }
-                self?.endMediaDiscovery()
-            }
-            mediaDeadline = cutoff
-            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(5), execute: cutoff)
-        }
         let timing = Diagnostics.shared.begin()
-        MediaDiscovery.read(in: webView, mode: detailed ? "links" : "summary", directType: directType,
-                            token: request.uuidString, blockedPatterns: blockedPatterns) { [weak self, weak webView] result in
-            defer {
-                Diagnostics.shared.end(.mediaScan, timing)
-                if detailed, let self, self.mediaRequestID == request {
-                    self.mediaDeadline?.cancel()
-                    self.mediaDeadline = nil
-                    self.isDiscoveringMedia = false
+        let isCurrent = { [weak self, weak webView] in
+            guard let self, let webView else { return false }
+            return self.selection.value == epoch && self.navigation.value == page &&
+                self.presents(webView, tabID: tabID) &&
+                webView.url.map({ ExactResourceURL($0.absoluteString) }) == url
+        }
+        if !detailed {
+            webView.evaluateJavaScript(MediaDiscovery.lightweightDOM) { [weak self] result, error in
+                DispatchQueue.main.async {
+                    defer { Diagnostics.shared.end(.mediaScan, timing) }
+                    guard let self, self.mediaRequestID == nil, isCurrent(),
+                          error == nil, let links = result as? [String], links.count <= 64 else { return }
+                    let count = GetVideoResults(dom: links, expanded: []).filtered(using: blockedPatterns).urls.count
+                    if self.detectedMediaCount != count { self.detectedMediaCount = count }
                 }
             }
-            guard let self, let webView, self.selection.value == epoch,
-                  self.navigation.value == page, self.presents(webView, tabID: tabID),
-                  webView.url.map({ ExactResourceURL($0.absoluteString) }) == url,
-                  case .success(let value) = result, let response = value as? [String: Any],
-                  let href = response["href"] as? String, ExactResourceURL(href) == url else { return }
-            if detailed {
-                guard self.mediaRequestID == request, let urls = response["urls"] as? [String], urls.count <= 16 else { return }
-                let filtered = urls.filter { MediaDiscovery.httpURL($0) != nil }
-                self.detectedMediaURLs = filtered
-                self.detectedMediaCount = filtered.count
-            } else if self.mediaRequestID == nil, let count = response["count"] as? Int, (0...16).contains(count),
-                      self.detectedMediaCount != count {
-                self.detectedMediaCount = count
+            return
+        }
+
+        endMediaDiscovery()
+        let request = UUID()
+        mediaRequestID = request
+        mediaRequestView = webView
+        mediaStatus = .searching
+        mediaLocationWatch = webView.observe(\.url, options: [.old, .new]) { [weak self] _, change in
+            guard let self, self.mediaRequestID == request else { return }
+            let previous = (change.oldValue ?? nil)?.absoluteString ?? ""
+            let current = (change.newValue ?? nil)?.absoluteString ?? ""
+            if !previous.utf8.elementsEqual(current.utf8) { self.invalidateMediaScan() }
+        }
+        let cutoff = DispatchWorkItem { [weak self] in
+            guard let self, self.mediaRequestID == request, self.mediaStatus == .searching else { return }
+            guard isCurrent() else { self.invalidateMediaScan(); return }
+            self.finishMediaScan(patterns: blockedPatterns, timing: timing, timedOut: true)
+        }
+        mediaDeadline = cutoff
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(5), execute: cutoff)
+
+        let receive = { [weak self] (urls: [String]?, isDOM: Bool) in
+            guard let self, self.mediaRequestID == request, self.mediaStatus == .searching else { return }
+            guard isCurrent() else { self.invalidateMediaScan(); return }
+            if isDOM {
+                self.mediaResults.dom = urls
+                if let urls { Diagnostics.shared.quantity(.mediaDOM, UInt64(urls.count)) }
+            } else {
+                self.mediaResults.expanded = urls
             }
+            self.mediaResults.completed += 1
+            if self.mediaResults.completed == 2 {
+                self.finishMediaScan(patterns: blockedPatterns, timing: timing)
+            }
+        }
+        webView.evaluateJavaScript(MediaDiscovery.lightweightDOM) { result, error in
+            DispatchQueue.main.async {
+                let links = result as? [String]
+                receive(error == nil && (links?.count ?? 65) <= 64 ? links : nil, true)
+            }
+        }
+        MediaDiscovery.read(in: webView, mode: "links", directType: directType,
+                            token: request.uuidString) { [weak self] result in
+            guard let self, self.mediaRequestID == request, self.mediaStatus == .searching else { return }
+            guard isCurrent() else { self.invalidateMediaScan(); return }
+            guard case .success(let value) = result, let response = value as? [String: Any],
+                  let href = response["href"] as? String,
+                  let urls = response["urls"] as? [String], urls.count <= 16 else {
+                receive(nil, false)
+                return
+            }
+            guard ExactResourceURL(href) == url else {
+                Diagnostics.shared.count(.getVideoStale)
+                receive(nil, false)
+                return
+            }
+            Diagnostics.shared.recordMediaCounts(response["counts"] as? [String: Int])
+            receive(urls, false)
+        }
+    }
+
+    private func invalidateMediaScan() {
+        endMediaDiscovery()
+        detectedMediaCount = 0
+        mediaStatus = .stale
+        Diagnostics.shared.count(.getVideoStale)
+    }
+
+    private func finishMediaScan(patterns: [String], timing: Diagnostics.Timing?, timedOut: Bool = false) {
+        mediaDeadline?.cancel()
+        mediaDeadline = nil
+        if timedOut, let view = mediaRequestView, let request = mediaRequestID {
+            MediaDiscovery.read(in: view, mode: "clear", token: request.uuidString) { _ in }
+        }
+        let result = mediaResults.filtered(using: patterns, timedOut: timedOut)
+        mediaResults = GetVideoResults()
+        detectedMediaURLs = result.urls
+        detectedMediaCount = result.urls.count
+        mediaStatus = result.status
+        let diagnostics = Diagnostics.shared
+        diagnostics.end(.mediaScan, timing)
+        switch result.status {
+        case .found: diagnostics.count(.getVideoSuccess)
+        case .empty: diagnostics.count(.getVideoEmpty)
+        case .filtered: diagnostics.count(.getVideoFiltered)
+        case .partial: diagnostics.count(.getVideoPartial)
+        case .partialTimeout: diagnostics.count(.getVideoTimeout)
+        case .failed: diagnostics.count(.getVideoFailed)
+        case .timedOut: diagnostics.count(.getVideoTimeout)
+        default: break
         }
     }
 

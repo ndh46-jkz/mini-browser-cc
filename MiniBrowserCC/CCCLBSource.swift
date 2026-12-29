@@ -35,6 +35,7 @@ final class CCCLBSourceReader {
         let rows: [CCCLBCandidate]?
         let url: String?
         let kind: String?
+        let counts: [String: Int]?
     }
 
     private let workspace: PersonalToolsWorkspace
@@ -43,6 +44,9 @@ final class CCCLBSourceReader {
     private let blockedPatterns: () -> [String]
     private let mountedView: (TabID) -> WKWebView?
     private weak var inspectedView: WKWebView?
+    private var inspectedSource: PersonalToolsWorkspace.Source?
+    private var readinessRetry: DispatchWorkItem?
+    private var attestedDirect = false
 
     init(workspace: PersonalToolsWorkspace, presentation: PersonalToolsPresentation,
          currentSource: @escaping () -> PersonalToolsWorkspace.Source?,
@@ -56,40 +60,88 @@ final class CCCLBSourceReader {
     }
 
     func discardDiscovery(ticket: CCCLBLifecycle.Ticket) {
-        if let view = inspectedView {
+        readinessRetry?.cancel()
+        readinessRetry = nil
+        if !attestedDirect, let view = inspectedView {
             MediaDiscovery.read(in: view, mode: "clear", token: ticket.job.uuidString) { _ in }
         }
         inspectedView = nil
+        inspectedSource = nil
+        attestedDirect = false
     }
 
     func releaseAuthority() {
         inspectedView = nil
+        inspectedSource = nil
+        attestedDirect = false
         presentation.releaseSourceWatch(for: workspace.id)
     }
 
     func discover(ticket: CCCLBLifecycle.Ticket, authority: @escaping () -> Bool,
                   completion: @escaping (Result<CCCLBSourceList, CCCLBStop>) -> Void) {
-        read(ticket: ticket, selection: -1, authority: authority) { result in
-            completion(result.flatMap { response, _ in
-                if response.status == "pending" { return .failure(.sourcePending) }
-                guard let rows = response.rows, rows.count <= 16, rows.contains(where: \.available) else {
-                    return .failure(.unsupported)
-                }
-                return .success(.init(rows: rows))
-            })
+        awaitReadiness(ticket: ticket, attempts: 5, authority: authority) { [weak self] result in
+            guard let self else { return }
+            let source: PersonalToolsWorkspace.Source
+            switch result {
+            case .failure(let reason): completion(.failure(reason)); return
+            case .success(let found): source = found
+            }
+            // Native media documents can be presented without an inspectable
+            // page DOM. The committed response itself is evidence for this URL.
+            if let kind = self.directKind(source), let view = self.mountedView(source.tabID) {
+                self.inspectedView = view
+                self.inspectedSource = source
+                self.attestedDirect = true
+                Diagnostics.shared.recordMediaCounts(["direct": 1])
+                Diagnostics.shared.count(.ccclbDiscoverySuccess)
+                let row = CCCLBCandidate(index: 0, kind: kind, duration: 0, width: 0, height: 0, evidence: "direct")
+                completion(.success(.init(rows: [row])))
+                return
+            }
+            self.read(ticket: ticket, source: source, selection: -1, authority: authority) { result in
+                completion(result.flatMap { response, _ in
+                    Diagnostics.shared.recordMediaCounts(response.counts)
+                    if response.status == "pending" {
+                        Diagnostics.shared.count(.ccclbDiscoveryPending)
+                        return .failure(.sourcePending)
+                    }
+                    guard let rows = response.rows, rows.count <= 16, rows.contains(where: \.available) else {
+                        Diagnostics.shared.count(.ccclbDiscoveryEmpty)
+                        return .failure(.unsupported)
+                    }
+                    Diagnostics.shared.count(.ccclbDiscoverySuccess)
+                    return .success(.init(rows: rows))
+                })
+            }
         }
     }
 
     func confirm(ticket: CCCLBLifecycle.Ticket, candidate: CCCLBCandidate, preset: CCCLBPreset,
                  authority: @escaping () -> Bool,
                  completion: @escaping (Result<CCCLBInput, CCCLBStop>) -> Void) {
-        read(ticket: ticket, selection: candidate.index, authority: authority) { result in
+        guard let inspectedSource else { completion(.failure(.staleSource)); return }
+        if attestedDirect {
+            guard authority() else { return }
+            guard ticket.workspace == workspace.id, presentation.workspace?.id == workspace.id,
+                  let current = currentSource(), inspectedSource.matches(current),
+                  let view = mountedView(current.tabID), inspectedView === view,
+                  candidate.index == 0, directKind(current) == candidate.kind else {
+                Diagnostics.shared.count(.ccclbSourceStale)
+                completion(.failure(.staleSource))
+                return
+            }
+            completion(.success(.init(ticket: ticket, sourcePage: current.pageURL, sourceTab: current.tabID,
+                                      preset: preset, mediaURL: current.pageURL.rawValue, kind: candidate.kind,
+                                      allowsSavingPage: false)))
+            return
+        }
+        read(ticket: ticket, source: inspectedSource, selection: candidate.index, authority: authority) { result in
             completion(result.flatMap { response, source in
                 guard let raw = response.url, MediaDiscovery.httpURL(raw) != nil,
                       let kind = response.kind, kind == candidate.kind else { return .failure(.staleSource) }
                 // A directly opened locator can carry an opaque signature in
                 // its path. Only a distinct source page is durable provenance.
-                let isMediaPage = source.document?.directMediaType != nil || candidate.evidence == "direct" ||
+                let isMediaPage = source.directMediaType != nil || candidate.evidence == "direct" ||
                     ExactResourceURL(raw) == source.pageURL
                 return .success(.init(ticket: ticket, sourcePage: source.pageURL, sourceTab: source.tabID,
                                       preset: preset, mediaURL: raw, kind: kind,
@@ -98,46 +150,99 @@ final class CCCLBSourceReader {
         }
     }
 
-    private func read(ticket: CCCLBLifecycle.Ticket, selection: Int, authority: @escaping () -> Bool,
+    private func directKind(_ source: PersonalToolsWorkspace.Source) -> String? {
+        let raw = source.pageURL.rawValue
+        let lower = raw.lowercased()
+        guard let mime = source.directMediaType, MediaDiscovery.httpURL(raw) != nil,
+              !blockedPatterns().contains(where: { !$0.isEmpty && lower.contains($0.lowercased()) }) else { return nil }
+        return mime == "video/mp4" ? "MP4" : "HLS"
+    }
+
+    private func awaitReadiness(ticket: CCCLBLifecycle.Ticket, attempts: Int, authority: @escaping () -> Bool,
+                                completion: @escaping (Result<PersonalToolsWorkspace.Source, CCCLBStop>) -> Void) {
+        guard authority() else { return }
+        guard ticket.workspace == workspace.id, presentation.workspace?.id == workspace.id else {
+            Diagnostics.shared.count(.ccclbSourceStale)
+            completion(.failure(.staleSource))
+            return
+        }
+        switch workspace.resolve(against: currentSource()) {
+        case .ready(let source):
+            readinessRetry = nil
+            Diagnostics.shared.quantity(.ccclbReadiness, PersonalToolsWorkspace.Readiness.ready.rawValue)
+            completion(.success(source))
+        case .stale:
+            Diagnostics.shared.count(.ccclbSourceStale)
+            completion(.failure(.staleSource))
+        case .pending(let reason):
+            guard attempts > 0, reason == .navigation || reason == .projection else {
+                readinessRetry = nil
+                Diagnostics.shared.quantity(.ccclbReadiness, reason.rawValue)
+                switch reason {
+                case .httpFailure: completion(.failure(.sourceHTTPFailure))
+                case .unmounted: completion(.failure(.sourceUnanchored))
+                default: completion(.failure(.sourcePending))
+                }
+                return
+            }
+            let retry = DispatchWorkItem { [weak self] in
+                self?.awaitReadiness(ticket: ticket, attempts: attempts - 1, authority: authority, completion: completion)
+            }
+            readinessRetry = retry
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: retry)
+        }
+    }
+
+    private func read(ticket: CCCLBLifecycle.Ticket, source: PersonalToolsWorkspace.Source, selection: Int,
+                      authority: @escaping () -> Bool,
                       completion: @escaping (Result<(Response, PersonalToolsWorkspace.Source), CCCLBStop>) -> Void) {
-        guard ticket.workspace == workspace.id, presentation.workspace?.id == workspace.id, authority() else {
-            completion(.failure(.staleSource))
-            return
-        }
-        let current = currentSource()
-        if selection == -1, let original = workspace.source, original.document == nil,
-           current?.tabID == original.tabID, current?.pageURL == original.pageURL {
-            completion(.failure(.sourcePending))
-            return
-        }
-        guard let source = presentation.validatedSource(for: workspace.id, against: current),
+        guard authority() else { return }
+        guard presentation.workspace?.id == workspace.id,
+              let current = currentSource(), source.matches(current),
               let view = mountedView(source.tabID), selection == -1 || inspectedView === view else {
+            Diagnostics.shared.count(.ccclbSourceStale)
             completion(.failure(.staleSource))
             return
         }
-        if selection == -1 { inspectedView = view }
+        if selection == -1 {
+            inspectedView = view
+            inspectedSource = source
+        }
         MediaDiscovery.read(in: view, mode: selection == -1 ? "capture" : "confirm",
-                            directType: source.document?.directMediaType,
+                            directType: source.directMediaType,
                             token: ticket.job.uuidString, selection: selection, blockedPatterns: blockedPatterns()) { [weak self, weak view] result in
             guard let self, authority() else { return }
             guard let view, self.mountedView(source.tabID) === view,
-                  self.presentation.validatedSource(for: self.workspace.id, against: self.currentSource()) == source else {
+                  self.presentation.workspace?.id == self.workspace.id,
+                  let current = self.currentSource(), source.matches(current) else {
+                Diagnostics.shared.count(.ccclbSourceStale)
                 completion(.failure(.staleSource))
                 return
             }
             guard case .success(let value) = result else {
+                Diagnostics.shared.count(.ccclbDiscoveryError)
                 completion(.failure(.worker))
+                return
+            }
+            if value is NSNull {
+                Diagnostics.shared.count(.ccclbSourceStale)
+                completion(.failure(.staleSource))
                 return
             }
             guard let dictionary = value as? [String: Any],
                   JSONSerialization.isValidJSONObject(dictionary),
                   let data = try? JSONSerialization.data(withJSONObject: dictionary), data.count <= 16_384,
-                  let response = try? JSONDecoder().decode(Response.self, from: data),
-                  ExactResourceURL(response.href) == source.pageURL else {
+                  let response = try? JSONDecoder().decode(Response.self, from: data) else {
+                Diagnostics.shared.count(.ccclbDiscoveryError)
+                completion(.failure(.worker))
+                return
+            }
+            guard ExactResourceURL(response.href) == source.pageURL else {
+                Diagnostics.shared.count(.ccclbSourceStale)
                 completion(.failure(.staleSource))
                 return
             }
-            completion(.success((response, source)))
+            completion(.success((response, current)))
         }
     }
 }

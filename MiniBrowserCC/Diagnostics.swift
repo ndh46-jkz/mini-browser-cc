@@ -44,6 +44,12 @@ final class Diagnostics {
         case ccclbRecovery, ccclbCompose, ccclbTransferEstimate, ccclbDecode, ccclbCleanup, ccclbTotal, ccclbWorkers
         case ccclbValid, ccclbBlack, ccclbDuplicate, ccclbUnconfirmed, ccclbMissing
         case ccclbTimeout, ccclbMemory, ccclbBackground, ccclbTermination, ccclbCancelled, ccclbDismissed, ccclbFailed
+        case ccclbReadiness, ccclbSourceStale, ccclbDiscoveryPending, ccclbDiscoveryEmpty, ccclbDiscoverySuccess, ccclbDiscoveryError
+        case mediaDirect, mediaPlayer, mediaSource, mediaAudio, mediaIframe, mediaTiming, mediaHTML, mediaDOM
+        case getVideoSuccess, getVideoEmpty, getVideoFiltered, getVideoFailed, getVideoStale, getVideoTimeout, getVideoPartial
+        case ccclbBackend, ccclbOriginFallback, ccclbWorkerInitOK, ccclbWorkerInitFailed, ccclbRuntimeStage
+        case ccclbReadyState, ccclbNetworkState, ccclbMediaError, ccclbMetadataAvailable, ccclbSeekable, ccclbDecoded, ccclbFrameVerified
+        case ccclbMediaRequest, ccclbMetadataWait, ccclbSeek, ccclbFrameDecode, ccclbCanvas, ccclbRuntimeCompose
         case vaultSaveRequested, vaultStarted, vaultStage, vaultIntegrity, vaultCatalogCommit, vaultAcknowledgment
         case vaultCompleted, vaultFailed, vaultRetry, vaultRecovery, vaultPending, vaultDelete, vaultCleanupPending
         case dataClearBlocked, dataBackupStarted, dataBackupCompleted, dataBackupFailed, dataBackupBytes
@@ -451,6 +457,17 @@ final class Diagnostics {
     func quantity(_ event: Event, _ value: UInt64, in operation: Timing? = nil) {
         record(event, timing: operation, value: value, unit: "count")
     }
+    // The JavaScript dictionary can only contribute bounded counts to fixed events.
+    func recordMediaCounts(_ counts: [String: Int]?) {
+        guard let counts else { return }
+        for (keys, event) in [(["direct"], Event.mediaDirect), (["currentSrc", "video"], .mediaPlayer),
+                              (["source"], .mediaSource), (["audio"], .mediaAudio),
+                              (["iframe"], .mediaIframe), (["timing"], .mediaTiming), (["html"], .mediaHTML)] {
+            let count = keys.compactMap { counts[$0] }.filter { (0...16).contains($0) }.reduce(0, +)
+            if count > 0 { quantity(event, UInt64(min(16, count))) }
+        }
+    }
+
     func duration(_ event: Event, microseconds: UInt64) { record(event, timing: nil, value: microseconds, unit: "us") }
 
     func point(_ event: Event, in operation: Timing?) {
