@@ -17,6 +17,10 @@ python3 Tests/MediaRuntime/serve.py /tmp/minicc-media-fixtures
 
 The flower asset SHA-256 is `0cd83d944a6ca7822b4a8306cecc60a36e859b041f6702c6a1ad9ead78924451`. The server binds to loopback and serves a flower asset with anonymous CORS, a denied route with identical bytes, a synthetic HLS VOD, a delayed player, a cross-origin frame fixture, a fetch fixture and a real HTTP 204 route. It supports byte ranges and keeps no request logs.
 
+The denied HLS route serves a valid manifest without CORS. The HLS fallback fixture returns 404 for the first manifest GET for a unique case and then serves the valid playlist and segments. The existing worker test requires the bundled fallback event, at least one verified decoded frame, a usable JPEG, and cleanup in the same test method. The hosted suite still contains eight tests.
+
+The shipped library is the unmodified `hls.js@1.7.5` light UMD bundle (`dist/hls.light.min.js` from npm, SHA-256 `f7e2119b620b9e46b765e9fb85c4ef8a6295b07cf29b87907425103d76518a7f`). Its upstream license is bundled beside it. MiniCC injects it only into the isolated capture worker for HLS jobs.
+
 ## Run the Apple integration tests
 
 ```sh
@@ -33,7 +37,7 @@ Run Darwin STRICT and build the unsigned IPA with Xcode 16.4 and iOS SDK 18.5 on
 1. Open the public MDN flower URL with and without a query string. Enter CCCLB while the page is loading. Check bounded recovery and `Dò lại` within the same workspace. Reload or change the tab or URL during recovery and confirm the old source expires.
 2. Open Get Video on a delayed player and iframe page. Check link merging, byte-preserved queries, custom blocked patterns, and distinct empty, filtered, partial, stale and timeout messages.
 3. Capture MP4 from a controlled HTTPS page hosting the same-origin MP4 without CORS; run the same media cross-origin with and without anonymous CORS. Use a valid certificate, anonymous fixtures and a fresh session. Check the selected origin mode in diagnostics. Check active tab media and PiP stay under user control.
-4. Capture native HLS VOD with CORS, then try a same-origin HTTPS manifest and segments without cross-origin CORS. Check that an early anonymous load failure can try the verified origin once. Test a different-origin manifest, live, expired, credential-only and DRM sources for bounded failure. Include the previously reported 929-second player candidate if available through the normal authorized session. Keep real locators out of shared diagnostics.
+4. Capture native HLS VOD with CORS and from a verified same-origin HTTPS page. Exercise the bundled fallback with a controlled manifest rejection followed by a readable playlist and segments. Then test denied CORS, expired playlists, segment HTTP errors, incompatible codecs and DRM. Compare the origin context and fallback events in the trace. Include the previously reported 929-second player candidate if available through the normal authorized session. Keep real locators out of shared diagnostics.
 5. Cancel during readiness, selection, media load, and seek. Repeat with backgrounding, a memory warning, and WebContent termination. Verify a new job can start after cleanup. Compare Vault and browser state before and after preview. Save from a distinct page only after explicit confirmation.
 6. On cold launch and after foreground, open Tabs and Settings on their first tap. Repeat open and dismiss, including selection and close/undo from Tabs. Record any blank sheet or retained feedback surface.
 7. Confirm a Vault thumbnail and its detail both display, then leave the detail visible for 30 seconds. Check the diagnostic trace for repeated `vaultDecode` on that visible image.

@@ -36,7 +36,7 @@ struct CCCLBPreview {
 @MainActor
 final class CCCLBWorker: NSObject, WKNavigationDelegate {
     enum Event {
-        case initialized(sameOrigin: Bool), runtime(CCCLBRuntimeEvidence)
+        case initialized(sameOrigin: Bool), hlsFallback, runtime(CCCLBRuntimeEvidence)
         case capture, progress(Int), finalize
         case result(CCCLBReport, String)
         case failure(CCCLBStop)
@@ -58,6 +58,7 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
     private var loaded = false
     private var beganCapture = false
     private var sawMetadata = false
+    private var triedHLS = false
     private let verifiedOrigin: URL?
     private var sameOriginBase: URL?
     private var retriedContext = false
@@ -76,8 +77,7 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         self.kind = kind
         let origin = CCCLBPlaybackContext.sameOriginBase(page: sourcePage.rawValue, media: url, kind: kind)
         self.verifiedOrigin = origin
-        // Preserve the native HLS path that can follow CORS-enabled CDNs.
-        self.sameOriginBase = kind == "MP4" ? origin : nil
+        self.sameOriginBase = origin
         self.preset = preset
         self.deadline = deadline
         self.event = event
@@ -101,6 +101,12 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         cfg.preferences.javaScriptCanOpenWindowsAutomatically = false
         let handler = WeakHandler(self)
         cfg.userContentController.add(handler, contentWorld: Self.world, name: Self.messageName)
+        if kind == "HLS",
+           let file = Bundle.main.url(forResource: "ccclb-hls-1.7.5", withExtension: "js"),
+           let hls = try? String(contentsOf: file, encoding: .utf8) {
+            cfg.userContentController.addUserScript(.init(source: hls, injectionTime: .atDocumentEnd,
+                                                          forMainFrameOnly: true, in: Self.world))
+        }
         cfg.userContentController.addUserScript(.init(source: script, injectionTime: .atDocumentEnd,
                                                       forMainFrameOnly: true, in: Self.world))
 
@@ -116,8 +122,9 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
     }
 
     private func bootWorker(in view: WKWebView) {
-        let body = sameOriginBase == nil ? Self.html :
-            Self.html.replacingOccurrences(of: "media-src https: http:", with: "media-src 'self'")
+        let media = sameOriginBase == nil ? "https: http:" : "'self'"
+        let sources = kind == "HLS" ? "media-src \(media) blob:; connect-src https: http:" : "media-src \(media)"
+        let body = Self.html.replacingOccurrences(of: "media-src https: http:", with: sources)
         boot = view.loadHTMLString(body, baseURL: sameOriginBase)
         guard boot != nil else { failBootstrap(in: view); return }
         let cutoff = DispatchWorkItem { [weak self, weak view] in
@@ -135,7 +142,7 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
     }
 
     private func retryMediaContext(in view: WKWebView) -> Bool {
-        guard let verifiedOrigin, !retriedContext, event != nil, !beganCapture, !sawMetadata,
+        guard let verifiedOrigin, !retriedContext, event != nil, !beganCapture, !sawMetadata, !triedHLS,
               let container = view.superview else { return false }
         Diagnostics.shared.count(.ccclbOriginFallback)
         retriedContext = true
@@ -232,6 +239,20 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
                 sawMetadata = sawMetadata || evidence.metadata
                 send(.runtime(evidence))
             }
+        case "hlsFallback":
+            triedHLS = true
+            send(.hlsFallback)
+        case "hlsFailure":
+            guard triedHLS else { return }
+            switch body["stage"] as? String {
+            case "playlist": Diagnostics.shared.count(.ccclbHLSPlaylistFailure)
+            case "segment": Diagnostics.shared.count(.ccclbHLSSegmentFailure)
+            case "codec": Diagnostics.shared.count(.ccclbHLSCodecFailure)
+            default: Diagnostics.shared.count(.ccclbHLSMediaFailure)
+            }
+            if let status = body["status"] as? Int, (100...599).contains(status) {
+                Diagnostics.shared.quantity(.ccclbHLSHTTPStatus, UInt64(status))
+            }
         case "capture":
             beganCapture = true
             send(.capture)
@@ -254,8 +275,8 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
             case "unsupportedMedia": send(.failure(.unsupportedPlayer))
             case "notSeekable": send(.failure(.notSeekable))
             case "mediaLoad":
-                // MP4 can return to anonymous CORS for an authorized redirect.
-                // Native HLS can try the verified origin after an early failure.
+                // A verified same-origin native URL may redirect to a
+                // CORS-enabled CDN. A bundled attempt already used the retry.
                 if !retryMediaContext(in: webView) { send(.failure(.mediaLoad)) }
             case "mediaDecode": send(.failure(.mediaDecode))
             case "seekFailed": send(.failure(.seekFailed))

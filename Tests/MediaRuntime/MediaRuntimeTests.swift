@@ -14,12 +14,10 @@ final class MediaRuntimeTests: XCTestCase {
         defer { harness.close() }
         let view = harness.view
         let controller = harness.controller
-        try await waitFor { view.url?.path == "/page" }
-        harness.openWorkspace()
-        try await waitFor { !view.isLoading && harness.current()?.document != nil }
+        try await openReadyWorkspace(harness, path: "/page")
 
         controller.scanMedia(detailed: true)
-        try await waitFor { controller.mediaStatus != .searching }
+        try await waitFor("Get Video completion") { controller.mediaStatus != .searching }
         XCTAssertTrue(controller.detectedMediaURLs.contains { $0.contains("flower.mp4?") })
         XCTAssertTrue(controller.detectedMediaURLs.contains { $0.contains("/fixture.m3u8") })
         let workspace = try XCTUnwrap(harness.presentation.workspace)
@@ -29,7 +27,7 @@ final class MediaRuntimeTests: XCTestCase {
         let list: CCCLBSourceList = try await withCheckedThrowingContinuation { continuation in
             reader.discover(ticket: ticket, authority: { true }) { continuation.resume(with: $0) }
         }
-        let video = try XCTUnwrap(list.rows.first)
+        let video = try XCTUnwrap(list.rows.first, "Initial discovery must produce a candidate before navigation")
         _ = try await view.evaluateJavaScript("history.pushState({}, '', '#changed')")
         let result: Result<CCCLBInput, CCCLBStop> = await withCheckedContinuation { continuation in
             reader.confirm(ticket: ticket, candidate: video, preset: .twelve, authority: { true }) {
@@ -37,7 +35,9 @@ final class MediaRuntimeTests: XCTestCase {
             }
         }
         guard case .failure(.staleSource) = result else { return XCTFail("Obsolete source was accepted") }
-        try await waitFor { controller.detectedMediaURLs.isEmpty && controller.mediaStatus == .stale }
+        try await waitFor("Get Video invalidation after pushState") {
+            controller.detectedMediaURLs.isEmpty && controller.mediaStatus == .stale
+        }
     }
 
     @MainActor
@@ -45,11 +45,14 @@ final class MediaRuntimeTests: XCTestCase {
         for query in ["", "?fixture=one%2Ftwo#t=0"] {
             let harness = try Harness(page: fixture + "/flower.mp4" + query)
             defer { harness.close() }
-            try await waitFor { harness.view.url?.path == "/flower.mp4" }
+            try await waitFor("mounted direct media URL") {
+                harness.view.url?.path == "/flower.mp4" && harness.view.window === harness.window
+            }
             // Force the same late-projection state that can occur between WK URL
             // KVO and BrowserStore synchronization. Keep WebKit ownership intact.
-            harness.store.updateMetadata(tabID: harness.tab, url: fixture + "/old", title: "")
+            XCTAssertTrue(harness.store.updateMetadata(tabID: harness.tab, url: fixture + "/old", title: "Projection fixture"))
             harness.openWorkspace()
+            XCTAssertNotNil(harness.presentation.workspace?.source?.identity)
             let workspace = try XCTUnwrap(harness.presentation.workspace)
             let reader = harness.reader(for: workspace)
             let ticket = CCCLBLifecycle.Ticket(workspace: workspace.id)
@@ -126,9 +129,8 @@ final class MediaRuntimeTests: XCTestCase {
     func testControllerPreviewAndDataLease() async throws {
         let harness = try Harness(page: fixture + "/page")
         defer { harness.close() }
-        try await waitFor { harness.view.url?.path == "/page" }
-        harness.openWorkspace()
-        try await waitFor { harness.current()?.document != nil && UIApplication.shared.applicationState == .active }
+        try await openReadyWorkspace(harness, path: "/page")
+        try await waitFor("application active for CCCLB start") { UIApplication.shared.applicationState == .active }
         let workspace = try XCTUnwrap(harness.presentation.workspace)
         let controller = CCCLBController(workspace: workspace, source: harness.reader(for: workspace),
                                          store: harness.store,
@@ -139,12 +141,14 @@ final class MediaRuntimeTests: XCTestCase {
         controller.appear()
         defer { controller.disappeared() }
         controller.start()
-        try await waitFor { controller.phase == .selecting }
+        try await waitForPhase(.selecting, from: controller, stage: "initial CCCLB selection")
         let candidate = try XCTUnwrap(controller.candidates?.rows.first { $0.kind == "MP4" })
         controller.confirm(candidate: candidate.index, preset: .twelve)
-        try await waitFor { controller.phase == .loading }
+        try await waitForPhase(.loading, from: controller, stage: "confirmation to worker loading")
+        try await waitFor("worker container mounted") { player.window === harness.window }
         controller.mountWorker(in: player)
-        try await waitFor(seconds: 45) { controller.phase == .previewReady }
+        XCTAssertFalse(player.subviews.isEmpty, "Loading phase must mount the worker")
+        try await waitForPhase(.previewReady, from: controller, stage: "worker capture and cleanup to preview", seconds: 45)
         XCTAssertNotNil(controller.preview)
         XCTAssertTrue(player.subviews.isEmpty)
         let data = harness.store.dataSummary()
@@ -161,6 +165,12 @@ final class MediaRuntimeTests: XCTestCase {
             XCTAssertTrue(run.initialized && run.sample?.verifiedFrame == true)
             XCTAssertTrue(run.result, "Expected a validated contact sheet")
         }
+        let alternate = try await capture(path: "/fallback.m3u8?case=\(UUID().uuidString)", kind: "HLS")
+        XCTAssertTrue(alternate.hlsFallback, "The worker must fall back after the fixture's first manifest request fails")
+        XCTAssertTrue(alternate.result && alternate.sample?.verifiedFrame == true, "Bundled hls.js must load and decode actual HLS")
+        let deniedHLS = try await capture(path: "/denied.m3u8", kind: "HLS")
+        XCTAssertFalse(deniedHLS.result)
+        XCTAssertNotNil(deniedHLS.failure, "Cross-origin HLS still requires CORS")
         let denied = try await capture(path: "/denied.mp4", kind: "MP4")
         XCTAssertTrue(denied.initialized)
         XCTAssertEqual(denied.failure, .mediaLoad)
@@ -309,6 +319,7 @@ final class MediaRuntimeTests: XCTestCase {
 
     private struct CaptureRun {
         var initialized = false
+        var hlsFallback = false
         var sample: CCCLBRuntimeEvidence?
         var result = false
         var failure: CCCLBStop?
@@ -326,6 +337,7 @@ final class MediaRuntimeTests: XCTestCase {
                                  preset: .twelve, deadline: ProcessInfo.processInfo.systemUptime + 45) { worker, event in
             switch event {
             case .initialized: run.initialized = true
+            case .hlsFallback: run.hlsFallback = true
             case .runtime(let sample): run.sample = sample
             case .capture where cancel: worker.stop { run.done = true }
             case .result(let report, let jpeg):
@@ -345,12 +357,46 @@ final class MediaRuntimeTests: XCTestCase {
     }
 
     @MainActor
-    private func waitFor(seconds: Double = 10, _ condition: () -> Bool) async throws {
+    private func openReadyWorkspace(_ harness: Harness, path: String) async throws {
+        // Watch before waiting, then hand the same observation to the actual
+        // workspace after the committed view and BrowserStore agree.
+        let stop = try XCTUnwrap(harness.coordinator.watchToolSource(in: harness.view))
+        var handedOff = false
+        defer { if !handedOff { stop() } }
+        try await waitFor("mounted, committed document and settled store projection") {
+            harness.view.url?.path == path && harness.view.window === harness.window &&
+                !harness.view.isLoading && harness.current()?.document != nil
+        }
+        let source = try XCTUnwrap(harness.current())
+        harness.presentation.open(source: source, stopSourceWatch: stop)
+        handedOff = true
+        XCTAssertEqual(harness.presentation.workspace?.validatedSource(against: harness.current()), source)
+    }
+
+    @MainActor
+    private func waitForPhase(_ phase: CCCLBLifecycle.Phase, from controller: CCCLBController,
+                              stage: String, seconds: Double = 10) async throws {
+        try await waitFor(stage, seconds: seconds, state: { String(describing: controller.phase) }) {
+            if case .stopped = controller.phase { return true }
+            return controller.phase == phase
+        }
+        guard controller.phase == phase else {
+            throw NSError(domain: "MediaRuntimeFixturePhase", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "\(stage): \(controller.phase)"])
+        }
+    }
+
+    @MainActor
+    private func waitFor(_ stage: String = "fixture condition", seconds: Double = 10,
+                         state: () -> String = { "" }, _ condition: () -> Bool) async throws {
         let deadline = ProcessInfo.processInfo.systemUptime + seconds
         while !condition(), ProcessInfo.processInfo.systemUptime < deadline {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
-        guard condition() else { throw NSError(domain: "MediaRuntimeFixtureTimeout", code: 1) }
+        guard condition() else {
+            throw NSError(domain: "MediaRuntimeFixtureTimeout", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Timed out at \(stage). \(state())"])
+        }
     }
 
     @MainActor
@@ -364,6 +410,7 @@ final class MediaRuntimeTests: XCTestCase {
         let tab: TabID
         let directory: URL
         let presentation = PersonalToolsPresentation()
+        private weak var previousKeyWindow: UIWindow?
 
         static func makeWindow() throws -> UIWindow {
             let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -379,7 +426,9 @@ final class MediaRuntimeTests: XCTestCase {
 
         init(page: String, config: WKWebViewConfiguration) throws {
             view = WKWebView(frame: .zero, configuration: config)
+            let previous = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
             window = try Self.makeWindow()
+            previousKeyWindow = previous
             directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let browserStore = BrowserStore(documents: directory)
@@ -388,6 +437,7 @@ final class MediaRuntimeTests: XCTestCase {
             tab = item.id
             browserStore.replaceTabs([item])
             browserStore.selectTab(item.id)
+            try Self.seedDurableSnapshot(browserStore, tab: item, directory: directory)
             bridge = BridgeManager(tabID: item.id)
             coordinator = TabWebCoordinator(tab: item, bridge: bridge, controller: controller,
                     onPageChange: { id, url, title in _ = browserStore.updateMetadata(tabID: id, url: url, title: title) },
@@ -401,6 +451,22 @@ final class MediaRuntimeTests: XCTestCase {
             view.navigationDelegate = coordinator
             controller.attachIfNeeded(webView: view, tabID: item.id, mode: .light)
             _ = coordinator.load(URLRequest(url: URL(string: page)!), in: view)
+        }
+
+        private static func seedDurableSnapshot(_ store: BrowserStore, tab: BrowserTab, directory: URL) throws {
+            let main = directory.appendingPathComponent("minibrowser_state.json")
+            let backup = main.appendingPathExtension("bak")
+            store.flushSaveState()
+            guard !store.recoveryRequired, !store.saveFailed else {
+                throw NSError(domain: "MediaRuntimeFixtureInitialSave", code: 1)
+            }
+            let initial = try Data(contentsOf: main)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: backup.path), "A clean first save has no preimage")
+            XCTAssertTrue(store.updateMetadata(tabID: tab.id, url: tab.urlString, title: "Media fixture"))
+            store.flushSaveState()
+            XCTAssertFalse(store.saveFailed)
+            XCTAssertNotEqual(try Data(contentsOf: main), initial)
+            XCTAssertEqual(try Data(contentsOf: backup), initial, "Rotation must preserve the first durable snapshot")
         }
 
         func openWorkspace() {
@@ -428,9 +494,13 @@ final class MediaRuntimeTests: XCTestCase {
             presentation.workspace = nil
             controller.detach()
             coordinator.invalidateObservers()
+            view.navigationDelegate = nil
             view.stopLoading()
+            view.removeFromSuperview()
             window.isHidden = true
+            previousKeyWindow?.makeKey()
             store.flushSaveState()
+            XCTAssertFalse(store.saveFailed, "The final durable save must not fail during fixture teardown")
             try? FileManager.default.removeItem(at: directory)
         }
     }

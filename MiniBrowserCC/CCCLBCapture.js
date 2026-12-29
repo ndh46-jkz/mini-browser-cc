@@ -10,6 +10,7 @@
     let video = document.getElementById('v');
     let sleepTimer, rejectSleep, cancelFrame, grid;
     let protectedMedia = false;
+    let hls, hlsFailure, useHLS = false, metadataSeen = false;
     let stage = 'request', stageStart = now(), verifiedFrame = false;
     const elapsed = {};
     function addElapsed() {
@@ -26,7 +27,7 @@
         emit('runtime', { sample: {
             stage, elapsed, verifiedFrame,
             readyState: video.readyState, networkState: video.networkState, mediaError: video.error?.code ?? 0,
-            metadata: video.readyState >= 1, seekable: video.seekable.length > 0,
+            metadata: metadataSeen || video.readyState >= 1, seekable: video.seekable.length > 0,
             decoded: video.readyState >= 2 && video.videoWidth > 0
         } });
     }
@@ -39,6 +40,10 @@
     });
     const clearCanvas = canvas => { canvas.width = canvas.height = 0; };
     function releaseVideo() {
+        const engine = hls;
+        hls = null;
+        engine?.destroy();
+        hlsFailure = null;
         video.pause();
         video.removeAttribute('src');
         video.load();
@@ -63,10 +68,44 @@
     function check(end) {
         if (state.stop) fail('cancel');
         if (protectedMedia || video.mediaKeys) fail('protectedMedia');
+        if (hlsFailure) fail(hlsFailure);
         // MEDIA_ERR_SRC_NOT_SUPPORTED can also mean the request failed, e.g.
         // an expired URL or a CORS-blocked response. WebKit exposes no detail.
         if (video.error) fail(video.error.code === 3 ? 'mediaDecode' : 'mediaLoad');
         if (now() >= end) fail('deadline');
+    }
+
+    function attachHLS(url, player) {
+        const Hls = window.Hls;
+        const engine = new Hls({
+            enableWorker: false, emeEnabled: false,
+            maxBufferLength: 1, maxMaxBufferLength: 2, backBufferLength: 0,
+            // Use an anonymous fetch where hls.js can use FetchLoader.
+            // XHR runs in this worker's separate ephemeral WebKit store.
+            progressive: true,
+            fetchSetup: (context, init) => new Request(context.url, { ...init, credentials: 'omit' }),
+            xhrSetup: xhr => { xhr.withCredentials = false; }
+        });
+        hls = engine;
+        const reported = new Set();
+        engine.on(Hls.Events.ERROR, (_, data) => {
+            if (hls !== engine || hlsFailure) return;
+            const detail = data.details || '';
+            const codec = /incompatibleCodecs|addCodec/i.test(detail);
+            const phase = codec ? 'codec' : /^(manifest|level|audioTrack)/.test(detail) ? 'playlist'
+                : /^(frag|key)/.test(detail) ? 'segment' : 'media';
+            const status = data.response?.code ?? 0;
+            // Report a failed request even when the library will retry it.
+            // Each phase contributes at most one record per player.
+            if ((phase !== 'media' || data.fatal) && !reported.has(phase)) {
+                reported.add(phase);
+                emit('hlsFailure', { stage: phase, status: Number.isInteger(status) ? status : 0 });
+            }
+            if (data.fatal) hlsFailure = codec ? 'unsupportedMedia' :
+                data.type === Hls.ErrorTypes.MEDIA_ERROR ? 'mediaDecode' : 'mediaLoad';
+        });
+        engine.loadSource(url);
+        engine.attachMedia(player);
     }
 
     async function openPlayer(url, kind, end) {
@@ -79,22 +118,31 @@
         const supported = kind === 'HLS'
             ? video.canPlayType('application/vnd.apple.mpegurl') || video.canPlayType('application/x-mpegURL')
             : video.canPlayType('video/mp4');
-        if (!supported) fail('unsupportedMedia');
+        if (!useHLS && !supported) fail('unsupportedMedia');
         video.crossOrigin = 'anonymous';
         video.muted = true;
         video.disablePictureInPicture = true;
         video.disableRemotePlayback = true;
+        video.addEventListener('loadedmetadata', () => {
+            if (video === next) metadataSeen = true;
+        }, { once: true });
         video.addEventListener('encrypted', () => {
             if (video !== next) return;
             protectedMedia = true;
             releaseVideo();
         }, { once: true });
-        video.src = url;
-        video.load();
+        if (useHLS) attachHLS(url, video);
+        else {
+            video.src = url;
+            video.load();
+        }
         video.play().catch(() => {});
         try {
             while (true) {
-                if (video.readyState >= 1) enter('metadata');
+                if (video.readyState >= 1) {
+                    metadataSeen = true;
+                    enter('metadata');
+                }
                 const hasVideo = video.readyState >= 2 && video.videoWidth > 0;
                 const seekable = Number.isFinite(video.duration) && video.duration > 0 && video.seekable.length > 0;
                 if (now() >= end && hasVideo && !seekable && !video.error && !protectedMedia && !state.stop)
@@ -339,7 +387,20 @@
         const deadline = began + Math.min(240_000, budgetMs) - 2000;
         let loading = true;
         try {
-            await openPlayer(url, kind, Math.min(deadline, began + 15_000));
+            const loadEnd = Math.min(deadline, began + 15_000);
+            try {
+                await openPlayer(url, kind, loadEnd);
+            } catch (exception) {
+                if (state.stop || protectedMedia || video.mediaKeys || metadataSeen || now() >= deadline ||
+                    kind !== 'HLS' || !['mediaLoad', 'unsupportedMedia', 'deadline'].includes(exception.message) ||
+                    !window.Hls?.isSupported()) throw exception;
+                runtime();
+                emit('hlsFallback');
+                useHLS = true;
+                // A different player needs a load window of its own. Keep
+                // Scriptable's 15 s per attempt and the existing job deadline.
+                await openPlayer(url, kind, Math.min(deadline, now() + 15_000));
+            }
             const duration = video.duration;
             const loaded = now();
             let recoveries = 0, failures = 0, playerReloaded = false;

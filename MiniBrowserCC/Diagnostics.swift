@@ -47,6 +47,7 @@ final class Diagnostics {
         case ccclbReadiness, ccclbNativeMediaHandoff, ccclbSourceStale, ccclbDiscoveryPending, ccclbDiscoveryEmpty, ccclbDiscoverySuccess, ccclbDiscoveryError
         case mediaDirect, mediaPlayer, mediaSource, mediaAudio, mediaIframe, mediaTiming, mediaNetwork, mediaHTML, mediaDOM
         case getVideoSuccess, getVideoEmpty, getVideoFiltered, getVideoFailed, getVideoStale, getVideoTimeout, getVideoPartial
+        case ccclbHLSFallback, ccclbHLSPlaylistFailure, ccclbHLSSegmentFailure, ccclbHLSCodecFailure, ccclbHLSMediaFailure, ccclbHLSHTTPStatus
         case ccclbBackend, ccclbOriginFallback, ccclbWorkerInitOK, ccclbWorkerInitFailed, ccclbRuntimeStage
         case ccclbReadyState, ccclbNetworkState, ccclbMediaError, ccclbMetadataAvailable, ccclbSeekable, ccclbDecoded, ccclbFrameVerified
         case ccclbMediaRequest, ccclbMetadataWait, ccclbSeek, ccclbFrameDecode, ccclbCanvas, ccclbRuntimeCompose

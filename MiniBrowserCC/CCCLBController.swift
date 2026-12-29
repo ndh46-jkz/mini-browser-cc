@@ -161,6 +161,8 @@ final class CCCLBController: ObservableObject {
             Diagnostics.shared.end(.ccclbWorkerInit, initializationTiming)
             Diagnostics.shared.quantity(.ccclbBackend, sameOrigin ? 1 : 0, in: totalTiming)
             initializationTiming = nil
+        case .hlsFallback:
+            Diagnostics.shared.quantity(.ccclbHLSFallback, 1, in: totalTiming)
         case .runtime(let evidence):
             record(evidence)
         case .capture:
