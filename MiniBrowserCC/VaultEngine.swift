@@ -220,10 +220,11 @@ struct VaultEngine {
             for part in group {
                 let time = CMTimeRange(start: CMTime(seconds: part.start, preferredTimescale: 60000),
                                        end: CMTime(seconds: part.end, preferredTimescale: 60000))
-                try composition.insertTimeRange(time, of: asset, at: composition.duration)
+                try await composition.insertTimeRange(time, of: asset, at: composition.duration)
+                try Task.checkCancellation()
             }
             guard let source = asset.tracks(withMediaType: .video).first,
-                  let video = composition.tracks(withMediaType: .video).first as? AVMutableCompositionTrack,
+                  let video = composition.tracks(withMediaType: .video).first,
                   composition.tracks(withMediaType: .audio).count == asset.tracks(withMediaType: .audio).count else {
                 throw MediaIssue.edit
             }

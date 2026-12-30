@@ -49,8 +49,9 @@ struct PersonalToolsWorkspace: Identifiable {
 
         var document: DocumentIdentity? { readiness == .ready ? identity : nil }
 
-        func matches(_ other: Self) -> Bool {
-            tabID == other.tabID && pageURL == other.pageURL && document != nil && document == other.document
+        func matches(_ other: Self?) -> Bool {
+            guard let other else { return false }
+            return tabID == other.tabID && pageURL == other.pageURL && document != nil && document == other.document
         }
     }
 

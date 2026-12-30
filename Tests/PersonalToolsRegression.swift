@@ -169,6 +169,9 @@ struct PersonalToolsRegression {
         precondition(releasedWatches == 2)
 
         let captured = currentSource(url: pageURL, epoch: epoch)!
+        precondition(captured.matches(currentSource(url: pageURL, epoch: epoch)))
+        precondition(!captured.matches(nil))
+        precondition(!captured.matches(currentSource(url: pageURL, epoch: UUID())))
         presentation.open(source: captured)
         let id = presentation.workspace!.id
         precondition(id != home.id)

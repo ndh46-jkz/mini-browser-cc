@@ -198,7 +198,7 @@ struct VaultImportView: View {
     private func start(_ input: VaultJobs.Input) {
         guard authorized() else { jobs.status = VaultError.stale.message; return }
         if case .web(let link, _, _) = input {
-            guard !row.draft || ExactResourceURL(link) != row.url,
+            guard !row.isDraft || ExactResourceURL(link) != row.url,
                   detected != ExactResourceURL(link) || canScan() else {
                 jobs.status = "Trang đã đổi hoặc liên kết trùng với URL trang. Hãy dò lại."
                 return

@@ -6111,6 +6111,7 @@ extension BrowserStore {
         let grids: [VaultAsset]
         let media: [VaultMedia]
         fileprivate var draft = false
+        var isDraft: Bool { draft }
         var ids: Set<UUID> { Set(grids.map(\.id) + media.map(\.id)) }
     }
 

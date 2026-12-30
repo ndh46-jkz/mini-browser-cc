@@ -211,6 +211,7 @@ struct VaultRegression {
         precondition(store.shelves().isEmpty)
         try wait { store.changeShelf(draft, add, completion: $0) }.get()
         let saved = store.shelves()[0]
+        precondition(draft.isDraft && !saved.isDraft)
         let other = store.openNewTab(urlString: b, bypassDedup: true)
         var promoted = false
         store.saveResource(store.resourceSaveIntent(for: other.id)!) { result in
