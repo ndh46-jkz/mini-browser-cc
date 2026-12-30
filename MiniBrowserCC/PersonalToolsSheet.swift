@@ -7,6 +7,7 @@ struct PersonalToolsSheetHost: View {
     let currentSource: () -> PersonalToolsWorkspace.Source?
     let mountedView: (TabID) -> WKWebView?
     let mediaFrame: (TabID, WKWebView) -> WKFrameInfo?
+    let vaultDiscovery: WebController
     let store: BrowserStore
     let openVaultSource: (ExactResourceURL) -> Void
     @State private var pendingVaultSource: ExactResourceURL? = nil
@@ -21,7 +22,7 @@ struct PersonalToolsSheetHost: View {
                 openVaultSource(source)
             }) { workspace in
                 PersonalToolsSheet(workspace: workspace, presentation: presentation, currentSource: currentSource,
-                                   mountedView: mountedView, mediaFrame: mediaFrame, store: store,
+                                   mountedView: mountedView, mediaFrame: mediaFrame, vaultDiscovery: vaultDiscovery, store: store,
                                    queueVaultSource: { pendingVaultSource = $0 })
             }
     }
@@ -34,6 +35,7 @@ private struct PersonalToolsSheet: View {
     let currentSource: () -> PersonalToolsWorkspace.Source?
     let mountedView: (TabID) -> WKWebView?
     let mediaFrame: (TabID, WKWebView) -> WKFrameInfo?
+    let vaultDiscovery: WebController
     let store: BrowserStore
     let queueVaultSource: (ExactResourceURL) -> Void
 
@@ -56,7 +58,12 @@ private struct PersonalToolsSheet: View {
                     }
                 }
                 NavigationLink {
-                    VaultView(store: store, openSource: { source in
+                    VaultView(store: store, page: {
+                        guard let source = presentation.validatedSource(for: workspace.id, against: currentSource()),
+                              source.directMediaType == nil, let parts = MediaDiscovery.httpURL(source.pageURL.rawValue),
+                              !["mp4","m3u8","m4v","mov"].contains(parts.url?.pathExtension.lowercased() ?? "") else { return nil }
+                        return source
+                    }, vaultDiscovery: vaultDiscovery, openSource: { source in
                         queueVaultSource(source)
                         dismiss()
                     })

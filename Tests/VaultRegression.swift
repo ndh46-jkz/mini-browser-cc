@@ -115,6 +115,7 @@ struct VaultRegression {
         let root = try fresh(fm.temporaryDirectory, "minicc-vault-" + UUID().uuidString)
         defer { try? fm.removeItem(at: root) }
         let fixture = try behavior(in: fresh(root, "v3"), output: CommandLine.arguments.dropFirst().first)
+        try mediaCatalog(in: root)
         try interruptions(in: root)
         try verifyTransient(in: fresh(root, "transient"))
         try provenanceCorruption(in: root)
@@ -123,6 +124,122 @@ struct VaultRegression {
         try backupRestore(in: root)
         try scaling(in: root, fixture: fixture)
         print("Vault transaction, identity, migration, recovery, concealment and scaling passed")
+    }
+
+    private static func mediaCatalog(in root: URL) throws {
+        let dir = try fresh(root, "media")
+        var reject = false
+        let store = BrowserStore(documents: dir, beforeVaultEncoding: { if reject { throw VaultError.storage } })
+        let tab = store.openNewTab(urlString: a)
+        store.flushSaveState()
+        let grid = capture()
+        let intent = store.vaultIntent(job: grid.id, tab: tab.id, source: grid.source)!
+        try wait { store.saveVault(intent, capture: grid, jpeg: jpeg, completion: $0) }.get()
+        let original = store.shelves()[0]
+        func change(_ action: BrowserStore.ShelfAction) throws {
+            let row = store.shelves().first { $0.id == original.id }!
+            try wait { store.changeShelf(row, action, completion: $0) }.get()
+            store.flushSaveState()
+        }
+        try change(.rename(ExactResourceURL(b)))
+        let reload = BrowserStore(documents: dir)
+        precondition(reload.shelves()[0].id == original.id && reload.shelves()[0].url == ExactResourceURL(b))
+        precondition(reload.vaultRows()[0].asset.capture.source == grid.source)
+        let payload = Data(repeating: 53, count: 5_000_001)
+        let url = root.appendingPathComponent("sample")
+        try payload.write(to: url)
+        func output(_ source: String, parent: UUID? = nil) -> (VaultMedia, URL) {
+            (VaultMedia(id: UUID(), resourceID: original.id, source: ExactResourceURL(source), locator: nil,
+                        created: Date(), format: .mp4, bytes: payload.count, checksum: Data(SHA256.hash(data: payload)),
+                        duration: 30, originalBytes: payload.count, parent: parent), url)
+        }
+        let first = output(b)
+        mustFail { try change(.add([output(a)], replacing: nil)) }
+        try change(.add([first], replacing: nil))
+        try change(.rename(ExactResourceURL(a)))
+        let second = output(b, parent: first.0.id)
+        reject = true
+        mustFail { try change(.add([second], replacing: first.0.id)) }
+        reject = false
+        precondition(store.shelves()[0].media == [first.0])
+        let storage = VaultStorage(documents: dir)
+        try storage.copyMedia(first.0)
+        try storage.retire(first.0.id)
+        try storage.install(second.0, from: url)
+        try wait { store.recoverVault(completion: $0) }.get()
+        try storage.copyMedia(first.0)
+        mustFail { try storage.copyMedia(second.0) }
+        try change(.add([second, output(b, parent: first.0.id)], replacing: first.0.id))
+        mustFail { try storage.copyMedia(first.0) }
+        let pack = try backup(store)
+        if let path = ProcessInfo.processInfo.environment["MINICC_TEST_EXPORT"] {
+            try fm.copyItem(at: pack, to: URL(fileURLWithPath: path))
+        }
+        let destination = try fresh(root, "restore-media")
+        let target = BrowserStore(documents: destination)
+        target.flushSaveState()
+        let stage = try waitData { try target.prepareDataRestore(from: pack, completion: $0) }
+        try confirmRestore(target, stage.id)
+        let restored = openAfterActivation(destination)
+        precondition(restored.shelves() == store.shelves())
+        try check(Data(contentsOf: url) == payload)
+        let corrupted = file(dir, second.0.id, "asset")
+        try jpeg.write(to: corrupted, options: .atomic)
+        mustFail { try backup(store) }
+        try payload.write(to: corrupted, options: .atomic)
+        try change(.remove(Set(store.shelves()[0].media.map(\.id))))
+        precondition(store.shelves()[0].media.isEmpty && store.vaultRows().count == 1)
+        try change(.erase)
+        precondition(BrowserStore(documents: dir).shelves().isEmpty)
+        try check(storage.inventory().isEmpty)
+        let timeline = try ClipInterval.timeline([.init(start: 10, end: 15), .init(start: 1, end: 3)],
+                                                 duration: 20, removing: true)
+        precondition(timeline.map(\.start) == [0,3,15] && timeline.map(\.end) == [1,10,20])
+        mustFail { try ClipInterval.timeline([.init(start: 1, end: 5), .init(start: 3, end: 6)], duration: 10, removing: false) }
+        mustFail { try ClipInterval.timeline([.init(start: 0, end: 10)], duration: 10, removing: true) }
+
+        let draft = store.newShelf(for: tab.id, url: ExactResourceURL(a))!
+        let media = VaultMedia(id: UUID(), resourceID: draft.id, source: draft.url, locator: nil, created: Date(),
+                               format: .jpg, bytes: jpeg.count, checksum: Data(SHA256.hash(data: jpeg)),
+                               duration: nil, originalBytes: jpeg.count, parent: nil)
+        let photo = root.appendingPathComponent("photo")
+        try jpeg.write(to: photo)
+        let add = BrowserStore.ShelfAction.add([(media, photo)], replacing: nil)
+        let cancelled = DataOperationCancellation()
+        cancelled.cancel()
+        mustFail { try wait { store.changeShelf(draft, add, cancellation: cancelled, completion: $0) }.get() }
+        precondition(store.shelves().isEmpty)
+        try wait { store.changeShelf(draft, add, completion: $0) }.get()
+        let saved = store.shelves()[0]
+        let other = store.openNewTab(urlString: b, bypassDedup: true)
+        var promoted = false
+        store.saveResource(store.resourceSaveIntent(for: other.id)!) { result in
+            if case .success = result { promoted = true }
+        }
+        spin { promoted }
+        func apply(_ row: BrowserStore.Shelf, _ action: BrowserStore.ShelfAction) throws {
+            try wait { store.changeShelf(row, action, completion: $0) }.get()
+        }
+        mustFail { try apply(saved, .rename(ExactResourceURL(b))) }
+        try apply(saved, .annotate(ResourceMetadata(note: "first")))
+        func owner(_ raw: String) -> BrowserStore.Shelf { store.shelves().first { $0.url == ExactResourceURL(raw) }! }
+        try apply(owner(b), .annotate(ResourceMetadata(note: "second")))
+        mustFail { try apply(saved, .erase) }
+        try apply(owner(a), .move([media.id], owner(b)))
+        precondition(owner(b).media[0].source == ExactResourceURL(a) && owner(a).ids.isEmpty)
+        try apply(owner(a), .merge(owner(b)))
+        precondition(owner(b).metadata.note == "second" && owner(b).metadata.alternateNotes == ["first"])
+        precondition(store.tab(withID: other.id)?.note == "second" && store.tab(withID: tab.id)?.note == nil)
+        store.flushSaveState()
+        precondition(BrowserStore(documents: dir).shelves() == store.shelves())
+        _ = store.requestTabClose(other.id, checkedURL: b)
+        store.finishTabClosesAndFlush()
+        store.blockCheckedContent = true
+        precondition(store.checkedEntry(for: b) != nil && store.openVaultSource(ExactResourceURL(b)))
+        let opened = store.activeTab!.id
+        precondition(store.consumeVaultOpening(opened, url: b) && !store.consumeVaultOpening(opened, url: b))
+        precondition(store.checkedEntry(for: b) != nil)
+        print("v6 draft promotion, cancellation, split rollback, streaming restore, collision, move, merge and checked opening passed")
     }
 
     private static func behavior(in dir: URL, output: String?) throws -> Data {

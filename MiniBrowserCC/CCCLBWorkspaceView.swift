@@ -56,7 +56,7 @@ struct CCCLBWorkspaceView: View {
                 }
             }
         }
-        .navigationTitle("CCCLB · LAB 02")
+        .navigationTitle("CCCLB · Astra")
         .interactiveDismissDisabled(showsPlayer || controller.saveState == .saving)
         .onChange(of: controller.mode) { _ in controller.interaction(.labChangeMode) }
         .onChange(of: controller.preview?.jobID) { _ in zoom = false }
@@ -67,7 +67,7 @@ struct CCCLBWorkspaceView: View {
             document = LabDocument()
             if case .failure = result { exportFailed = true }
         }
-        .confirmationDialog("Xóa lịch sử TRACE 6.6.6 trên máy?", isPresented: $removing) {
+        .confirmationDialog("Xóa lịch sử TRACE 2.0.0 trên máy?", isPresented: $removing) {
             Button("Xóa TRACE LAB", role: .destructive) { controller.clearTrace() }
         }
         .confirmationDialog("Dừng lấy khung? Lượt đang chạy sẽ bị hủy.", isPresented: $stopping) {
@@ -291,7 +291,7 @@ struct CCCLBWorkspaceView: View {
         preparing = true
         controller.interaction(.labExport)
         let clock = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
-        exportName = "TRACE-LAB-666-" + clock + "-" + String(UUID().uuidString.prefix(4))
+        exportName = "TRACE-ASTRA-200-" + clock + "-" + String(UUID().uuidString.prefix(4))
         LabHistory.shared.export(scope, session: controller.session, test: controller.testCase) { result in
             preparing = false
             switch result {

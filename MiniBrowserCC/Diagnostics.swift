@@ -60,6 +60,7 @@ final class Diagnostics {
         case dataMigrationCompleted, dataMigrationFailed, dataCancelled, dataPendingRecovery
         case dataAssetMissing, dataInvalid, dataUnsupported, dataStorageFailure
         case vaultList, vaultAssetCount, vaultBytes, vaultDecode
+        case mediaDownload, mediaCompress, mediaInputBytes, mediaOutputBytes, mediaRatioPermille, mediaCancel, mediaFailure, mediaJob
     }
 
     enum HealthField: String, CaseIterable {

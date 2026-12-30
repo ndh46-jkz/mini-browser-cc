@@ -19,12 +19,14 @@ struct VaultCapture: Codable, Equatable, Identifiable {
     let bytes: Int
     let checksum: Data
 
+    var locator: ExactResourceURL? = nil
+
     static let maxBytes = 1_500_000
 
     var isValid: Bool { hasValidSource && hasValidFields }
 
     var hasValidSource: Bool {
-        Self.validSource(source)
+        Self.validSource(source) && (locator.map(Self.validSource) ?? true)
     }
 
     static func validSource(_ source: ExactResourceURL) -> Bool {
@@ -59,8 +61,8 @@ enum VaultError: Error, Equatable {
         switch self {
         case .busy: return "Kho đang xử lý một thao tác khác. Hãy thử lại."
         case .invalid, .stale: return "Kết quả này không còn đủ điều kiện lưu."
-        case .missing: return "Thiếu tệp ảnh trong Kho."
-        case .damaged: return "Tệp ảnh hoặc giao dịch trong Kho bị hỏng."
+        case .missing: return "Thiếu tệp media trong Kho."
+        case .damaged: return "Tệp media hoặc giao dịch trong Kho bị hỏng."
         case .unsupported: return "Phiên bản MiniCC này không hỗ trợ định dạng tệp Kho."
         case .storage: return "Không thể đọc hoặc ghi tệp Kho. Kiểm tra dung lượng rồi thử lại."
         case .catalog: return "Chưa xác nhận được thay đổi trong danh mục. Hãy thử lại."
@@ -128,7 +130,7 @@ enum VaultContainer {
 /// without its bytes. The catalog is the sole authority for visible assets.
 struct VaultStorage {
     enum Entry: String {
-        case save, asset, delete
+        case save, asset, delete, txn
     }
 
     static let directoryName = "MiniCC-Vault"
@@ -298,5 +300,153 @@ struct VaultStorage {
     private func remove(_ name: String, in fd: Int32) throws {
         guard try exists(name, in: fd) else { return }
         guard unlinkat(fd, name, 0) == 0 || errno == ENOENT else { throw VaultError.storage }
+    }
+}
+
+struct VaultMedia: Codable, Identifiable, Equatable {
+    enum Format: String, Codable { case jpg, png, heic, mp4, mov, m4v }
+    let id: UUID
+    var resourceID: ResourceID
+    let source: ExactResourceURL
+    let locator: ExactResourceURL?
+    let created: Date
+    let format: Format
+    let bytes: Int
+    let checksum: Data
+    let duration: Double?
+    let originalBytes: Int
+    let parent: UUID?
+    var video: Bool { duration != nil }
+
+    var valid: Bool {
+        VaultCapture.validSource(source) && (locator.map(VaultCapture.validSource) ?? true) &&
+        created.timeIntervalSinceReferenceDate.isFinite && bytes > 0 && bytes <= 32 * 1024 * 1024 * 1024 &&
+        originalBytes > 0 && checksum.count == 32 && video == [.mov,.mp4,.m4v].contains(format) &&
+        (duration.map { $0.isFinite && $0 > 0 } ?? true)
+    }
+}
+
+enum VaultFile {
+    case grid(VaultAsset), media(VaultMedia)
+    var id: UUID {
+        switch self { case .grid(let g): return g.id; case .media(let m): return m.id }
+    }
+    var bytes: Int {
+        switch self { case .grid(let g): return g.capture.bytes; case .media(let m): return m.bytes }
+    }
+}
+
+extension VaultStorage {
+    // A second hard link is a reversible installation/removal intent. Only the
+    // acknowledged catalog decides which link survives a process interruption.
+    func install(_ media: VaultMedia, from url: URL, cancellation: DataOperationCancellation? = nil) throws {
+        try inRoot(create: true) { fd in
+            let txn = filename(media.id, .txn)
+            guard media.valid, try !exists(filename(media.id, .asset), in: fd),
+                  linkat(AT_FDCWD, url.path, fd, txn, 0) == 0 else { throw VaultError.storage }
+            do {
+                let staged = openat(fd, txn, O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+                guard staged >= 0 else { throw VaultError.storage }
+                defer { close(staged) }
+                guard fsync(staged) == 0 else { throw VaultError.storage }
+                try stream(media, name: txn, fd: fd, cancellation: cancellation)
+                guard linkat(fd, txn, fd, filename(media.id, .asset), 0) == 0 else { throw VaultError.storage }
+            } catch {
+                try remove(txn, in: fd)
+                throw error
+            }
+        }
+    }
+
+    func retire(_ id: UUID) throws {
+        try inRoot { fd in
+            guard try exists(filename(id, .asset), in: fd),
+                  try !exists(filename(id, .save), in: fd), try !exists(filename(id, .delete), in: fd),
+                  linkat(fd, filename(id, .asset), fd, filename(id, .txn), 0) == 0 else { throw VaultError.storage }
+        }
+    }
+
+    func settleLink(_ id: UUID, keep: Bool) throws {
+        try inRoot { fd in
+            let txn = filename(id, .txn), asset = filename(id, .asset)
+            guard try exists(txn, in: fd) else { return }
+            if try exists(asset, in: fd) {
+                var a = stat(), b = stat()
+                guard fstatat(fd, txn, &a, AT_SYMLINK_NOFOLLOW) == 0,
+                      fstatat(fd, asset, &b, AT_SYMLINK_NOFOLLOW) == 0,
+                      a.st_ino == b.st_ino, a.st_dev == b.st_dev else { throw VaultError.damaged }
+                if !keep { try remove(asset, in: fd) }
+            } else if keep { throw VaultError.missing }
+            try remove(txn, in: fd)
+        }
+    }
+
+    func copyMedia(_ media: VaultMedia, to output: FileHandle? = nil,
+                   cancellation: DataOperationCancellation? = nil) throws {
+        try inRoot { fd in
+            try stream(media, name: filename(media.id, .asset), fd: fd, output: output, cancellation: cancellation)
+        }
+    }
+
+    private func stream(_ media: VaultMedia, name: String, fd: Int32, output: FileHandle? = nil,
+                        cancellation: DataOperationCancellation? = nil) throws {
+        let raw = openat(fd, name, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW)
+        guard raw >= 0 else { throw errno == ENOENT ? VaultError.missing : VaultError.storage }
+        let file = FileHandle(fileDescriptor: raw, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(raw, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              info.st_size == media.bytes else { throw VaultError.damaged }
+        try Self.transfer(file, media, output, cancellation)
+    }
+
+    static func transfer(_ file: FileHandle, _ media: VaultMedia, _ output: FileHandle?,
+                         _ cancellation: DataOperationCancellation?) throws {
+        var hash = SHA256()
+        var remaining = media.bytes
+        while remaining > 0 {
+            try cancellation?.check()
+            try Task.checkCancellation()
+            guard let data = try file.read(upToCount: min(remaining, 1024 * 1024)), !data.isEmpty else {
+                throw VaultError.damaged
+            }
+            hash.update(data: data)
+            try output?.write(contentsOf: data)
+            remaining -= data.count
+        }
+        guard Data(hash.finalize()) == media.checksum else { throw VaultError.damaged }
+    }
+}
+
+struct ClipInterval: Identifiable, Equatable {
+    let id = UUID()
+    var start: Double
+    var end: Double
+
+    static func timeline(_ ranges: [Self], duration: Double, removing: Bool) throws -> [Self] {
+        var cursor = 0.0
+        var kept = [Self]()
+        for range in ranges.sorted(by: { $0.start < $1.start }) {
+            guard range.start >= cursor, range.end > range.start, range.end <= duration else { throw VaultError.invalid }
+            if removing {
+                if cursor < range.start { kept.append(Self(start: cursor, end: range.start)) }
+            } else { kept.append(range) }
+            cursor = range.end
+        }
+        if removing && cursor < duration { kept.append(Self(start: cursor, end: duration)) }
+        guard !kept.isEmpty else { throw VaultError.invalid }
+        return kept
+    }
+}
+
+extension VaultStorage {
+    // Read-only preview link, never a path supplied by the catalog or a web page.
+    func previewLink(_ media: VaultMedia, at target: URL) throws {
+        try inRoot { fd in
+            let name = filename(media.id, .asset)
+            guard try exists(name, in: fd), linkat(fd, name, AT_FDCWD, target.path, 0) == 0 else {
+                throw VaultError.missing
+            }
+        }
     }
 }

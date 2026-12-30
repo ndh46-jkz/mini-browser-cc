@@ -9,6 +9,57 @@ final class MediaRuntimeTests: XCTestCase {
     private let fixture = "http://127.0.0.1:8765"
 
     @MainActor
+    func testVaultLocalMediaRoundTrip() async throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: folder) }
+        let store = BrowserStore(documents: folder)
+        let tab = store.openNewTab(urlString: "https://fixture.example/watch")
+        store.flushSaveState()
+        let row = try XCTUnwrap(store.newShelf(for: tab.id, url: tab.exactResourceURL))
+        let engine = VaultEngine(folder: folder, row: row) { _,_ in }
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 200))
+        let bytes = renderer.pngData { context in
+            UIColor.systemBlue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 150, height: 200))
+        }
+        let file = engine.path("png")
+        try bytes.write(to: file)
+        let photo = try engine.image(file)
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        XCTAssertEqual(photo.0.format, .png)
+        XCTAssertNil(photo.0.locator)
+        XCTAssertNotNil(UIImage(contentsOfFile: photo.1.path))
+        XCTAssertThrowsError(try VaultEngine.video(file))
+        let (download, _) = try await URLSession.shared.download(from: URL(string: fixture + "/flower.mp4")!)
+        let movie = engine.path("mp4")
+        try fm.moveItem(at: download, to: movie)
+        let asset = try VaultEngine.video(movie)
+        let seconds = asset.duration.seconds
+        let item = VaultMedia(id: UUID(), resourceID: row.id, source: row.url, locator: nil, created: Date(),
+                              format: .mp4, bytes: try VaultEngine.size(movie),
+                              checksum: DataBackup.digest(try Data(contentsOf: movie)),
+                              duration: seconds, originalBytes: try VaultEngine.size(movie), parent: nil)
+        let ranges = [ClipInterval(start: 0, end: seconds / 4), ClipInterval(start: seconds / 2, end: seconds)]
+        for split in [true, false] {
+            let outputs = try await engine.edit(movie, item: item, ranges: ranges, remove: false, split: split,
+                                                high: false, compress: !split)
+            XCTAssertEqual(outputs.count, split ? 2 : 1)
+            for (metadata, path) in outputs {
+                let result = try VaultEngine.video(path)
+                XCTAssertEqual(result.tracks(withMediaType: .audio).count, asset.tracks(withMediaType: .audio).count)
+                XCTAssertEqual(metadata.parent, item.id)
+            }
+        }
+        XCTAssertEqual(DataBackup.digest(try Data(contentsOf: movie)), item.checksum)
+        do {
+            _ = try await engine.download("https://example.invalid/list.m3u8", video: true, original: false, patterns: [])
+            XCTFail("HLS must never be treated as a movie file")
+        } catch MediaIssue.source {}
+    }
+
+    @MainActor
     func testMountedDiscoveryAndStaleConfirmation() async throws {
         let harness = try Harness(page: fixture + "/page")
         defer { harness.close() }

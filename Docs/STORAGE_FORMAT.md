@@ -1,5 +1,20 @@
 # MiniCC native storage format
 
+## 2.0.0 Astra candidate
+
+The candidate bundle is `local.minibrowser.cc.astra2`. Import a verified native package into a separate dataset. Keep the complete LAB container with its original binary. A JSON archive alone cannot recover deleted files. Do not run historical writers against a 2.x dataset.
+
+Schema 1/2/3/5 readers remain supported. The first edit using the new media catalog writes schema 6. Opening the app does not require an eager rewrite. `MiniCC-before-media-v6` preserves the pre-edit JSON, backup and history sidecar when present. A collision preserves the earlier archive. The new writer uses the same atomic snapshot, revision acknowledgment, ownership and generation selector. The writer validates the graph and catalog on every save. On v6, three disjoint fields are encoded together and reused only on exact value equality. The other fields still encode on each dirty save. The result is a single JSON object. Saving still scales with the size of the browser dataset.
+
+- `savedResources` has unique IDs and unique exact UTF-8 URLs. Optional `savedAt` records explicit saves. A navigation key never establishes ownership. For new metadata edits the current URL and temporary session metadata cannot collide. Moving or merging reassigns ownership without changing capture fields. Conflicting notes remain available in alternate notes.
+- `vaultAssets` remains the list of MCV2 grids. The optional `locator` in new capture headers is private. On schema 5 the page must match the owner's URL. Schema 6 checks the ID independently of the original source.
+- `media` is required on schema 6 only. Each entry has a UUID, resourceID, capture page, optional original media locator and parent UUID, creation date, format, optional duration in seconds, byte counts and SHA-256. Binary files use the existing lower-case UUID plus `.asset` inside MiniCC-Vault. Their payload is the unmasked local media. All URL and media data, including expiring tokens, are sensitive.
+- Producers work on private temporary files. A `.txn` hard link protects each file being installed or retired. The catalog transaction includes all outputs, the promotion if necessary, and removal of replaced references. On failure the previous catalog remains authoritative. Acknowledgment precedes unlink. The writer releases any old backup references first. On explicit recovery, a committed ID keeps its asset, an absent ID loses only the matching transaction links. File type, device and inode are checked. A conflicting journal or ambiguous orphan is left for inspection. CCCLB retains its existing reservation and publish flow.
+- Backup format MINICCB1 retains its limits. Schema 6 identifies the scope as `MiniCC browser and local media`. New binary members stream in chunks of at most 1 MiB with byte and digest checks on export, staging and activation. Missing or changed payloads fail verification. Integrity checks cannot authenticate a maliciously rebuilt package. Only import trusted local backups.
+- To read an export outside the app, run `python3 Tools/extract_vault.py BACKUP NEW_DIRECTORY`. It emits a catalog and UUID-named media. MCV2 is decoded to JPEG. The export excludes browser tabs and settings and is for reading, not native restore. Use the original package for restore.
+
+## Historical baseline
+
 MiniCC 1.4.5.5 EA uses browser catalog schema 5, MCV version 2 and portable backup format 1. All checksums described here are unkeyed SHA-256. An attacker who changes both data and checksums can forge a package. MCV masking provides casual privacy when browsing files. URL, note and tag metadata remain readable.
 
 ## Browser data

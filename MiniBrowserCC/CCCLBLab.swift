@@ -41,7 +41,7 @@ struct LabRun: Codable, Identifiable {
     }
 
     static let launchID = UUID()
-    var schema = "TRACE/LAB-6.6.6/2"
+    var schema = "TRACE/ASTRA-2.0.0/2"
     // Optional for 6060601 imports. No invented dates or IDs for historical data.
     var startedUTC: Double?
     var launch: UUID?

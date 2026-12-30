@@ -1,5 +1,7 @@
 # MiniCC (MiniBrowserCC)
 
+> Nhánh ứng viên **2.0.0 Astra** có container riêng. Chưa phát hành. [Bàn giao kỹ thuật và kiểm thử Kho](Docs/ASTRA-2.md) · [Định dạng dữ liệu](Docs/STORAGE_FORMAT.md).
+
 Trình duyệt iOS tối giản viết bằng **SwiftUI + WKWebView**, tối ưu cho iPhone 11 (iOS 18.7) và build tự động thành file `.ipa` unsigned qua GitHub Actions (cài bằng LiveContainer / SideStore).
 
 ## Tính năng chính

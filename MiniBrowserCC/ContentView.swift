@@ -659,6 +659,7 @@ struct ContentView: View {
                                    currentSource: currentPersonalToolsSource,
                                    mountedView: webPool.mountedWebView(for:),
                                    mediaFrame: { id, view in webPool.mediaDiscoveryFrame(for: id, in: view) },
+                                   vaultDiscovery: webController,
                                    store: store,
                                    openVaultSource: { source in
                                        if store.openVaultSource(source) { home = nil }
@@ -1138,6 +1139,7 @@ struct ContentView: View {
                     text: $addressText,
                     requestFocus: $focusBottomURL,
                     textAlignment: .center,
+                    isSaved: !isURLEditing && store.resourceReference(for: ExactResourceURL(currentLiveURL())) != nil,
                     onEditingChanged: { editing in
                         isURLEditing = editing
                         if editing { addressDraftTabID = store.presentedTabID }

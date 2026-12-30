@@ -18,6 +18,7 @@ struct URLTextField: UIViewRepresentable {
     @Binding var text: String
     @Binding var requestFocus: Bool
     var textAlignment: NSTextAlignment = .left
+    var isSaved = false
     var onEditingChanged: ((Bool) -> Void)? = nil
     var onSubmit: () -> Void
 
@@ -47,6 +48,7 @@ struct URLTextField: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: UITextField, context: Context) {
+        uiView.textColor = isSaved ? .systemBlue : .label
         context.coordinator.parent = self
         if uiView.placeholder != placeholder {
             uiView.placeholder = placeholder

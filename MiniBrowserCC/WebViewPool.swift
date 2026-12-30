@@ -114,7 +114,8 @@ final class WebViewPool: ObservableObject {
             guard let url = URL(string: resolved) else { return }
             let request = URLRequest(url: url)
             let navigation: WKNavigation?
-            if restoring, let coord, store.takeRestoredPage(for: current.id, url: current.urlString) != nil {
+            let fromVault = store.consumeVaultOpening(current.id, url: current.urlString)
+            if let coord, (restoring && store.takeRestoredPage(for: current.id, url: current.urlString) != nil) || fromVault {
                 navigation = coord.load(request, in: wv, restoring: true)
             } else {
                 navigation = wv.load(request)

@@ -82,7 +82,7 @@ enum DataBackup {
         let tabs: Int
         let bookmarks: Int
         let resources: Int
-        let assets: [VaultAsset]
+        let assets: [VaultFile]
     }
 
     struct Prepared {
@@ -175,7 +175,7 @@ enum DataBackup {
         guard try read(staged, bytes.count) == bytes else { throw DataManagementError.storage }
     }
 
-    private static func enoughSpace(_ bytes: UInt64, at url: URL) throws {
+    static func enoughSpace(_ bytes: UInt64, at url: URL) throws {
         let attributes = try FileManager.default.attributesOfFileSystem(forPath: url.path)
         guard let free = attributes[.systemFreeSize] as? NSNumber, free.uint64Value >= bytes else {
             throw DataManagementError.space
@@ -203,7 +203,7 @@ enum DataBackup {
             throw DataManagementError.invalid
         }
         let capacity = catalog.assets.reduce(UInt64(state.count + manifestLimit + 48)) {
-            $0 + UInt64($1.capture.bytes + VaultContainer.maxHeader + 40)
+            $0 + UInt64($1.bytes + VaultContainer.maxHeader + 40)
         }
         try enoughSpace(capacity, at: partial.deletingLastPathComponent())
         let file = try exclusiveFile(partial)
@@ -213,13 +213,18 @@ enum DataBackup {
         var inventory = [member(state)]
         for asset in catalog.assets.sorted(by: { $0.id.uuidString < $1.id.uuidString }) {
             try cancellation.check()
+            if case .media(let m) = asset {
+                try source.copyMedia(m, to: file, cancellation: cancellation)
+                inventory.append(Member(asset: m.id, bytes: m.bytes, sha256: m.checksum))
+                continue
+            }
             let data = try source.containerBytes(asset.id)
             try file.write(contentsOf: data)
             inventory.append(member(data, asset: asset.id))
         }
         let manifest = Manifest(version: 1, browserSchema: catalog.schema, mcvVersion: 2,
                                 appVersion: version, appBuild: build, created: Date(), snapshotID: UUID(),
-                                scope: scope, exclusions: exclusions, inventory: inventory)
+                                scope: catalog.schema == 6 ? "MiniCC browser and local media" : scope, exclusions: exclusions, inventory: inventory)
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let bytes = try encoder.encode(manifest)
@@ -237,14 +242,14 @@ enum DataBackup {
 
     static func validateInventory(_ manifest: Manifest) throws -> (Set<UUID>, UInt64) {
         guard manifest.version == 1, manifest.mcvVersion == 2,
-              [1, 2, 3, 5].contains(manifest.browserSchema) else { throw DataManagementError.unsupported }
-        guard manifest.scope == scope, manifest.exclusions == exclusions,
+              [1, 2, 3, 5, 6].contains(manifest.browserSchema) else { throw DataManagementError.unsupported }
+        guard manifest.scope == (manifest.browserSchema == 6 ? "MiniCC browser and local media" : scope), manifest.exclusions == exclusions,
               (1...fileLimit).contains(manifest.inventory.count),
               manifest.inventory[0].asset == nil else { throw DataManagementError.invalid }
         var payloadBytes: UInt64 = 0
         var ids: Set<UUID> = []
         for (index, entry) in manifest.inventory.enumerated() {
-            let limit = index == 0 ? stateLimit : VaultContainer.maxSize
+            let limit = index == 0 ? stateLimit : (manifest.browserSchema == 6 ? Int(totalLimit) : VaultContainer.maxSize)
             guard (1...limit).contains(entry.bytes), entry.sha256.count == 32 else {
                 throw DataManagementError.invalid
             }
@@ -309,6 +314,15 @@ enum DataBackup {
         let assets = Dictionary(uniqueKeysWithValues: catalog.assets.map { ($0.id, $0) })
         for entry in manifest.inventory.dropFirst() {
             guard let id = entry.asset, let asset = assets[id] else { throw DataManagementError.invalid }
+            if case .media(let media) = asset {
+                guard media.bytes == entry.bytes, media.checksum == entry.sha256 else { throw DataManagementError.invalid }
+                let destination = try vault.map { try exclusiveFile($0.appendingPathComponent(id.uuidString.lowercased() + ".asset")) }
+                defer { try? destination?.close() }
+                try VaultStorage.transfer(file, media, destination, cancellation)
+                try destination?.synchronize()
+                continue
+            }
+            guard case .grid(let asset) = asset, entry.bytes <= VaultContainer.maxSize else { throw DataManagementError.invalid }
             let data = try verifiedMember(entry)
             try verify(data, asset: asset)
             if let vault {
@@ -532,8 +546,14 @@ struct DataGenerations {
             guard let id = member.asset, let asset = assets[id] else { throw DataManagementError.invalid }
             let assetURL = vault.appendingPathComponent(id.uuidString.lowercased() + ".asset")
             let check = try PathCheck(assetURL)
-            let bytes = try DataBackup.verifiedMember(storage.containerBytes(id), member)
-            try DataBackup.verify(bytes, asset: asset)
+            switch asset {
+            case .media(let media):
+                guard member.bytes == media.bytes, member.sha256 == media.checksum else { throw DataManagementError.invalid }
+                try storage.copyMedia(media, cancellation: cancellation)
+            case .grid(let grid):
+                let bytes = try DataBackup.verifiedMember(storage.containerBytes(id), member)
+                try DataBackup.verify(bytes, asset: grid)
+            }
             assetChecks.append(check)
         }
         try checks.forEach { try $0.verify() }

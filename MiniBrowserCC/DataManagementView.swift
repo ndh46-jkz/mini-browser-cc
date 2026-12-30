@@ -31,8 +31,8 @@ struct DataManagementView: View {
                 LabeledContent("Tab", value: String(summary.tabs))
                 LabeledContent("Dấu trang", value: String(summary.bookmarks))
                 LabeledContent("Resource", value: String(summary.resources))
-                LabeledContent("Ảnh trong Kho", value: String(summary.assets))
-                LabeledContent("Dung lượng JPEG trong Kho", value: ByteCountFormatter.string(
+                LabeledContent("Media trong Kho", value: String(summary.assets))
+                LabeledContent("Dung lượng media trong Kho", value: ByteCountFormatter.string(
                     fromByteCount: Int64(summary.jpegBytes), countStyle: .file))
                 LabeledContent("Lượt lưu đã xác nhận cần xử lý", value: String(summary.reservations))
                 if let inspection {
@@ -41,7 +41,7 @@ struct DataManagementView: View {
                     if let pending = inspection.pending {
                         LabeledContent("Giao dịch Kho tại lần kiểm tra cuối", value: String(pending))
                     }
-                    Text(inspection.vaultProblem.map(message) ?? "Tệp ảnh Kho khớp với danh mục MiniCC đang mở.")
+                    Text(inspection.vaultProblem.map(message) ?? "Tệp media Kho khớp với danh mục MiniCC đang mở.")
                 }
                 Button("Kiểm tra dữ liệu") { inspect() }.disabled(busy)
                 Button("Thử phục hồi giao dịch Kho") {
@@ -57,8 +57,8 @@ struct DataManagementView: View {
             Section("Sao lưu & khôi phục") {
                 Button("Tạo bản sao lưu") { createBackup() }.disabled(busy)
                 Button("Chọn bản sao lưu trong Tệp") { picker = .open }.disabled(busy)
-                Text("Bản sao lưu gồm tab, dấu trang, Đã kiểm tra, Đã mở, cài đặt trình duyệt, ghi chú, thẻ, Resource và ảnh Kho.")
-                Text("Extension, dữ liệu trang web, khóa đăng nhập, liên kết Basecore và chẩn đoán nằm ngoài bản sao lưu. URL và ghi chú có thể đọc được. Ảnh được che khi duyệt tệp, bản sao lưu không được mã hóa.")
+                Text("Bản sao lưu gồm tab, dấu trang, Đã kiểm tra, Đã mở, cài đặt trình duyệt, ghi chú, thẻ, Resource và media Kho.")
+                Text("Extension, dữ liệu trang web, khóa đăng nhập, liên kết Basecore và chẩn đoán nằm ngoài bản sao lưu. URL và ghi chú có thể đọc được. Media và bản sao lưu không được mã hóa.")
             }.font(.body)
 
             if !localBackups.isEmpty {
@@ -76,7 +76,7 @@ struct DataManagementView: View {
                 Section("Xác nhận khôi phục") {
                     Text(prepared.manifest.created.formatted(date: .abbreviated, time: .shortened))
                     Text("MiniCC \(prepared.manifest.appVersion) · \(prepared.manifest.appBuild)")
-                    Text("\(prepared.catalog.tabs) tab · \(prepared.catalog.bookmarks) dấu trang · \(prepared.catalog.resources) Resource · \(prepared.catalog.assets.count) ảnh")
+                    Text("\(prepared.catalog.tabs) tab · \(prepared.catalog.bookmarks) dấu trang · \(prepared.catalog.resources) Resource · \(prepared.catalog.assets.count) media")
                     Text("Thay toàn bộ dữ liệu trong phạm vi sao lưu. MiniCC giữ bộ dữ liệu hiện tại riêng. Sau khi xác nhận, hãy đóng hẳn MiniCC rồi mở lại.")
                     if prepared.damagedPreimage {
                         Text("Dữ liệu hiện tại có lỗi. MiniCC giữ riêng các tệp hiện có để cứu dữ liệu.")

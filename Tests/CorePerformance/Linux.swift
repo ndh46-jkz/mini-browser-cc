@@ -18,7 +18,11 @@ func withAnimation(_ animation: Animation, _ body: () -> Void) { body() }
 private func digest(_ bytes: UnsafeRawPointer?, _ count: Int,
                     _ hash: UnsafeMutablePointer<UInt8>) -> UnsafeMutablePointer<UInt8>?
 
-enum SHA256 {
+struct SHA256 {
+    private var ctx = [UInt64](repeating: 0, count: 32)
+    init() { _ = shaInit(&ctx) }
+    mutating func update(data: Data) { _ = data.withUnsafeBytes { shaUpdate(&ctx, $0.baseAddress, $0.count) } }
+    mutating func finalize() -> [UInt8] { var out = [UInt8](repeating: 0, count: 32); _ = shaFinal(&out, &ctx); return out }
     static func hash(data: Data) -> [UInt8] {
         var out = [UInt8](repeating: 0, count: 32)
         _ = data.withUnsafeBytes { digest($0.baseAddress, $0.count, &out) }
@@ -34,4 +38,9 @@ extension URL {
     init(resolvingBookmarkData: Data, options: [Int], relativeTo: URL?,
          bookmarkDataIsStale: inout Bool) throws { fatalError() }
 }
+#endif
+#if os(Linux)
+@_silgen_name("SHA256_Init") private func shaInit(_ ctx: UnsafeMutableRawPointer) -> Int32
+@_silgen_name("SHA256_Update") private func shaUpdate(_ ctx: UnsafeMutableRawPointer, _ data: UnsafeRawPointer?, _ count: Int) -> Int32
+@_silgen_name("SHA256_Final") private func shaFinal(_ out: UnsafeMutablePointer<UInt8>, _ ctx: UnsafeMutableRawPointer) -> Int32
 #endif

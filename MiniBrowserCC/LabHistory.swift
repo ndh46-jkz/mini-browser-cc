@@ -7,7 +7,7 @@ enum LabScope: String, CaseIterable {
 // Serial-queue confined. Updates replace only the affected run, never the whole history.
 final class LabHistory {
     static let shared = LabHistory(root: FileManager.default.urls(for: .applicationSupportDirectory,
-        in: .userDomainMask)[0].appendingPathComponent("TRACE-LAB-666"))
+        in: .userDomainMask)[0].appendingPathComponent("TRACE-ASTRA-200"))
     private let queue = DispatchQueue(label: "MiniCC.Lab.History", qos: .utility)
     private let root: URL
     private let limit: Int

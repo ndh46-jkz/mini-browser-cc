@@ -44,3 +44,9 @@ Run Darwin STRICT and build the unsigned IPA with Xcode 16.4 and iOS SDK 18.5 on
 6. On cold launch and after foreground, open Tabs and Settings on their first tap. Repeat open and dismiss, including selection and close/undo from Tabs. Record any blank sheet or retained feedback surface.
 7. Confirm a Vault thumbnail and its detail both display, then leave the detail visible for 30 seconds. Check the diagnostic trace for repeated `vaultDecode` on that visible image.
 8. Start PiP, then run CCCLB from an authorized source while the app is active. Observe both sessions and verify that finishing, canceling and memory-pressure cleanup leave PiP under user control. Attach a usable sheet and privacy-safe stage records to the device result. Keep this candidate at DEVICE_PENDING until the iPhone checks run.
+
+## Astra 2 candidate
+
+Use the exact candidate SHA and isolated bundle. The earlier test counts are historical. Include `testVaultLocalMediaRoundTrip` in addition to the existing cases. This exercises ImageIO, local AVAsset validation, two-interval export, input preservation and HLS rejection. The local fixture server is test-only. The app's public downloader accepts direct HTTPS and does not inherit WebKit credentials.
+
+Also check authorized direct HTTPS MP4 with speech or a visible sync cue and audio, portrait rotation, VFR, a silent file, expired links, partial transfers, low space, cancellation and background suspension. Check all output boundaries and A/V sync on both merge and split. Verify source survival on failed or interrupted output. Compare actual bytes/min, perceived text and image quality and A/V quality on the device when acceptance is scheduled.

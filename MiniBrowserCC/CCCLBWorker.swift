@@ -10,6 +10,7 @@ struct CCCLBPreview {
     let report: CCCLBReport
     let jpeg: Data
     let image: UIImage
+    private let locator: ExactResourceURL?
     private let created = Date()
     private let width: Int
     private let height: Int
@@ -17,6 +18,7 @@ struct CCCLBPreview {
     init?(input: CCCLBInput, report: CCCLBReport, base64: String) {
         guard report.isUsable(for: input.preset), let decoded = CCCLBImage.decode(base64) else { return nil }
         self.jobID = input.ticket.job
+        self.locator = MediaDiscovery.httpURL(input.mediaURL) == nil ? nil : ExactResourceURL(input.mediaURL)
         self.sourcePage = input.allowsSavingPage ? input.sourcePage : nil
         self.preset = input.preset
         self.report = report
@@ -29,7 +31,7 @@ struct CCCLBPreview {
     func makeCapture(source: ExactResourceURL) -> VaultCapture {
         VaultCapture(id: jobID, source: source, created: created, preset: preset.rawValue,
                      validFrames: report.frames.filter { $0.status == .valid }.count,
-                     width: width, height: height, bytes: jpeg.count, checksum: Data(SHA256.hash(data: jpeg)))
+                     width: width, height: height, bytes: jpeg.count, checksum: Data(SHA256.hash(data: jpeg)), locator: locator)
     }
 }
 

@@ -498,6 +498,7 @@ struct TabsSheet: View {
             isHome: tab.isHome,
             hasTags: store.showTabMetadataIndicators && tab.hasTags,
             hasNote: store.showTabMetadataIndicators && tab.hasNote,
+            isSaved: store.resourceReference(for: tab.exactResourceURL) != nil,
             displayTitle: tab.title.isEmpty ? snapshot.domain(for: tab) : tab.title,
             isActive: store.presentedTabID == id,
             isChild: isChild || tab.groupRootID != nil, childCount: childCount, isExpanded: isExpanded, canExpand: canExpand,
@@ -566,6 +567,7 @@ private struct TabListRow: View, Equatable {
     let isHome: Bool
     let hasTags: Bool
     let hasNote: Bool
+    let isSaved: Bool
     let displayTitle: String
     let isActive: Bool
     let isChild: Bool
@@ -586,7 +588,7 @@ private struct TabListRow: View, Equatable {
     // Actions belong to the same sheet and tab ID. Mutating actions resolve live data.
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.id == rhs.id && lhs.url == rhs.url && lhs.isHome == rhs.isHome &&
-        lhs.hasNote == rhs.hasNote && lhs.hasTags == rhs.hasTags && lhs.displayTitle == rhs.displayTitle &&
+        lhs.isSaved == rhs.isSaved && lhs.hasNote == rhs.hasNote && lhs.hasTags == rhs.hasTags && lhs.displayTitle == rhs.displayTitle &&
         lhs.isActive == rhs.isActive && lhs.isChild == rhs.isChild &&
         lhs.childCount == rhs.childCount && lhs.isExpanded == rhs.isExpanded &&
         lhs.canExpand == rhs.canExpand
@@ -611,7 +613,7 @@ private struct TabListRow: View, Equatable {
                         .truncationMode(.tail)
                     Text(url)
                         .font(.caption2)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(isSaved ? .blue : .secondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
