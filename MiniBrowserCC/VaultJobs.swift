@@ -21,8 +21,19 @@ private struct ImportedPhoto: Transferable {
 @MainActor
 final class VaultJobs: ObservableObject {
     static let shared = VaultJobs()
-    @Published var status = ""
-    @Published var progress = 0.0
+    final class Activity: ObservableObject {
+        @Published var status = ""
+        @Published var progress = 0.0
+    }
+    let activity = Activity()
+    var status: String {
+        get { activity.status }
+        set { activity.status = newValue }
+    }
+    private var progress: Double {
+        get { activity.progress }
+        set { activity.progress = newValue }
+    }
     @Published var running = false
     @Published var revision = 0
     private var task: Task<Void, Never>?
@@ -38,121 +49,302 @@ final class VaultJobs: ObservableObject {
         case files([URL]), photos([PhotosPickerItem]), web(String, Bool, Bool)
         case edit(VaultMedia, [ClipInterval], remove: Bool, split: Bool, high: Bool, compress: Bool, keep: Bool)
 
-        func produce(_ engine: VaultEngine, store: BrowserStore) async throws -> ([VaultEngine.Output], UUID?) {
+        func produce(_ engine: VaultEngine, store: BrowserStore) async throws -> ([VaultEngine.Output], UUID?, [Int]) {
             var outputs = [VaultEngine.Output]()
+            var skipped = [Int]()
             switch self {
             case .web(let raw, let video, let original):
                 let patterns = await MainActor.run { store.blockedMediaPatterns }
                 outputs.append(try await engine.download(raw, video: video, original: original, patterns: patterns))
             case .files(let urls):
                 for (index, url) in urls.enumerated() {
+                    if Task.isCancelled && !outputs.isEmpty { break }
                     try Task.checkCancellation()
                     engine.progress("Ảnh \(index + 1)/\(urls.count)", Double(index) / Double(urls.count))
-                    let scoped = url.startAccessingSecurityScopedResource()
-                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    outputs.append(try DataBackup.coordinatedRead(url) { try engine.image($0) })
+                    do {
+                        let scoped = url.startAccessingSecurityScopedResource()
+                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                        outputs.append(try DataBackup.coordinatedRead(url) { try engine.image($0) })
+                    } catch {
+                        if Task.isCancelled && !outputs.isEmpty { break }
+                        try Task.checkCancellation()
+                        skipped.append(index + 1)
+                        Diagnostics.shared.point(.mediaItemFailure, in: engine.operation)
+                    }
                 }
             case .photos(let photos):
                 for (index, photo) in photos.enumerated() {
+                    if Task.isCancelled && !outputs.isEmpty { break }
                     try Task.checkCancellation()
                     engine.progress("Ảnh \(index + 1)/\(photos.count)", Double(index) / Double(photos.count))
-                    guard let copy = try await photo.loadTransferable(type: ImportedPhoto.self) else { throw MediaIssue.image }
-                    defer { try? FileManager.default.removeItem(at: copy.url) }
-                    outputs.append(try engine.image(copy.url))
+                    do {
+                        guard let copy = try await photo.loadTransferable(type: ImportedPhoto.self) else { throw MediaIssue.image }
+                        defer { try? FileManager.default.removeItem(at: copy.url) }
+                        outputs.append(try engine.image(copy.url))
+                    } catch {
+                        if Task.isCancelled && !outputs.isEmpty { break }
+                        try Task.checkCancellation()
+                        skipped.append(index + 1)
+                        Diagnostics.shared.point(.mediaItemFailure, in: engine.operation)
+                    }
                 }
             case .edit(let item, let ranges, let remove, let split, let high, let compress, let keep):
                 let url = engine.path(item.format.rawValue)
-                try DataBackup.enoughSpace(UInt64(item.bytes), at: engine.folder)
-                try await store.localCopy(item, to: url)
+                let storage = try await store.previewStorage(item)
+                try storage.previewLink(item, at: url)
+                defer { try? FileManager.default.removeItem(at: url) }
+                let handle = try DataBackup.regularFile(url)
+                defer { try? handle.close() }
+                try VaultStorage.transfer(handle, item, nil, nil)
                 outputs = try await engine.edit(url, item: item, ranges: ranges, remove: remove, split: split,
                                                 high: high, compress: compress)
-                return (outputs, keep ? nil : item.id)
+                return (outputs, keep ? nil : item.id, [])
             }
-            return (outputs, nil)
+            guard !outputs.isEmpty else { throw MediaIssue.image }
+            return (outputs, nil, skipped)
+        }
+    }
+
+    private let folder: URL
+    @Published private(set) var pending: PendingMedia?
+    @Published private(set) var occupied = false
+
+    init(support: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]) {
+        folder = support.appendingPathComponent("MiniCC-PendingMedia", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: folder.path) else { return }
+        occupied = true
+        pending = try? PendingMedia.read(in: folder)
+        status = pending == nil ? "Phiên xử lý bị gián đoạn. Không đọc được danh sách kết quả." :
+            "Còn kết quả chờ ghi. Kiểm tra Kho trước khi thử lại."
+    }
+
+    @Published private(set) var prepared = [URL]()
+
+    // Even after an ambiguous acknowledgment a pending file can share
+    // its inode with a committed asset. Never hand that link to a provider.
+    func prepareExports() {
+        guard !running, let pending, prepared.isEmpty else { return }
+        running = true
+        status = "Đang xác minh bản xuất…"
+        let source = folder
+        task = Task {
+            defer { running = false; task = nil }
+            do {
+                let copies = try await Self.exportCopies(pending, from: source)
+                prepared = copies
+                status = "Chọn tệp để chia sẻ. Kết quả vẫn chờ ghi vào Kho."
+            } catch {
+                status = Task.isCancelled ? "Đã hủy xuất." : "Không thể xác minh bản xuất. Kiểm tra tệp và dung lượng."
+            }
+        }
+    }
+
+    private nonisolated static func exportCopies(_ receipt: PendingMedia, from folder: URL) async throws -> [URL] {
+        var copies = [URL]()
+        do {
+            for (item, source) in try receipt.outputs(in: folder) {
+                try Task.checkCancellation()
+                let input = try DataBackup.regularFile(source)
+                defer { try? input.close() }
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                    .appendingPathExtension(item.format.rawValue)
+                let output = try DataBackup.exclusiveFile(url)
+                copies.append(url)
+                defer { try? output.close() }
+                try VaultStorage.transfer(input, item, output, nil)
+                try output.synchronize()
+            }
+            return copies
+        } catch {
+            for url in copies { try? FileManager.default.removeItem(at: url) }
+            throw error
+        }
+    }
+
+    private func clean() {
+        for url in prepared { try? FileManager.default.removeItem(at: url) }
+        prepared = []
+        do {
+            try FileManager.default.removeItem(at: folder)
+            occupied = false
+            pending = nil
+        } catch {
+            pending = nil
+            occupied = true
+            status += " Chưa dọn được thư mục xử lý."
+        }
+    }
+
+    func discard() {
+        guard occupied, !running else { return }
+        Diagnostics.shared.count(.mediaDiscard)
+        status = "Đã bỏ kết quả chờ."
+        clean()
+    }
+
+    private func commit(_ receipt: PendingMedia, store: BrowserStore, owner: ResourceID?,
+                        timing: Diagnostics.Timing?) async throws {
+        status = "Đang xác minh và ghi Kho…"
+        progress = 1
+        let stage = Diagnostics.shared.begin(in: timing)
+        defer { Diagnostics.shared.end(.mediaCommit, stage) }
+        // Retry only transient gate contention. Never repeat production,
+        // retry ambiguous I/O or change owners on a timer.
+        for attempt in 0...2 {
+            try Task.checkCancellation()
+            let result: Result<Void, VaultError> = await withCheckedContinuation { continuation in
+                store.commitPending(receipt, folder: folder, confirmedDraftOwner: owner, cancellation: token) {
+                    continuation.resume(returning: $0)
+                }
+            }
+            if case .failure(.busy) = result, attempt < 2 {
+                Diagnostics.shared.point(.mediaRetry, in: timing)
+                try await Task.sleep(nanoseconds: attempt == 0 ? 150_000_000 : 350_000_000)
+                continue
+            }
+            try result.get()
+            break
+        }
+        status = "Đã lưu \(receipt.items.count) mục."
+        if let item = receipt.items.first, item.video && item.bytes == item.originalBytes {
+            status += " Giữ video gốc. Có thể nén sau."
+        }
+        if !receipt.skipped.isEmpty {
+            status += " Lỗi ảnh số " + receipt.skipped.map { String($0) }.joined(separator: ", ")
+        }
+        clean()
+        revision += 1
+    }
+
+    func retry(store: BrowserStore, owner: ResourceID?) {
+        guard !running, let pending else { return }
+        run(store: store, draft: nil) { timing in
+            Diagnostics.shared.point(.mediaRetry, in: timing)
+            try await self.commit(pending, store: store, owner: owner, timing: timing)
+        }
+    }
+
+    private func run(store: BrowserStore, draft: ExactResourceURL?,
+                     work: @escaping @MainActor (Diagnostics.Timing?) async throws -> Void) {
+        running = true
+        progress = 0
+        token = DataOperationCancellation()
+        if let draft { store.beginMetadataDraft(for: draft) }
+        task = Task {
+            let timing = Diagnostics.shared.begin(operation: true)
+            defer {
+                Diagnostics.shared.end(.mediaJob, timing)
+                if let draft { store.endMetadataDraft(for: draft) }
+                operation = nil
+                token = nil
+                task = nil
+                running = false
+            }
+            do { try await work(timing) }
+            catch {
+                Diagnostics.shared.point(Task.isCancelled ? .mediaCancel : .mediaFailure, in: timing)
+                status = Task.isCancelled ? "Đã hủy." :
+                    (error as? MediaIssue)?.rawValue ?? (error as? VaultError)?.message ??
+                    "Không hoàn tất. Kiểm tra quyền đọc, kết nối và dung lượng."
+                if pending != nil {
+                    status += " Đã giữ kết quả. Kiểm tra Kho trước khi ghi lại."
+                    revision += 1
+                } else if occupied { clean() }
+            }
         }
     }
 
     func start(_ input: Input, row: BrowserStore.Shelf, store: BrowserStore) {
         guard !running else { return }
+        guard !occupied else { status = "Cần xử lý kết quả đang chờ trong Kho."; return }
         let id = UUID()
         operation = id
-        running = true
-        progress = 0
         status = "Đang chuẩn bị…"
-        let cancel = DataOperationCancellation()
-        token = cancel
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("vault-" + id.uuidString)
-        let engine = VaultEngine(folder: folder, row: row) { [weak self] label, value in
-            Task { @MainActor in
-                guard self?.operation == id else { return }
-                self?.status = label
-                self?.progress = value
-            }
-        }
-        store.beginMetadataDraft(for: row.url)
-        task = Task {
-            let timing = Diagnostics.shared.begin(operation: true)
-            defer {
-                Diagnostics.shared.end(.mediaJob, timing)
-                store.endMetadataDraft(for: row.url)
-                operation = nil
-                token = nil
-                task = nil
-                running = false
-                revision += 1
-                try? FileManager.default.removeItem(at: folder)
-            }
-            do {
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-                let (outputs, replaced) = try await input.produce(engine, store: store)
-                try Task.checkCancellation()
-                operation = nil
-                status = "Đang xác minh và ghi Kho…"
-                progress = 1
-                let result: Result<Void, VaultError> = await withCheckedContinuation { continuation in
-                    store.changeShelf(row, .add(outputs, replacing: replaced), cancellation: cancel) { continuation.resume(returning: $0) }
+        run(store: store, draft: row.url) { [self] timing in
+            let fm = FileManager.default
+            try fm.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+            occupied = true
+            let engine = VaultEngine(folder: folder, row: row, operation: timing) { [weak self] label, value in
+                Task { @MainActor in
+                    guard self?.operation == id else { return }
+                    if self?.status != label { self?.status = label }
+                    self?.progress = value
                 }
-                try result.get()
-                status = "Đã lưu \(outputs.count) mục."
-                if let item = outputs.first?.0, item.video && item.bytes == item.originalBytes {
-                    status += " Giữ video gốc. Có thể nén sau."
-                }
-            } catch {
-                Diagnostics.shared.count(Task.isCancelled ? .mediaCancel : .mediaFailure)
-                status = Task.isCancelled ? "Đã hủy. Kiểm tra danh sách trước khi thử lại." :
-                    (error as? MediaIssue)?.rawValue ?? (error as? VaultError)?.message ??
-                    "Không hoàn tất. Kiểm tra quyền đọc, kết nối, dung lượng và thử lại."
             }
+            let (outputs, replaced, skipped) = try await input.produce(engine, store: store)
+            operation = nil
+            let receipt = PendingMedia(row: row, outputs: outputs, replacing: replaced, skipped: skipped)
+            pending = receipt
+            try receipt.persist(in: folder)
+            try Task.checkCancellation()
+            try await commit(receipt, store: store, owner: nil, timing: timing)
         }
     }
 }
 
 struct VaultJobStatus: View {
+    let store: BrowserStore
+    @ObservedObject private var activity = VaultJobs.shared.activity
+    @State private var confirmDiscard = false
+    @State private var confirmRetry = false
+    @State private var target: ResourceID?
     @ObservedObject private var jobs = VaultJobs.shared
 
     var body: some View {
-        if !jobs.status.isEmpty {
+        if !activity.status.isEmpty {
             Section {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
                         if jobs.running {
                             ProgressView()
                         } else {
-                            Image(systemName: jobs.status.hasPrefix("Đã lưu") ? "checkmark.circle.fill" : "info.circle")
-                                .foregroundStyle(jobs.status.hasPrefix("Đã lưu") ? Color.green : Color.orange)
+                            Image(systemName: activity.status.hasPrefix("Đã lưu") ? "checkmark.circle.fill" : "info.circle")
+                                .foregroundStyle(activity.status.hasPrefix("Đã lưu") ? Color.green : Color.orange)
                         }
-                        Text(jobs.status)
+                        Text(activity.status)
                             .font(.subheadline.weight(.semibold))
                         Spacer()
-                        if jobs.running && jobs.progress > 0 {
-                            Text("\(Int(min(max(jobs.progress, 0), 1) * 100))%")
+                        if jobs.running && activity.progress > 0 {
+                            Text("\(Int(min(max(activity.progress, 0), 1) * 100))%")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
                     }
 
+                    if jobs.occupied && !jobs.running {
+                        if let receipt = jobs.pending {
+                            Text(verbatim: receipt.source.rawValue).font(.caption).lineLimit(3)
+                            if jobs.prepared.isEmpty {
+                                Button("Chuẩn bị xuất riêng") { jobs.prepareExports() }.buttonStyle(.bordered)
+                            } else {
+                                ForEach(jobs.prepared, id: \.self) { url in
+                                    ShareLink(item: url) {
+                                        Label("Xuất tệp \((jobs.prepared.firstIndex(of: url) ?? 0) + 1)", systemImage: "square.and.arrow.up")
+                                    }.buttonStyle(.bordered)
+                                }
+                            }
+                            Button("Ghi lại kết quả (\(receipt.items.count))") {
+                                target = receipt.draft ? store.resourceReference(for: receipt.source)?.id : nil
+                                confirmRetry = true
+                            }
+                            .buttonStyle(.bordered)
+                            .confirmationDialog("Ghi kết quả vào Kho?", isPresented: $confirmRetry, titleVisibility: .visible) {
+                                Button(receipt.draft ? (target == nil ? "Tạo trang từ bản nháp" : "Thêm vào trang đã lưu cùng URL") :
+                                        (receipt.replacing == nil ? "Thêm vào trang ban đầu" : "Thay video ban đầu")) {
+                                    jobs.retry(store: store, owner: target)
+                                }
+                            }
+                        }
+                        Button("Bỏ kết quả chờ", role: .destructive) { confirmDiscard = true }
+                            .buttonStyle(.bordered)
+                            .confirmationDialog("Xóa vĩnh viễn kết quả chờ? Giữ nguyên dữ liệu đã ghi vào Kho.",
+                                                isPresented: $confirmDiscard, titleVisibility: .visible) {
+                                Button("Xóa kết quả chờ", role: .destructive) { jobs.discard() }
+                            }
+                    }
                     if jobs.running {
-                        ProgressView(value: min(max(jobs.progress, 0), 1))
+                        ProgressView(value: min(max(activity.progress, 0), 1))
                         HStack {
                             Text("Giữ app mở khi xử lý. Có thể đóng Kho để duyệt web.")
                                 .font(.caption2)
@@ -329,7 +521,7 @@ struct VaultImportView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .disabled(jobs.running)
+        .disabled(jobs.running || jobs.occupied)
     }
 
     private func start(_ input: VaultJobs.Input) {

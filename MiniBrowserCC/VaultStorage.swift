@@ -358,10 +358,12 @@ extension VaultStorage {
         }
     }
 
-    func retire(_ id: UUID) throws {
-        try inRoot { fd in
+    func retire(_ id: UUID, allowMissing: Bool = false) throws {
+        try inRoot(create: allowMissing) { fd in
+            guard try !exists(filename(id, .txn), in: fd),
+                  try !exists(filename(id, .save), in: fd), try !exists(filename(id, .delete), in: fd) else { throw VaultError.busy }
+            if allowMissing, try !exists(filename(id, .asset), in: fd) { return }
             guard try exists(filename(id, .asset), in: fd),
-                  try !exists(filename(id, .save), in: fd), try !exists(filename(id, .delete), in: fd),
                   linkat(fd, filename(id, .asset), fd, filename(id, .txn), 0) == 0 else { throw VaultError.storage }
         }
     }
@@ -444,7 +446,12 @@ extension VaultStorage {
     func previewLink(_ media: VaultMedia, at target: URL) throws {
         try inRoot { fd in
             let name = filename(media.id, .asset)
-            guard try exists(name, in: fd), linkat(fd, name, AT_FDCWD, target.path, 0) == 0 else {
+            guard try exists(name, in: fd) else { throw VaultError.missing }
+            var info = stat()
+            guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_size == media.bytes else {
+                throw VaultError.damaged
+            }
+            guard linkat(fd, name, AT_FDCWD, target.path, 0) == 0 else {
                 throw VaultError.missing
             }
         }

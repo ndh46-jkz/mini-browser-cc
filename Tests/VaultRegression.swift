@@ -70,6 +70,10 @@ struct VaultRegression {
 
     static func main() throws {
         let args = CommandLine.arguments
+        if args.count == 4, args[1] == "--txn-child" {
+            try txnChild(URL(fileURLWithPath: args[2]), args[3])
+            return
+        }
         if args.count == 4, args[1] == "--kill-child" {
             try killChild(in: URL(fileURLWithPath: args[2]), boundary: args[3])
             return
@@ -115,6 +119,8 @@ struct VaultRegression {
         let root = try fresh(fm.temporaryDirectory, "minicc-vault-" + UUID().uuidString)
         defer { try? fm.removeItem(at: root) }
         let fixture = try behavior(in: fresh(root, "v3"), output: CommandLine.arguments.dropFirst().first)
+        try txnRecovery(root)
+        try cacheRoundTrip(root)
         try mediaCatalog(in: root)
         try interruptions(in: root)
         try verifyTransient(in: fresh(root, "transient"))
@@ -124,6 +130,118 @@ struct VaultRegression {
         try backupRestore(in: root)
         try scaling(in: root, fixture: fixture)
         print("Vault transaction, identity, migration, recovery, concealment and scaling passed")
+    }
+
+    private static func txnChild(_ dir: URL, _ boundary: String) throws {
+        let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+        var armed = false
+        let store = BrowserStore(documents: dir, beforeVaultEncoding: {
+            if armed { entered.signal(); resume.wait() }
+        })
+        let tab = store.openNewTab(urlString: a)
+        store.flushSaveState()
+        let draft = store.newShelf(for: tab.id, url: ExactResourceURL(a))!
+        func make(_ parent: UUID?) throws -> (VaultMedia, URL) {
+            let url = dir.appendingPathComponent(UUID().uuidString + ".jpg")
+            try jpeg.write(to: url)
+            return (VaultMedia(id: UUID(), resourceID: draft.id, source: draft.url, locator: nil,
+                               created: Date(), format: .jpg, bytes: jpeg.count, checksum: Data(SHA256.hash(data: jpeg)),
+                               duration: nil, originalBytes: jpeg.count, parent: parent), url)
+        }
+        let first = try make(nil)
+        try wait { store.changeShelf(draft, .add([first], replacing: nil), completion: $0) }.get()
+        let row = store.shelves()[0]
+        let replacement = try make(first.0.id)
+        let receipt = PendingMedia(row: row, outputs: [replacement], replacing: first.0.id, skipped: [2])
+        try receipt.persist(in: dir)
+        let storage = VaultStorage(documents: dir)
+        switch boundary {
+        case "ready": break
+        case "install": try storage.install(replacement.0, from: replacement.1)
+        case "cleanup":
+            try wait { store.commitPending(receipt, folder: dir, cancellation: nil, completion: $0) }.get()
+        default:
+            armed = true
+            store.commitPending(receipt, folder: dir, cancellation: nil) { _ in fatalError("unexpected ack") }
+            var reached = false
+            spin { reached = reached || entered.wait(timeout: .now()) == .success; return reached }
+            if boundary == "durable" {
+                resume.signal()
+                while true {
+                    let bytes = try Data(contentsOf: state(dir))
+                    if String(decoding: bytes, as: UTF8.self).contains(replacement.0.id.uuidString) { break }
+                    Thread.sleep(forTimeInterval: 0.002)
+                }
+            }
+        }
+        try Data([1]).write(to: dir.appendingPathComponent("halt"))
+        DispatchSemaphore(value: 0).wait()
+    }
+
+    private static func txnRecovery(_ root: URL) throws {
+        for boundary in ["ready", "install", "retired", "durable", "cleanup"] {
+            let dir = try fresh(root, "txn-" + boundary)
+            let child = try childProcess(["--txn-child", dir.path, boundary])
+            defer { if child.isRunning { child.terminate() } }
+            killAfter(dir.appendingPathComponent("halt"), child: child)
+            let receipt = try PendingMedia.read(in: dir)
+            let store = BrowserStore(documents: dir)
+            try wait(store.recoverVault).get()
+            try wait(store.recoverVault).get()
+            let storage = VaultStorage(documents: dir)
+            let committed = ["durable", "cleanup"].contains(boundary)
+            let before = store.shelves()[0]
+            precondition(before.media == (committed ? receipt.items : [receipt.parent!]))
+            try storage.copyMedia(before.media[0])
+            func retry() throws {
+                try wait { store.commitPending(receipt, folder: dir, cancellation: nil, completion: $0) }.get()
+            }
+            if !committed {
+                try wait { store.changeShelf(before, .annotate(ResourceMetadata(note: "Đường dẫn 🧪")), completion: $0) }.get()
+                try wait { store.changeShelf(store.shelves()[0], .rename(ExactResourceURL(b)), completion: $0) }.get()
+                try retry()
+                precondition(store.shelves()[0].url == ExactResourceURL(b))
+                precondition(store.shelves()[0].searchText(tags: [:]).contains("duong dan"))
+            }
+            mustFail { try retry() }
+            precondition(store.shelves()[0].media == receipt.items && receipt.skipped == [2])
+            try storage.copyMedia(receipt.items[0])
+            mustFail { try storage.copyMedia(receipt.parent!) }
+            try check(storage.inventory().count == 1)
+            try wait { store.changeShelf(store.shelves()[0], .erase, completion: $0) }.get()
+            mustFail { try retry() }
+            precondition(store.shelves().isEmpty)
+        }
+        print("SIGKILL receipt, installed, retired, durable before ack and cleaned; explicit retry and stale ownership passed")
+    }
+
+    private static func cacheRoundTrip(_ root: URL) throws {
+        let dir = try fresh(root, "cache")
+        let store = BrowserStore(documents: dir)
+        let tab = store.openNewTab(urlString: a)
+        for i in 0..<530 {
+            _ = store.openChildTab(urlString: "https://example.test/\(i)", from: tab, activate: false)
+        }
+        store.flushSaveState()
+        var saved = false
+        store.saveResource(store.resourceSaveIntent(for: tab.id)!) { saved = (try? $0.get()) != nil }
+        spin { saved }
+        let tricky = "Đe\u{301} 🧪 \"tabs\":[] \\ /\n\t"
+        for note in [tricky, tricky.precomposedStringWithCanonicalMapping] {
+            try wait { store.changeShelf(store.shelves()[0], .annotate(ResourceMetadata(note: note)), completion: $0) }.get()
+            store.updateMetadata(tabID: tab.id, url: a, title: note)
+            store.flushSaveState()
+            let loaded = BrowserStore(documents: dir)
+            precondition(loaded.tabs == store.tabs && loaded.shelves() == store.shelves())
+            precondition(loaded.tab(withID: tab.id)!.title.utf8.elementsEqual(store.tab(withID: tab.id)!.title.utf8))
+            precondition(loaded.shelves()[0].metadata.note!.utf8.elementsEqual(note.utf8))
+            _ = store.openChildTab(urlString: "https://example.test/extra", from: tab, activate: false, bypassDedup: true)
+        }
+        try wait { store.changeShelf(store.shelves()[0], .erase, completion: $0) }.get()
+        store.flushSaveState()
+        let loaded = BrowserStore(documents: dir)
+        precondition(!loaded.recoveryRequired && loaded.shelves().isEmpty && loaded.tabs == store.tabs)
+        print("Large v6 cache cold/hot Unicode, escaping, prepend, empty catalog and reload passed")
     }
 
     private static func mediaCatalog(in root: URL) throws {
@@ -186,8 +304,20 @@ struct VaultRegression {
         let corrupted = file(dir, second.0.id, "asset")
         try jpeg.write(to: corrupted, options: .atomic)
         mustFail { try backup(store) }
-        try payload.write(to: corrupted, options: .atomic)
+        mustFail { try storage.previewLink(second.0, at: dir.appendingPathComponent("truncated")) }
+        try fm.removeItem(at: corrupted)
+        mustFail { try backup(store) }
+        failure(.missing) { try wait(store.recoverVault).get() }
+        precondition(store.missingVaultFiles == [second.0.id])
+        mustFail { try storage.retire(second.0.id) }
+        try change(.remove([second.0.id]))
+        precondition(store.shelves()[0].media.count == 1 && store.missingVaultFiles.isEmpty)
+        let survivor = store.shelves()[0].media[0]
+        let lease = dir.appendingPathComponent("lease.mp4")
+        try storage.previewLink(survivor, at: lease)
         try change(.remove(Set(store.shelves()[0].media.map(\.id))))
+        try check(Data(contentsOf: lease) == payload)
+        try fm.removeItem(at: lease)
         precondition(store.shelves()[0].media.isEmpty && store.vaultRows().count == 1)
         try change(.erase)
         precondition(BrowserStore(documents: dir).shelves().isEmpty)
@@ -213,6 +343,24 @@ struct VaultRegression {
         let saved = store.shelves()[0]
         precondition(draft.isDraft && !saved.isDraft)
         let other = store.openNewTab(urlString: b, bypassDedup: true)
+        let captured = store.newShelf(for: other.id, url: ExactResourceURL(b))!
+        let ready = dir.appendingPathComponent(UUID().uuidString + ".jpg")
+        try jpeg.write(to: ready)
+        let pendingItem = VaultMedia(id: UUID(), resourceID: captured.id, source: captured.url, locator: nil,
+                                     created: Date(), format: .jpg, bytes: jpeg.count, checksum: Data(SHA256.hash(data: jpeg)),
+                                     duration: nil, originalBytes: jpeg.count, parent: nil)
+        let pending = PendingMedia(row: captured, outputs: [(pendingItem, ready)], replacing: nil, skipped: [])
+        try pending.persist(in: dir)
+        let descriptor = dir.appendingPathComponent("ready.json")
+        var bad = try JSONSerialization.jsonObject(with: Data(contentsOf: descriptor)) as! [String: Any]
+        bad["digest"] = Data(repeating: 0, count: 32).base64EncodedString()
+        try JSONSerialization.data(withJSONObject: bad).write(to: descriptor, options: .atomic)
+        failure(.damaged) { try PendingMedia.read(in: dir) }
+        try pending.persist(in: dir)
+        let invalid = PendingMedia(row: captured, outputs: [(pendingItem, dir.appendingPathComponent("bad.jpg"))],
+                                   replacing: nil, skipped: [])
+        mustFail { try invalid.persist(in: dir) }
+        try check(PendingMedia.read(in: dir).items == pending.items)
         var promoted = false
         store.saveResource(store.resourceSaveIntent(for: other.id)!) { result in
             if case .success = result { promoted = true }
@@ -225,6 +373,14 @@ struct VaultRegression {
         try apply(saved, .annotate(ResourceMetadata(note: "first")))
         func owner(_ raw: String) -> BrowserStore.Shelf { store.shelves().first { $0.url == ExactResourceURL(raw) }! }
         try apply(owner(b), .annotate(ResourceMetadata(note: "second")))
+        func attach(_ id: ResourceID?) throws {
+            try wait { store.commitPending(pending, folder: dir, confirmedDraftOwner: id, cancellation: nil, completion: $0) }.get()
+        }
+        mustFail { try attach(nil) }
+        mustFail { try attach(saved.id) }
+        try attach(owner(b).id)
+        precondition(owner(b).media[0].resourceID == owner(b).id && owner(b).metadata.note == "second")
+        try apply(owner(b), .remove([pendingItem.id]))
         mustFail { try apply(saved, .erase) }
         try apply(owner(a), .move([media.id], owner(b)))
         precondition(owner(b).media[0].source == ExactResourceURL(a) && owner(a).ids.isEmpty)
@@ -240,6 +396,9 @@ struct VaultRegression {
         let opened = store.activeTab!.id
         precondition(store.consumeVaultOpening(opened, url: b) && !store.consumeVaultOpening(opened, url: b))
         precondition(store.checkedEntry(for: b) != nil)
+        precondition(store.openVaultSource(ExactResourceURL(b)))
+        _ = store.selectTab(tab.id)
+        precondition(!store.consumeVaultOpening(opened, url: b))
         print("v6 draft promotion, cancellation, split rollback, streaming restore, collision, move, merge and checked opening passed")
     }
 

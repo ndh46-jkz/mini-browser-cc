@@ -1,5 +1,7 @@
 # MiniCC 2.0.0 Astra · bàn giao ứng viên
 
+> Cập nhật từ GE cho [ứng viên 2.0.0.2](FOUNDATION-2000002.md), gồm chính sách không nén lại, kết quả chờ ghi, recovery và số đo mới. Phần dưới mô tả 2.0.0.
+
 Nhánh `candidate/astra-2-vault` tách từ `lab/666-ccclb` tại `a593a09de8004322523118cd1bc5ed1c800b2e29`, tree `3b8755b977d5d72207f4b39d93637461d418d434`, LAB 6.6.6/6060602. Bản ứng viên dùng `local.minibrowser.cc.astra2`, build `2000000`, deployment iOS 16. Lấy SHA và tree ứng viên từ commit chứa tài liệu này và đối chiếu với SHA bàn giao. Không dùng lại kết quả CI53 cho ứng viên.
 
 **Trạng thái** · Kiểm thử lõi trên Linux. Chưa có kết quả Xcode, CI ứng viên, IPA, SHA-256 IPA hay nghiệm thu máy thật. Không phát hành. Chủ dự án tiếp tục dùng 666.

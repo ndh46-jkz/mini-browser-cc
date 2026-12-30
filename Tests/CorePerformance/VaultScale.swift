@@ -7,6 +7,9 @@ struct VaultScale {
     static func main() throws {
         for count in [800, 2000, 5000] {
             for mode in ["grid","grid6","mixed"] {
+                #if FOUNDATION_RUN
+                if count != 5000 || mode != "mixed" { continue }
+                #endif
                 let mixed = mode == "mixed"
                 #if LAB
                 if mode != "grid" { continue }
@@ -75,6 +78,32 @@ struct VaultScale {
                     String(format: "%.3f/%.3f", values.sorted()[9], values.sorted()[18])
                 }
                 print(count, mode, "cold", Int(cold), "snapshot",report(snapshots),"write",report(writes),"lookup",report(lookups))
+                #if FOUNDATION_RUN
+                var shelves = [Double](), children = [Double]()
+                for i in 0..<101 {
+                    let shelf = ms { precondition(store.shelves().count == 1000) }
+                    let child = ms { _ = store.openChildTab(urlString: "https://child.test/\(i)", from: graph[0], activate: false) }
+                    if i > 0 { shelves.append(shelf); children.append(child) }
+                }
+                for (label, samples) in [("shelves", shelves), ("child", children)] {
+                    print(label, samples.sorted()[49], samples.sorted()[94])
+                }
+                var projections = [Double](), bursts = [Double]()
+                for i in 0...20 {
+                    let burst = ms {
+                        for j in 0..<10 {
+                            _ = store.openChildTab(urlString: "https://child.test/branch/\(i)/\(j)", from: graph[0], activate: false)
+                        }
+                        store.flushSaveState()
+                    }
+                    let projection = ms { precondition(store.tabListSnapshot().count == 5101 + (i + 1) * 10) }
+                    if i > 0 { bursts.append(burst); projections.append(projection) }
+                }
+                print("10 children+flush", report(bursts), "list", report(projections))
+                print("state bytes", try Data(contentsOf: file).count)
+                let restored = BrowserStore(documents: root)
+                precondition(restored.tabs == store.tabs && restored.shelves() == store.shelves())
+                #endif
             }
         }
     }

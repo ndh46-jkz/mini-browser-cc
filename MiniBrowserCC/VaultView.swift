@@ -27,6 +27,7 @@ struct VaultView: View {
     @State private var rows = [BrowserStore.Shelf]()
     @State private var visibleRows = [BrowserStore.Shelf]()
     @State private var query = ""
+    @State private var index = [ResourceID: String]()
     @State private var filter = "Tất cả"
     @State private var error: VaultError?
     @State private var draft: BrowserStore.Shelf?
@@ -39,7 +40,7 @@ struct VaultView: View {
 
     var body: some View {
         List {
-            VaultJobStatus()
+            VaultJobStatus(store: store)
 
             if let error {
                 Section {
@@ -122,7 +123,7 @@ struct VaultView: View {
             if let draft, let source {
                 NavigationStack {
                     List {
-                        VaultJobStatus()
+                        VaultJobStatus(store: store)
                         VaultImportView(
                             store: store,
                             row: draft,
@@ -275,6 +276,9 @@ struct VaultView: View {
                     .foregroundStyle(.blue)
                     .lineLimit(1)
 
+                if !store.missingVaultFiles.isEmpty && !store.missingVaultFiles.isDisjoint(with: row.ids) {
+                    Label("Thiếu tệp", systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                }
                 if info.tail != info.host {
                     Text(info.tail)
                         .font(.caption)
@@ -346,8 +350,12 @@ struct VaultView: View {
     }
 
     private func applyFilter() {
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let catalog = store.tagCatalog
+        let needle = BrowserStore.Shelf.fold(query.trimmingCharacters(in: .whitespacesAndNewlines))
+        if !needle.isEmpty && index.isEmpty {
+            let names = Dictionary(uniqueKeysWithValues: store.tagCatalog.map { ($0.id, $0.name) })
+            index = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0.searchText(tags: names)) })
+        }
+        let lookup = index
         visibleRows = rows.filter { r in
             switch filter {
             case "Ảnh": if !r.media.contains(where: { !$0.video }) { return false }
@@ -357,21 +365,12 @@ struct VaultView: View {
             case "Ghi chú": if r.metadata.note == nil && r.metadata.alternateNotes.isEmpty { return false }
             default: break
             }
-            guard !needle.isEmpty else { return true }
-            if r.url.rawValue.localizedCaseInsensitiveContains(needle) { return true }
-            if let note = r.metadata.note, note.localizedCaseInsensitiveContains(needle) { return true }
-            if r.metadata.alternateNotes.contains(where: { $0.localizedCaseInsensitiveContains(needle) }) { return true }
-            if let ids = r.metadata.tagIDs, !ids.isEmpty {
-                let idSet = Set(ids)
-                if catalog.contains(where: { idSet.contains($0.id) && $0.name.localizedCaseInsensitiveContains(needle) }) {
-                    return true
-                }
-            }
-            return false
+            return needle.isEmpty || lookup[r.id]?.contains(needle) == true
         }
     }
 
     private func reload() {
+        index = [:]
         rows = store.shelves()
         source = page()
         draft = source.flatMap { store.newShelf(for: $0.tabID, url: $0.pageURL) }
@@ -434,7 +433,7 @@ private struct ShelfDetail: View {
         }
 
         List {
-            VaultJobStatus()
+            VaultJobStatus(store: store)
 
             if let problem {
                 Section {
@@ -535,6 +534,9 @@ private struct ShelfDetail: View {
                                 HStack(spacing: 12) {
                                     MediaThumb(store: store, item: item, size: CGSize(width: 68, height: 50))
                                     VStack(alignment: .leading, spacing: 3) {
+                                        if store.missingVaultFiles.contains(item.id) {
+                                            Text("Thiếu tệp").foregroundStyle(.red)
+                                        }
                                         Text(item.video ? "Video" : "Ảnh")
                                             .font(.subheadline.weight(.semibold))
                                         HStack(spacing: 6) {
@@ -563,6 +565,9 @@ private struct ShelfDetail: View {
                                         .background(Color(UIColor.tertiarySystemFill))
                                         .clipShape(RoundedRectangle(cornerRadius: 8))
                                     VStack(alignment: .leading, spacing: 3) {
+                                        if store.missingVaultFiles.contains(grid.id) {
+                                            Text("Thiếu tệp").foregroundStyle(.red)
+                                        }
                                         Text("Lưới CCCLB")
                                             .font(.subheadline.weight(.semibold))
                                         Text("\(grid.capture.validFrames)/\(grid.capture.preset) khung xác minh")
@@ -598,7 +603,7 @@ private struct ShelfDetail: View {
                     .disabled(targets.isEmpty)
 
                     Button(role: .destructive) {
-                        ask(.remove(selected), "Xóa vĩnh viễn \(selected.count) mục media? Giữ trang và ghi chú. Không thể hoàn tác.")
+                        ask(.remove(selected), "Xóa vĩnh viễn \(selected.count) mục media? Nếu tệp bị thiếu, chỉ xóa bản ghi đã chọn. Giữ trang và ghi chú. Không thể hoàn tác.")
                     } label: {
                         Label("Xóa \(selected.count) mục đã chọn", systemImage: "trash")
                     }
@@ -685,7 +690,7 @@ private struct ShelfDetail: View {
                 .disabled(targets.isEmpty)
 
                 Button(role: .destructive) {
-                    ask(.erase, "Xóa vĩnh viễn URL, \(row.ids.count) media, ghi chú và liên kết thẻ của trang? Giữ tab và danh sách thẻ chung. Không thể hoàn tác.")
+                    ask(.erase, "Xóa vĩnh viễn URL, \(row.ids.count) media, ghi chú và liên kết thẻ của trang? Bao gồm cả bản ghi thiếu tệp. Giữ tab và danh sách thẻ chung. Không thể hoàn tác.")
                 } label: {
                     Label("Xóa trang khỏi Kho", systemImage: "trash")
                 }
@@ -712,7 +717,7 @@ private struct ShelfDetail: View {
         .sheet(isPresented: $showImportSheet) {
             NavigationStack {
                 List {
-                    VaultJobStatus()
+                    VaultJobStatus(store: store)
                     VaultImportView(store: store, row: row, discovery: discovery, canScan: canScan)
                 }
                 .listStyle(.insetGrouped)
@@ -808,11 +813,10 @@ private struct TargetResourcePickerSheet: View {
     @State private var search = ""
 
     private var filtered: [BrowserStore.Shelf] {
-        let needle = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let needle = BrowserStore.Shelf.fold(search.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !needle.isEmpty else { return targets }
         return targets.filter {
-            $0.url.rawValue.localizedCaseInsensitiveContains(needle) ||
-            ($0.metadata.note?.localizedCaseInsensitiveContains(needle) == true)
+            $0.searchText(tags: [:]).contains(needle)
         }
     }
 

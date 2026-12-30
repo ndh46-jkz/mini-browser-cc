@@ -104,6 +104,7 @@ final class WebViewPool: ObservableObject {
             if let pending { pendingInitialLoads[tabID] = pending }
             return
         case .skip:
+            _ = store.consumeVaultOpening(current.id, url: current.urlString)
             pendingInitialLoads.removeValue(forKey: tabID)
             initialLoads.removeValue(forKey: tabID)
             return
@@ -245,6 +246,10 @@ final class WebViewPool: ObservableObject {
                 }
                 runPendingInitialLoad(tabID: tab.id, wv: existing, coord: coordinators[tab.id],
                                       store: store, searchEngine: searchEngine, rulesReady: rulesReady)
+            } else {
+                // A live page needs no initial navigation. Never carry its
+                // exception into a later WebView eviction and cold reload.
+                _ = store.consumeVaultOpening(tab.id, url: tab.urlString)
             }
             return existing
         }

@@ -3,6 +3,22 @@ import AVKit
 import AVFoundation
 import ImageIO
 
+// These are process-local, disposable links only. A kill can leave a
+// reference to retired bytes until the next preview or system cleanup.
+private enum PreviewFiles {
+    static let directory: URL = {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("MiniCC-PreviewLinks", isDirectory: true)
+        try? fm.removeItem(at: root)
+        return root
+    }()
+
+    static func destination(_ item: VaultMedia) throws -> URL {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory.appendingPathComponent(UUID().uuidString).appendingPathExtension(item.format.rawValue)
+    }
+}
+
 private actor VaultThumbnails {
     static let shared = VaultThumbnails()
     private let cache = NSCache<NSUUID, UIImage>()
@@ -10,8 +26,7 @@ private actor VaultThumbnails {
     func image(_ item: VaultMedia, storage: VaultStorage) throws -> UIImage {
         if let image = cache.object(forKey: item.id as NSUUID) { return image }
         try Task.checkCancellation()
-        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            .appendingPathExtension(item.format.rawValue)
+        let path = try PreviewFiles.destination(item)
         try storage.previewLink(item, at: path)
         defer { try? FileManager.default.removeItem(at: path) }
         let frame: CGImage
@@ -32,7 +47,8 @@ private actor VaultThumbnails {
         }
         let result = UIImage(cgImage: frame)
         cache.countLimit = 80
-        cache.setObject(result, forKey: item.id as NSUUID)
+        cache.totalCostLimit = 8 * 1024 * 1024
+        cache.setObject(result, forKey: item.id as NSUUID, cost: frame.bytesPerRow * frame.height)
         return result
     }
 }
@@ -87,6 +103,8 @@ struct LocalMediaDetail: View {
     @State private var player: AVPlayer?
     @State private var photo: UIImage?
     @State private var file: URL?
+    @State private var lease: URL?
+    @State private var preparing = false
     @State private var error = ""
     @State private var ranges = [ClipInterval]()
     @State private var remove = false
@@ -117,7 +135,7 @@ struct LocalMediaDetail: View {
                         .padding(.horizontal)
                 }
 
-                VaultJobStatus()
+                VaultJobStatus(store: store)
                     .padding(.horizontal)
 
                 if player != nil || photo != nil {
@@ -179,6 +197,8 @@ struct LocalMediaDetail: View {
                         ShareLink(item: file) {
                             Label("Chia sẻ / Xuất tệp", systemImage: "square.and.arrow.up")
                         }
+                    } else if lease != nil {
+                        prepareExport
                     }
                     if let openSource {
                         Button {
@@ -210,22 +230,40 @@ struct LocalMediaDetail: View {
             }
         }
         .task {
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-                .appendingPathExtension(item.format.rawValue)
+            let url: URL
+            do { url = try PreviewFiles.destination(item) }
+            catch { self.error = VaultError.storage.message; return }
             do {
-                try await store.localCopy(item, to: url)
-                try Task.checkCancellation()
                 if let duration = item.duration {
-                    let asset = try await Task.detached { try VaultEngine.video(url) }.value
+                    let timing = Diagnostics.shared.begin()
+                    defer { Diagnostics.shared.end(.mediaPreview, timing) }
+                    let storage = try store.previewStorage(item)
+                    let asset = try await Task.detached {
+                        do { try storage.previewLink(item, at: url) }
+                        catch VaultError.missing {
+                            // An unavailable hard-link operation can look like
+                            // ENOENT on a provider. Fall back to a verified copy.
+                            let output = try DataBackup.exclusiveFile(url)
+                            defer { try? output.close() }
+                            try storage.copyMedia(item, to: output)
+                        }
+                        try VaultEngine.requireMovieHeader(url)
+                        return VaultEngine.localAsset(url)
+                    }.value
+                    guard try await asset.load(.isPlayable),
+                          abs(try await asset.load(.duration).seconds - duration) < 0.12 else { throw VaultError.damaged }
                     try Task.checkCancellation()
+                    lease = url
                     let avPlayer = AVPlayer(playerItem: AVPlayerItem(asset: asset))
                     player = avPlayer
                     ranges = [ClipInterval(start: 0, end: duration)]
                 } else {
+                    try await store.localCopy(item, to: url)
+                    try Task.checkCancellation()
                     guard let image = UIImage(contentsOfFile: url.path) else { throw VaultError.damaged }
                     photo = image
+                    file = url
                 }
-                file = url
             } catch {
                 try? FileManager.default.removeItem(at: url)
                 self.error = "Không thể đọc hoặc xác minh tệp. Kiểm tra dung lượng và bản sao lưu."
@@ -238,9 +276,27 @@ struct LocalMediaDetail: View {
             player = nil
             if let file { try? FileManager.default.removeItem(at: file) }
             file = nil
+            preparing = false
+            if let lease { try? FileManager.default.removeItem(at: lease) }
+            lease = nil
+        }
+        .task(id: preparing) {
+            guard preparing else { return }
+            defer { preparing = false }
+            // Sharing always gets an independent, verified export.
+            let export = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                .appendingPathExtension(item.format.rawValue)
+            do {
+                try await store.localCopy(item, to: export)
+                try Task.checkCancellation()
+                file = export
+            } catch {
+                try? FileManager.default.removeItem(at: export)
+                if !Task.isCancelled { self.error = "Không thể xác minh bản xuất. Kiểm tra tệp và dung lượng." }
+            }
         }
         .onChange(of: jobs.revision) { _ in
-            if !store.shelves().contains(where: { $0.media.contains(item) }) { dismiss() }
+            if !store.containsMedia(item) { dismiss() }
         }
     }
 
@@ -349,8 +405,16 @@ struct LocalMediaDetail: View {
                 }
                 .buttonStyle(.bordered)
                 .accessibilityLabel("Chia sẻ tệp")
+            } else if lease != nil {
+                prepareExport
             }
         }
+    }
+
+    private var prepareExport: some View {
+        Button { preparing = true } label: {
+            Label(preparing ? "Đang xác minh…" : "Chuẩn bị xuất", systemImage: "square.and.arrow.up")
+        }.disabled(preparing)
     }
 
     private var provenanceCard: some View {

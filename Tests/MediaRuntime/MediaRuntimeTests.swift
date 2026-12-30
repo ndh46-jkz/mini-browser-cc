@@ -32,6 +32,22 @@ final class MediaRuntimeTests: XCTestCase {
         XCTAssertNil(photo.0.locator)
         XCTAssertNotNil(UIImage(contentsOfFile: photo.1.path))
         XCTAssertThrowsError(try VaultEngine.video(file))
+        let broken = engine.path("png")
+        try Data("bad".utf8).write(to: broken)
+        let rejecting = BrowserStore(documents: folder, beforeVaultEncoding: { throw VaultError.catalog })
+        let producer = VaultJobs(support: folder)
+        producer.start(.files([file, broken, file]), row: row, store: rejecting)
+        try await waitFor("mixed batch retained") { !producer.running }
+        let batch = try XCTUnwrap(producer.pending)
+        XCTAssertEqual(batch.items.count, 2)
+        XCTAssertEqual(batch.skipped, [2])
+        XCTAssertTrue(rejecting.shelves().isEmpty)
+        let retry = VaultJobs(support: folder)
+        XCTAssertEqual(retry.pending?.items, batch.items)
+        retry.retry(store: store, owner: nil)
+        try await waitFor("commit only") { !retry.running }
+        XCTAssertEqual(store.shelves().first?.media, batch.items)
+        XCTAssertFalse(retry.occupied)
         let (download, _) = try await URLSession.shared.download(from: URL(string: fixture + "/flower.mp4")!)
         let movie = engine.path("mp4")
         try fm.moveItem(at: download, to: movie)
@@ -42,6 +58,16 @@ final class MediaRuntimeTests: XCTestCase {
                               checksum: DataBackup.digest(try Data(contentsOf: movie)),
                               duration: seconds, originalBytes: try VaultEngine.size(movie), parent: nil)
         let ranges = [ClipInterval(start: 0, end: seconds / 4), ClipInterval(start: seconds / 2, end: seconds)]
+        var refused = engine
+        var attempted = [String]()
+        refused.makeSession = { _, preset in attempted.append(preset); return nil }
+        do {
+            _ = try await refused.edit(movie, item: item, ranges: ranges, remove: false, split: false,
+                                       high: false, compress: false)
+            XCTFail("Passthrough unavailable must not encode")
+        } catch MediaIssue.passthrough {}
+        XCTAssertEqual(attempted, [AVAssetExportPresetPassthrough])
+        XCTAssertEqual(DataBackup.digest(try Data(contentsOf: movie)), item.checksum)
         for split in [true, false] {
             let outputs = try await engine.edit(movie, item: item, ranges: ranges, remove: false, split: split,
                                                 high: false, compress: !split)

@@ -8,6 +8,7 @@ import CryptoKit
 enum MediaIssue: String, Error {
     case source = "Cần liên kết HTTPS trực tiếp được phép tải. Không hỗ trợ HLS, DRM hoặc chuyển hướng. Hãy lấy liên kết mới."
     case incomplete = "Tệp không đầy đủ hoặc không đọc được. Kiểm tra nguồn và dung lượng trống."
+    case passthrough = "Không thể cắt mà không nén lại. Đã giữ bản gốc. Hãy đổi mốc hoặc bật Nén lại."
     case edit = "Không xác minh được hình, tiếng hoặc thời lượng. Bản trong Kho vẫn được giữ."
     case image = "Không đọc được ảnh tĩnh. Hãy chọn ảnh khác."
     case larger = "Bản nén không nhỏ hơn bản hiện có. Đã giữ nguyên video."
@@ -65,6 +66,10 @@ struct VaultEngine {
     typealias Output = (VaultMedia, URL)
     let folder: URL
     let row: BrowserStore.Shelf
+    var operation: Diagnostics.Timing? = nil
+    var makeSession: (AVAsset, String) -> AVAssetExportSession? = {
+        AVAssetExportSession(asset: $0, presetName: $1)
+    }
     let progress: (String, Double) -> Void
 
     static func size(_ url: URL) throws -> Int {
@@ -83,9 +88,11 @@ struct VaultEngine {
             throw MediaIssue.source
         }
         let file = path(video ? "mp4" : "img")
-        let timing = Diagnostics.shared.begin()
-        try await DirectDownload(progress: progress).fetch(url, to: file)
-        Diagnostics.shared.end(.mediaDownload, timing)
+        let timing = Diagnostics.shared.begin(in: operation)
+        do {
+            defer { Diagnostics.shared.end(.mediaDownload, timing) }
+            try await DirectDownload(progress: progress).fetch(url, to: file)
+        }
         try Task.checkCancellation()
         let locator = ExactResourceURL(raw)
         if !video { return try image(file, locator: locator) }
@@ -156,9 +163,9 @@ struct VaultEngine {
         }
         let bytes = try Self.size(file)
         let log = Diagnostics.shared
-        log.quantity(.mediaInputBytes, UInt64(input))
-        log.quantity(.mediaOutputBytes, UInt64(bytes))
-        log.quantity(.mediaRatioPermille, UInt64(Double(bytes) / Double(input) * 1000))
+        log.quantity(.mediaInputBytes, UInt64(input), in: operation)
+        log.quantity(.mediaOutputBytes, UInt64(bytes), in: operation)
+        log.quantity(.mediaRatioPermille, UInt64(Double(bytes) / Double(input) * 1000), in: operation)
         return (VaultMedia(id: UUID(), resourceID: row.id, source: parent?.source ?? row.url,
                            locator: locator, created: Date(), format: format, bytes: bytes,
                            checksum: Data(hash.finalize()), duration: duration, originalBytes: input, parent: parent?.id), file)
@@ -245,18 +252,18 @@ struct VaultEngine {
     }
 
     private func encode(_ asset: AVAsset, high: Bool, passthrough: Bool) async throws -> URL {
-        let timing = Diagnostics.shared.begin()
+        let timing = Diagnostics.shared.begin(in: operation)
         defer { Diagnostics.shared.end(.mediaCompress, timing) }
         let duration = asset.duration.seconds
         guard duration.isFinite, duration > 0, Self.budget(duration) < Double(Int64.max) else { throw MediaIssue.edit }
         let quality = high ? AVAssetExportPresetHEVCHighestQuality : AVAssetExportPresetHEVC1920x1080
         let compact = Self.budget(duration) < duration * 125_000 ? AVAssetExportPreset960x540 : AVAssetExportPreset1280x720
-        let presets = (passthrough ? [AVAssetExportPresetPassthrough] : []) + (high ? [quality] : [compact, quality])
+        let presets = passthrough ? [AVAssetExportPresetPassthrough] : (high ? [quality] : [compact, quality])
         try DataBackup.enoughSpace(UInt64(Self.budget(duration)), at: folder)
         for preset in presets {
             try Task.checkCancellation()
             guard ProcessInfo.processInfo.thermalState.rawValue < 2 else { throw MediaIssue.heat }
-            guard let session = AVAssetExportSession(asset: asset, presetName: preset),
+            guard let session = makeSession(asset, preset),
                   session.supportedFileTypes.contains(.mp4) else { continue }
             let url = path("mp4")
             session.outputURL = url
@@ -286,7 +293,7 @@ struct VaultEngine {
             }
             return url
         }
-        throw MediaIssue.edit
+        throw passthrough ? MediaIssue.passthrough : MediaIssue.edit
     }
 
     private static func matchesTracks(_ source: AVAsset, _ result: AVAsset) -> Bool {

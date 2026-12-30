@@ -603,7 +603,7 @@ struct VaultTimelineEditor: View {
                 Toggle("Ưu tiên chất lượng khi nén", isOn: $high)
                     .font(.subheadline)
             } else {
-                Text("Ưu tiên passthrough. Lưu ý: nếu passthrough không hỗ trợ định dạng này, engine hiện tại vẫn có thể nén dự phòng.")
+                Text("Chỉ xuất khi có thể cắt mà không nén lại. Nếu không thể xuất, video gốc vẫn được giữ.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }

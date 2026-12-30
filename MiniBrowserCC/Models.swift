@@ -775,18 +775,18 @@ final class TabListSnapshot {
         init(tabs: [BrowserTab], byRecency: [Int], diagnostics: Diagnostics) {
             diagnostics.quantity(.listLayoutItems, UInt64(tabs.count))
             self.byRecency = byRecency
-            let ids = Set(tabs.map(\.id))
+            let roots = Dictionary(tabs.lazy.map { ($0.id, $0.groupRootID ?? $0.id) }, uniquingKeysWith: { first, _ in first })
             var children: [UUID: [Int]] = [:]
             for index in byRecency {
-                if let parent = tabs[index].groupRootID, ids.contains(parent) {
+                if let parent = tabs[index].groupRootID, roots[parent] != nil {
                     children[parent, default: []].append(index)
                 }
             }
             childrenByRoot = children
-            rootsByID = Dictionary(tabs.map { ($0.id, $0.groupRootID ?? $0.id) }, uniquingKeysWith: { first, _ in first })
+            rootsByID = roots
             branches = tabs.indices.compactMap { index -> Branch? in
                 let tab = tabs[index]
-                if let parent = tab.groupRootID, ids.contains(parent) { return nil }
+                if let parent = tab.groupRootID, roots[parent] != nil { return nil }
                 let branch = children[tab.id, default: []]
                 return Branch(root: index, children: branch,
                               latestAt: max(tab.createdAt, branch.first.map { tabs[$0].createdAt } ?? tab.createdAt))
@@ -1064,10 +1064,14 @@ final class BrowserStore: ObservableObject {
     // promotion does not become a catalog owner until the writer acknowledges it.
     private var resourceMetadata: [ExactResourceURL: SessionResourceMetadata] = [:]
     private var savedResources: [ExactResourceURL: SavedResource] = [:] {
-        didSet { sortedCatalog = nil }
+        didSet { sortedCatalog = nil; shelfCache = nil }
     }
     private var sortedCatalog: [SavedResource]?
-    private var media: [VaultMedia] = []
+    private var shelfCache: [Shelf]?
+    private var mediaPositions: [UUID: Int]?
+    private var media: [VaultMedia] = [] {
+        didSet { shelfCache = nil; mediaPositions = nil }
+    }
     private var usesMediaSchema = false
     private var files: [VaultFile] { vaultSnapshotCache.map(VaultFile.grid) + media.map(VaultFile.media) }
     private var edit: CatalogEdit? {
@@ -1079,8 +1083,9 @@ final class BrowserStore: ObservableObject {
     private var usesVaultSchema = false
     private var vaultReservations: [UUID: VaultReservation] = [:]
     private var vaultAssets: [UUID: VaultAsset] = [:]
-    private var vaultSnapshotCache: [VaultAsset] = []
+    private var vaultSnapshotCache: [VaultAsset] = [] { didSet { shelfCache = nil } }
     private var pendingVault: PendingVault?
+    private(set) var missingVaultFiles = Set<UUID>()
     private var vaultBusy = false
     private let vaultQueue = DispatchQueue(label: "local.minibrowser.cc.vault", qos: .utility)
     private var vaultStorage: VaultStorage { VaultStorage(documents: documents) }
@@ -1287,6 +1292,7 @@ final class BrowserStore: ObservableObject {
     @Published private(set) var activeTabID: UUID? {
         didSet {
             guard oldValue != activeTabID else { return }
+            if vaultOpening?.0 != activeTabID { vaultOpening = nil }
             defer { didChangeTabList() }
             guard !isLoadingState, !isReplacingSelection else { return }
             if let id = activeTabID, let index = positions[id] {
@@ -1380,17 +1386,20 @@ final class BrowserStore: ObservableObject {
         }
     }
 
-    private func prependTab(_ tab: BrowserTab, activate: Bool) {
+    private func prependTab(_ tab: BrowserTab, activate: Bool, entry: TabURLIndex.Entry? = nil) {
         listMutationDepth += 1
         defer { finishTabListUpdate() }
         diagnostics.count(.indexPrepend)
         var inserted = projectMetadata(tab, for: tab.exactResourceURL)
         if activate { inserted.lastAccessedAt = Date() }
-        // Preserve the public array order, UUID and one list publication.
+        // Drop our immutable projection before array mutation to avoid
+        // copying the whole buffer when no sheet still holds it.
+        if cachedTabList != nil { diagnostics.quantity(.listInvalidated, 1) }
+        cachedTabList = nil
         mutateTabs { $0.insert(inserted, at: 0) }
         positions.prepend(tab.id)
         if let root = tab.groupRootID { childrenByRoot[root, default: []].insert(tab.id, at: 0) }
-        urlIndex.insert(TabURLIndex.Entry(tab), id: tab.id)
+        urlIndex.insert(entry ?? TabURLIndex.Entry(tab), id: tab.id)
         cachedTabRecency = nil
         cachedTabDomains = nil
         refreshPendingCloseProjection()
@@ -1944,7 +1953,12 @@ final class BrowserStore: ObservableObject {
         let resolved = URLNormalizer.coerceInputToURL(urlString, engine: searchEngine)
         guard resolved.lowercased() != URLNormalizer.homeURL,
               !URLNormalizer.isDedupExempt(resolved) else { return nil }
-        let key = NavigationKey(resolved)
+        return bestExistingTab(key: NavigationKey(resolved), excluding: excludedID,
+                               liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID)
+    }
+
+    private func bestExistingTab(key: NavigationKey, excluding excludedID: UUID? = nil,
+                                 liveTabIDs: Set<UUID>, activePiPTabID: UUID?) -> BrowserTab? {
         let candidates = urlIndex.byKey[key, default: []].compactMap(tab(withID:))
         return candidates.lazy.filter { $0.id != excludedID && !self.pendingDeletedIDs.contains($0.id) }.min {
             isHigherPriority($0, than: $1, liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID)
@@ -1997,9 +2011,17 @@ final class BrowserStore: ObservableObject {
             self.tab(withID: id).flatMap { $0.groupRootID == nil ? id : nil }
         }
         let resolved = URLNormalizer.coerceInputToURL(urlString, engine: searchEngine)
-        if !bypassDedup,
-           resolved.lowercased() != URLNormalizer.homeURL,
-           let existing = bestExistingTab(matching: resolved, liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID) {
+        let tabTitle = resolved == URLNormalizer.homeURL ? "Trang chủ" : title
+        let tab = BrowserTab(
+            urlString: resolved,
+            title: tabTitle,
+            groupRootID: targetRootID,
+            isHomeFromHold: isHomeFromHold ? true : nil,
+            prevTabID: prevTabID
+        )
+        let entry = TabURLIndex.Entry(tab)
+        if !bypassDedup, entry.eligible, let key = entry.key,
+           let existing = bestExistingTab(key: key, liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID) {
             // Nếu mở làm tab con trong nhóm `targetRootID` và tab trùng đang đứng lẻ (chưa thuộc hệ thống),
             // kéo thẳng tab đó về làm tab con của nhóm hiện tại (giữ nguyên groupTag, lịch sử, WKWebView).
             if let adopted = adoptStandaloneTab(existing, into: targetRootID) {
@@ -2019,16 +2041,8 @@ final class BrowserStore: ObservableObject {
             if !showSeenToastIfNeeded(for: resolved) { showDuplicateToast(for: existing, didNavigate: activate) }
             return existing
         }
-        let tabTitle = resolved == URLNormalizer.homeURL ? "Trang chủ" : title
-        let tab = BrowserTab(
-            urlString: resolved,
-            title: tabTitle,
-            groupRootID: targetRootID,
-            isHomeFromHold: isHomeFromHold ? true : nil,
-            prevTabID: prevTabID
-        )
         if targetRootID != nil { newChildIDs.insert(tab.id) }
-        prependTab(tab, activate: activate)
+        prependTab(tab, activate: activate, entry: entry)
         let hasStatus = showSeenToastIfNeeded(for: resolved)
         if !activate && !hasStatus {
             showOpenedToast(tabID: tab.id, label: targetRootID == nil ? "Đã mở tab ngoài" : "Đã mở tab trong nhóm")
@@ -3996,9 +4010,64 @@ final class BrowserStore: ObservableObject {
     }
     private var encodedColdFields: (ColdFields, Data)? // saveQueue only
 
+    // Writer-owned, bounded to the previous large snapshot. Align
+    // blocks from the tail so prepending a child changes only the head.
+    private var tabBlocks: [(tabs: [BrowserTab], bytes: Data)] = []
+
+    private func encodeHot(_ snapshot: Snapshot, using encoder: JSONEncoder) throws -> Data {
+        let tabs = snapshot.tabs
+        guard tabs.count >= 512 else {
+            tabBlocks.removeAll()
+            return try encoder.encode(snapshot)
+        }
+        var shell = snapshot
+        shell.tabs = []
+        let bytes = try encoder.encode(shell)
+        // Only splice a unique, unescaped, empty array emitted by our
+        // compact encoder. Other formatting / ambiguous keys use Codable.
+        let marker = Data("\"tabs\":[]".utf8)
+        guard let slot = bytes.range(of: marker),
+              bytes.range(of: marker, in: slot.upperBound..<bytes.endIndex) == nil else {
+            return try encoder.encode(snapshot)
+        }
+        var next: [(tabs: [BrowserTab], bytes: Data)] = []
+        for end in stride(from: tabs.count, to: 0, by: -128) {
+            let part = tabs[max(0, end - 128)..<end]
+            if next.count < tabBlocks.count {
+                let old = tabBlocks[next.count]
+                if part.elementsEqual(old.tabs, by: { a, b in
+                    a == b && a.urlString.utf8.elementsEqual(b.urlString.utf8) &&
+                    a.title.utf8.elementsEqual(b.title.utf8) &&
+                    (a.groupTag ?? "").utf8.elementsEqual((b.groupTag ?? "").utf8) &&
+                    (a.note ?? "").utf8.elementsEqual((b.note ?? "").utf8)
+                }) {
+                    next.append(old)
+                    continue
+                }
+            }
+            let block = Array(part)
+            let encoded = try encoder.encode(block)
+            guard encoded.first == 91, encoded.last == 93 else { throw StateError.invalid }
+            next.append((block, encoded))
+        }
+        tabBlocks = next
+        var result = Data()
+        result.reserveCapacity(bytes.count + next.reduce(0) { $0 + $1.bytes.count })
+        let split = slot.upperBound - 1
+        result.append(bytes[..<split])
+        for (index, block) in next.reversed().enumerated() {
+            if index != 0 { result.append(44) }
+            result.append(block.bytes.dropFirst().dropLast())
+        }
+        result.append(bytes[split...])
+        return result
+    }
+
     private func encodeForWrite(_ snapshot: Snapshot, using encoder: JSONEncoder) throws -> Data {
         guard snapshot.tabMetadataVersion == 6, let resources = snapshot.savedResources,
-              let grids = snapshot.vaultAssets, let media = snapshot.media else { return try encoder.encode(snapshot) }
+              let grids = snapshot.vaultAssets, let media = snapshot.media else {
+            return try encodeHot(snapshot, using: encoder)
+        }
         let fields = ColdFields(savedResources: resources, vaultAssets: grids, media: media)
         let cold: Data
         if let (previous, bytes) = encodedColdFields, previous == fields { cold = bytes }
@@ -4010,7 +4079,7 @@ final class BrowserStore: ObservableObject {
         hot.savedResources = nil
         hot.vaultAssets = nil
         hot.media = nil
-        var data = try encoder.encode(hot)
+        var data = try encodeHot(hot, using: encoder)
         guard data.last == 125, cold.first == 123 else { throw StateError.invalid }
         data.removeLast()
         data.append(44)
@@ -4021,7 +4090,11 @@ final class BrowserStore: ObservableObject {
     private func write(_ snap: Snapshot, revision: UInt64, operation: Diagnostics.Timing?, rotateBackup: Bool = true, vaultAssetCommit: Bool = false) -> Bool {
         guard revision > persistedRevision else { return true }
         do {
-            try Self.validate(snap)
+            let validation = diagnostics.begin(in: operation)
+            do {
+                defer { diagnostics.end(.saveValidation, validation) }
+                try Self.validate(snap)
+            }
             beforeSnapshotEncoding?()
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
@@ -4257,6 +4330,7 @@ final class BrowserStore: ObservableObject {
         tagCatalog = snap.tagCatalog ?? []
         usesCatalogSchema = (snap.tabMetadataVersion ?? 0) >= 3
         usesMediaSchema = snap.tabMetadataVersion == 6
+        missingVaultFiles.removeAll()
         media = snap.media ?? []
         usesVaultSchema = usesMediaSchema || snap.tabMetadataVersion == Self.vaultSchemaVersion
         vaultReservations = Dictionary(uniqueKeysWithValues: (snap.vaultReservations ?? []).map { ($0.id, $0) })
@@ -5366,6 +5440,9 @@ extension BrowserStore {
                             if journals.updateValue(entry, forKey: id) != nil { conflicts.insert(id) }
                         }
                     }
+                    let present = Set(entries.compactMap { id, entry in entry == .asset ? id : nil })
+                    self.missingVaultFiles = known.subtracting(present).subtracting(journals.keys)
+                    if !self.missingVaultFiles.isEmpty { warning = .missing }
                     if reserved.contains(where: { journals[$0] != .save }) { warning = .missing }
                     if !conflicts.isEmpty || entries.contains(where: { id, entry in
                         entry == .asset && id.map { !known.contains($0) && journals[$0] == nil } == true
@@ -5416,7 +5493,7 @@ extension BrowserStore {
 
     private func beginVault(_ completion: (Result<Void, VaultError>) -> Void) -> Bool {
         guard !dataRestartRequired, !isLoadingState, !recoveryRequired, !savesSuspended else { completion(.failure(.unavailable)); return false }
-        guard !vaultBusy, dataOperation == nil else { completion(.failure(.busy)); return false }
+        guard !vaultBusy, dataOperation == nil else { diagnostics.count(.vaultBusyReject); completion(.failure(.busy)); return false }
         vaultBusy = true
         return true
     }
@@ -5577,9 +5654,14 @@ extension BrowserStore {
                 vaultSnapshotCache = change.grids
                 vaultAssets = Dictionary(uniqueKeysWithValues: change.grids.map { ($0.id, $0) })
                 media = change.media
-                let projected = tabs.map { projectMetadata($0, for: $0.exactResourceURL) }
+                if !missingVaultFiles.isEmpty { missingVaultFiles.formIntersection(files.map(\.id)) }
                 objectWillChange.send()
-                tabStorage = projected
+                for url in change.affectedURLs {
+                    for id in urlIndex.byExact[url] ?? [] {
+                        guard let index = positions[id] else { continue }
+                        tabStorage[index] = projectMetadata(tabStorage[index], for: url)
+                    }
+                }
                 invalidateTabList()
             case .reserve(let reservation):
                 vaultReservations[reservation.id] = reservation
@@ -6122,16 +6204,29 @@ extension BrowserStore {
                      saved: Date(), grids: [], media: [], draft: true)
     }
 
+    func containsMedia(_ item: VaultMedia) -> Bool {
+        if mediaPositions == nil {
+            mediaPositions = Dictionary(uniqueKeysWithValues: media.indices.map { (media[$0].id, $0) })
+        }
+        guard let index = mediaPositions?[item.id] else { return false }
+        return media[index] == item
+    }
+
     func shelves() -> [Shelf] {
+        if let shelfCache { return shelfCache }
+        let timing = diagnostics.begin()
+        defer { diagnostics.end(.shelfBuild, timing) }
         let grids = Dictionary(grouping: vaultSnapshotCache, by: \.resourceID)
         let items = Dictionary(grouping: media, by: \.resourceID)
-        return savedResources.values.map { r in
+        let rows = savedResources.values.map { r in
             let g = grids[r.id] ?? []
             let m = items[r.id] ?? []
             let date = max(r.savedAt ?? .distantPast, g.map(\.capture.created).max() ?? .distantPast,
                            m.map(\.created).max() ?? .distantPast)
             return Shelf(id: r.id, url: r.url, metadata: r.metadata, saved: date, grids: g, media: m)
         }.sorted { $0.saved == $1.saved ? $0.url.rawValue.utf8.lexicographicallyPrecedes($1.url.rawValue.utf8) : $0.saved > $1.saved }
+        shelfCache = rows
+        return rows
     }
 
     enum ShelfAction {
@@ -6144,23 +6239,44 @@ extension BrowserStore {
         var resources: [ExactResourceURL: SavedResource]
         var grids: [VaultAsset]
         var media: [VaultMedia]
+        var affectedURLs = Set<ExactResourceURL>()
         var ordered: [SavedResource] {
             resources.values.sorted { $0.url.rawValue.utf8.lexicographicallyPrecedes($1.url.rawValue.utf8) }
         }
     }
 
-    private func proposal(_ row: Shelf, _ action: ShelfAction) throws -> CatalogEdit {
+    private func proposal(_ captured: Shelf, _ action: ShelfAction) throws -> CatalogEdit {
+        // Only additive jobs can rebase. Destructive UI confirmations keep
+        // their original compare-and-swap semantics.
+        var row = captured
+        if case .add = action {
+            if captured.draft {
+                row = Shelf(id: captured.id, url: captured.url,
+                            metadata: metadata(for: captured.url) ?? ResourceMetadata(),
+                            saved: captured.saved, grids: [], media: [], draft: true)
+            } else {
+                guard let current = shelves().first(where: { $0.id == captured.id }) else { throw VaultError.stale }
+                row = current
+            }
+        } else {
+            guard shelves().first(where: { $0.id == row.id })?.ids == row.ids else { throw VaultError.stale }
+        }
         var resources = savedResources
         if row.draft {
             guard case .add(_, nil) = action, resources[row.url] == nil,
                   row.metadata == (metadata(for: row.url) ?? ResourceMetadata()) else { throw VaultError.stale }
             resources[row.url] = SavedResource(savedAt: Date(), id: row.id, url: row.url, metadata: row.metadata)
         }
-        guard !dataRestartRequired, !savesSuspended, pendingResourceSaves.isEmpty, vaultReservations.isEmpty,
-              let record = resources[row.url], record.id == row.id, record.metadata == row.metadata,
-              row.ids == Set(vaultSnapshotCache.filter { $0.resourceID == row.id }.map(\.id) +
-                             media.filter { $0.resourceID == row.id }.map(\.id)) else { throw VaultError.stale }
+        guard !dataRestartRequired, !savesSuspended else { throw VaultError.unavailable }
+        guard pendingResourceSaves.isEmpty, vaultReservations.isEmpty else {
+            diagnostics.count(.vaultBusyReject)
+            throw VaultError.busy
+        }
+        guard let record = resources[row.url], record.id == row.id, record.metadata == row.metadata else {
+            throw VaultError.stale
+        }
         var next = CatalogEdit(resources: resources, grids: vaultSnapshotCache, media: media)
+        next.affectedURLs.insert(row.url)
         var removed = Set<UUID>()
         switch action {
         case .annotate(let value):
@@ -6171,10 +6287,12 @@ extension BrowserStore {
                 throw VaultError.invalid
             }
             next.resources[row.url] = nil
+            next.affectedURLs.insert(url)
             next.resources[url] = SavedResource(savedAt: record.savedAt, id: record.id, url: url, metadata: record.metadata)
         case .merge(let target), .move(_, let target):
             guard target.id != row.id, var owner = savedResources[target.url], owner.id == target.id,
                   owner.metadata == target.metadata else { throw VaultError.stale }
+            next.affectedURLs.insert(target.url)
             var selected = row.ids
             if case .move(let ids, _) = action {
                 guard ids.isSubset(of: selected) else { throw VaultError.invalid }
@@ -6204,9 +6322,10 @@ extension BrowserStore {
                 guard item.valid, item.resourceID == row.id else { throw VaultError.invalid }
                 if let parent = item.parent {
                     guard let original = row.media.first(where: { $0.id == parent }),
+                          captured.media.contains(original),
                           original.source == item.source, original.locator == item.locator,
                           replaced == nil || replaced == parent else { throw VaultError.stale }
-                } else if item.source != row.url || replaced != nil { throw VaultError.invalid }
+                } else if item.source != captured.url || replaced != nil { throw VaultError.invalid }
                 next.media.append(item)
             }
         }
@@ -6220,11 +6339,21 @@ extension BrowserStore {
                      completion: @escaping (Result<Void, VaultError>) -> Void) {
         precondition(Thread.isMainThread)
         guard beginVault(completion) else { return }
-        let done: (Result<Void, VaultError>) -> Void = { self.finishVault($0, completion: completion) }
+        let timing = diagnostics.begin(operation: true)
+        let done: (Result<Void, VaultError>) -> Void = {
+            self.diagnostics.end(.shelfTransaction, timing)
+            self.finishVault($0, completion: completion)
+        }
         let proposed: CatalogEdit
         do { proposed = try proposal(row, action) }
         catch { done(.failure(error as? VaultError ?? .invalid)); return }
-        let retired = row.ids.subtracting(proposed.grids.map(\.id) + proposed.media.map(\.id))
+        // A sibling may have moved while the producer was running.
+        let retired = Set(files.map(\.id)).subtracting(proposed.grids.map(\.id) + proposed.media.map(\.id))
+        let explicitDeletion: Bool
+        switch action {
+        case .remove, .erase: explicitDeletion = true
+        default: explicitDeletion = false
+        }
         let storage = vaultStorage
         vaultQueue.async {
             var links = [UUID]()
@@ -6237,7 +6366,7 @@ extension BrowserStore {
                     }
                 }
                 for id in retired {
-                    try storage.retire(id)
+                    try storage.retire(id, allowMissing: explicitDeletion)
                     links.append(id)
                 }
             }
@@ -6247,7 +6376,9 @@ extension BrowserStore {
                     try staged.get()
                     try cancellation?.check()
                     let next = try self.proposal(row, action)
+                    let gate = self.diagnostics.begin(in: timing)
                     self.commitVault(.edit(next)) { saved in
+                        self.diagnostics.end(.shelfAck, gate)
                         self.settleLinks(intents) { result in done(saved ? result : .failure(.catalog)) }
                     }
                 } catch {
@@ -6280,7 +6411,7 @@ extension BrowserStore {
     }
 
     @MainActor func localCopy(_ item: VaultMedia, to destination: URL) async throws {
-        guard media.contains(item) else { throw VaultError.stale }
+        guard containsMedia(item) else { throw VaultError.stale }
         let storage = vaultStorage
         let copy = Task.detached(priority: .utility) {
             let output = try DataBackup.exclusiveFile(destination)
@@ -6293,7 +6424,106 @@ extension BrowserStore {
 
 extension BrowserStore {
     @MainActor func previewStorage(_ item: VaultMedia) throws -> VaultStorage {
-        guard media.contains(item) else { throw VaultError.stale }
+        guard containsMedia(item) else { throw VaultError.stale }
         return vaultStorage
+    }
+}
+
+// A producer receipt is separate from the catalog. No paths from a decoded
+// receipt are trusted and no receipt is replayed automatically at launch.
+struct PendingMedia: Codable {
+    let owner: ResourceID
+    let source: ExactResourceURL
+    let draft: Bool
+    let parent: VaultMedia?
+    let replacing: UUID?
+    let items: [VaultMedia]
+    let names: [String]
+    let skipped: [Int]
+
+    init(row: BrowserStore.Shelf, outputs: [(VaultMedia, URL)], replacing: UUID?, skipped: [Int]) {
+        owner = row.id
+        source = row.url
+        draft = row.isDraft
+        parent = row.media.first { $0.id == outputs.first?.0.parent }
+        self.replacing = replacing
+        items = outputs.map { $0.0 }
+        names = outputs.map { $0.1.lastPathComponent }
+        self.skipped = skipped
+    }
+
+    func outputs(in folder: URL) throws -> [(VaultMedia, URL)] {
+        guard !items.isEmpty, items.count == names.count, Set(names).count == names.count,
+              Set(items.map(\.id)).count == items.count, VaultCapture.validSource(source),
+              !draft || parent == nil, replacing == nil || replacing == parent?.id else { throw VaultError.invalid }
+        return try zip(items, names).map { item, name in
+            let parts = name.components(separatedBy: ".")
+            guard parts.count == 2, UUID(uuidString: parts[0])?.uuidString == parts[0],
+                  ["jpg","png","heic","mp4","mov","m4v"].contains(parts[1]),
+                  item.valid, item.resourceID == owner, item.parent == parent?.id,
+                  item.source == (parent?.source ?? source) else { throw VaultError.invalid }
+            return (item, folder.appendingPathComponent(name))
+        }
+    }
+
+    // Detect accidental damage to intent as well as corruption of the
+    // produced files. The digest is not an authentication mechanism.
+    private struct Envelope: Codable {
+        let payload: Data
+        let digest: Data
+    }
+    private static let limit = 16 * 1024 * 1024
+
+    func persist(in folder: URL) throws {
+        _ = try outputs(in: folder)
+        let payload = try JSONEncoder().encode(self)
+        let bytes = try JSONEncoder().encode(Envelope(payload: payload, digest: DataBackup.digest(payload)))
+        guard bytes.count <= Self.limit else { throw VaultError.invalid }
+        try bytes.write(to: folder.appendingPathComponent("ready.json"), options: .atomic)
+    }
+
+    static func read(in folder: URL) throws -> Self {
+        let file = try DataBackup.regularFile(folder.appendingPathComponent("ready.json"))
+        defer { try? file.close() }
+        guard let bytes = try file.read(upToCount: limit + 1), bytes.count <= limit else { throw VaultError.invalid }
+        let envelope = try JSONDecoder().decode(Envelope.self, from: bytes)
+        guard envelope.digest == DataBackup.digest(envelope.payload) else { throw VaultError.damaged }
+        let receipt = try JSONDecoder().decode(Self.self, from: envelope.payload)
+        _ = try receipt.outputs(in: folder)
+        return receipt
+    }
+}
+
+extension BrowserStore {
+    func commitPending(_ receipt: PendingMedia, folder: URL, confirmedDraftOwner: ResourceID? = nil,
+                       cancellation: DataOperationCancellation?, completion: @escaping (Result<Void, VaultError>) -> Void) {
+        do {
+            var outputs = try receipt.outputs(in: folder)
+            guard Set(files.map(\.id)).isDisjoint(with: receipt.items.map(\.id)) else { throw VaultError.stale }
+            let row: Shelf
+            if receipt.draft, let confirmedDraftOwner {
+                guard let current = shelves().first(where: { $0.id == confirmedDraftOwner && $0.url == receipt.source })
+                else { throw VaultError.stale }
+                row = current
+                for index in outputs.indices { outputs[index].0.resourceID = current.id }
+            } else {
+                row = Shelf(id: receipt.owner, url: receipt.source, metadata: ResourceMetadata(),
+                            saved: Date(), grids: [], media: receipt.parent.map { [$0] } ?? [], draft: receipt.draft)
+            }
+            changeShelf(row, .add(outputs, replacing: receipt.replacing), cancellation: cancellation, completion: completion)
+        } catch { completion(.failure(error as? VaultError ?? .invalid)) }
+    }
+}
+
+extension BrowserStore.Shelf {
+    static func fold(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "vi_VN"))
+            .replacingOccurrences(of: "đ", with: "d")
+    }
+
+    func searchText(tags: [UUID: String]) -> String {
+        let names = (metadata.tagIDs ?? []).compactMap { tags[$0] }
+        let terms = [url.rawValue, metadata.note ?? ""] + metadata.alternateNotes + names
+        return Self.fold(terms.joined(separator: "\n"))
     }
 }
