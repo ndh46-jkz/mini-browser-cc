@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>vi</string>
 	<key>CFBundleDisplayName</key>
-	<string>MiniCC 2.0.0 Astra</string>
+	<string>MiniCC 2.0.0.1 UX</string>
 	<key>LabSourceSHA</key>
 	<string>$(LAB_SOURCE_SHA)</string>
 	<key>CFBundleExecutable</key>

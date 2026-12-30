@@ -210,7 +210,7 @@ struct SettingsSheet: View {
                 Section("Nhập / Xuất danh sách URL (.txt)") {
                     TextField("Dán danh sách link vào đây…", text: $importText, axis: .vertical)
                         .lineLimit(3...6)
-                    Button("Xem trước danh sách nhập") {
+                    Button("Kiểm tra & nhập danh sách URL") {
                         importPreview = ImportPreview(text: importText)
                     }
                     .disabled(importText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -364,35 +364,15 @@ struct SettingsSheet: View {
             }
         }
         .sheet(item: $importPreview) { preview in
-            NavigationView {
-                List {
-                    if preview.lines.isEmpty {
-                        Text("Chưa có dòng URL HTTP hoặc HTTPS.")
-                            .foregroundColor(.secondary)
-                    }
-                    ForEach(preview.lines.indices, id: \.self) { index in
-                        Text(preview.lines[index]).lineLimit(2)
-                    }
-                }
-                .navigationTitle("Xem trước URL")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Hủy") { importPreview = nil }
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Nhập") {
-                            Diagnostics.shared.usage(.dataImport, surface: .settings)
-                            let count = store.importURLsFromText(preview.text)
-                            statusMsg = "Đã thêm \(count) tab mới."
-                            importText = ""
-                            importPreview = nil
-                        }
-                        .disabled(preview.lines.isEmpty)
-                    }
-                }
-            }
-            .navigationViewStyle(.stack)
+            BulkImportPreviewSheet(preview: preview, onCancel: {
+                importPreview = nil
+            }, onImport: {
+                Diagnostics.shared.usage(.dataImport, surface: .settings)
+                let count = store.importURLsFromText(preview.text)
+                statusMsg = "Đã thêm \(count) tab mới."
+                importText = ""
+                importPreview = nil
+            })
         }
     }
 
@@ -459,6 +439,96 @@ struct SettingsSheet: View {
         init(text: String) {
             self.text = text
             lines = Array(BrowserStore.importCandidateLines(in: text))
+        }
+    }
+
+    private struct BulkImportPreviewSheet: View {
+        let preview: ImportPreview
+        let onCancel: () -> Void
+        let onImport: () -> Void
+
+        @State private var showDetails = false
+        @State private var visibleLimit = 200
+
+        var body: some View {
+            NavigationView {
+                List {
+                    Section {
+                        if preview.lines.isEmpty {
+                            VStack(spacing: 8) {
+                                Image(systemName: "link.badge.plus")
+                                    .font(.largeTitle)
+                                    .foregroundColor(.secondary)
+                                Text("Chưa có URL HTTP hoặc HTTPS hợp lệ.")
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                                    .multilineTextAlignment(.center)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 16)
+                        } else {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(spacing: 10) {
+                                    Text("\(preview.lines.count)")
+                                        .font(.title.weight(.bold).monospacedDigit())
+                                        .foregroundColor(.accentColor)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("URL hợp lệ đã nhận diện")
+                                            .font(.subheadline.weight(.semibold))
+                                        Text("Sẽ tự lọc trùng và bỏ qua link đã kiểm tra khi nhập.")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+
+                                Button(action: onImport) {
+                                    Text("Nhập ngay \(preview.lines.count) URL")
+                                        .font(.headline)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                            .padding(.vertical, 6)
+                        }
+                    }
+
+                    if !preview.lines.isEmpty {
+                        Section {
+                            DisclosureGroup("Xem danh sách chi tiết (\(preview.lines.count) link)", isExpanded: $showDetails) {
+                                let shownCount = min(visibleLimit, preview.lines.count)
+                                ForEach(0..<shownCount, id: \.self) { index in
+                                    Text(preview.lines[index])
+                                        .font(.caption)
+                                        .lineLimit(2)
+                                        .padding(.vertical, 2)
+                                }
+                                if shownCount < preview.lines.count {
+                                    Button("Hiển thị thêm (\(preview.lines.count - shownCount) còn lại)") {
+                                        visibleLimit = min(visibleLimit + 200, preview.lines.count)
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                }
+                            }
+                        } footer: {
+                            Text("Danh sách mặc định thu gọn để bạn nhập nhanh mà không cần cuộn.")
+                        }
+                    }
+                }
+                .listStyle(.insetGrouped)
+                .navigationTitle("Nhập URL hàng loạt")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Hủy", action: onCancel)
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Nhập", action: onImport)
+                            .disabled(preview.lines.isEmpty)
+                    }
+                }
+            }
+            .navigationViewStyle(.stack)
         }
     }
 }
