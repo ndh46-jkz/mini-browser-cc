@@ -162,6 +162,7 @@ function inspect(match, job) {
             add(frame.getAttribute('src') || frame.getAttribute('data-src'), 'iframe', 7, frame);
             if (child && child !== doc) visit(child, frame.contentWindow, depth + 1, [...chain, frame]);
         }
+        if (mode === 'quick') return;
         // Fetch/XHR are reported by WebKit as resource initiators. Subscribe
         // only while this explicit scan runs, without replacing page APIs.
         const performance = win?.performance;
@@ -323,8 +324,8 @@ snapshot.entries = capturable.map(({ node, sourceNode, doc, chain, ...entry }) =
     ...entry, node: node ? new WeakRef(node) : null, sourceNode: sourceNode ? new WeakRef(sourceNode) : null,
     doc: new WeakRef(doc), chain: chain.map(frame => new WeakRef(frame))
 }));
-return { href, counts, activation, rows: capturable.map(({ kind, duration, width, height, evidence, url, chain, node, score }, index) => ({
-    score: Math.round(score),
+return { href, counts, activation, rows: capturable.map(({ kind, duration, width, height, evidence, url, chain, node, playing }, index) => ({
+    playing,
     initial: initial.get(node) ?? null, nested: chain.length > 0, previous: typeof previousURL !== 'undefined' && previousURL === url,
     index, kind, duration, width, height, evidence
 })) };

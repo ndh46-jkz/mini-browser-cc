@@ -209,6 +209,14 @@ struct VaultRegression {
             store.acknowledgeInstalled(receipt) { acknowledged = $0 }
             spin { acknowledged != nil }
             precondition(acknowledged == true)
+            var wrongOwner = receipt.items[0]
+            wrongOwner.resourceID = try JSONDecoder().decode(ResourceID.self, from: JSONEncoder().encode(["rawValue": UUID()]))
+            let mismatch = PendingMedia(row: store.shelves()[0], outputs: [(wrongOwner, dir.appendingPathComponent(receipt.names[0]))],
+                                        replacing: nil, skipped: [])
+            var rejected: Bool?
+            store.acknowledgeInstalled(mismatch) { rejected = !$0 }
+            spin { rejected != nil }
+            precondition(rejected == true)
             precondition(store.beginProduction(receipt.owner))
             mustFail { try wait { store.changeShelf(store.shelves()[0], .erase, completion: $0) }.get() }
             store.finishProduction(receipt.owner)
@@ -386,7 +394,14 @@ struct VaultRegression {
         }
         mustFail { try attach(nil) }
         mustFail { try attach(saved.id) }
+        let bound = try store.bindDraft(pending, to: owner(b).id, in: dir)
+        try check(PendingMedia.read(in: dir).owner == owner(b).id)
+        precondition(!bound.draft && bound.items.first?.resourceID == owner(b).id)
         try attach(owner(b).id)
+        var boundAck: Bool?
+        store.acknowledgeInstalled(bound) { boundAck = $0 }
+        spin { boundAck != nil }
+        precondition(boundAck == true)
         precondition(owner(b).media[0].resourceID == owner(b).id && owner(b).metadata.note == "second")
         try apply(owner(b), .remove([pendingItem.id]))
         mustFail { try apply(saved, .erase) }

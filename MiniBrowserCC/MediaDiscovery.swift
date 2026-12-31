@@ -119,6 +119,8 @@ struct MediaAccess {
     func request(_ url: URL) -> URLRequest? {
         guard MediaDiscovery.httpURL(url.absoluteString)?.scheme?.lowercased() == "https",
               !patterns.contains(where: { !$0.isEmpty && url.absoluteString.localizedCaseInsensitiveContains($0) }) else { return nil }
+        // Cookies from the page context must never be sent to userinfo,
+        // cleartext targets or in an automatically forwarded redirect.
         var result = URLRequest(url: url)
         result.httpShouldHandleCookies = false
         result.setValue("identity", forHTTPHeaderField: "Accept-Encoding")

@@ -459,7 +459,7 @@ struct VaultImportView: View {
                 } header: {
                     Text("Dò video trên trang hiện tại")
                 } footer: {
-                    Text("Chưa tự lọc quảng cáo. Hãy kiểm tra tên tệp, đuôi và host trước khi chọn tải.")
+                    Text("Ưu tiên video đang phát. Hãy kiểm tra nguồn trước khi tải.")
                 }
             }
 
@@ -485,9 +485,8 @@ struct VaultImportView: View {
                             .font(.caption)
                             .buttonStyle(.borderless)
                         }
-                        Text(info.tail)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(2)
+                        Text(verbatim: raw).font(.caption).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
                         if info.isHLS {
                             Label("HLS chỉ hỗ trợ VOD fMP4 đơn, không mã hóa.", systemImage: "exclamationmark.triangle")
                                 .font(.caption2)
@@ -662,10 +661,9 @@ private struct VaultDiscoveryPicker: View {
                         }
                     }
 
-                    Text(info.tail)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
+                    Text(verbatim: link)
+                        .font(.caption).foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
 
                     Text(info.host)
                         .font(.caption)
@@ -700,7 +698,6 @@ private struct VaultDiscoveryPicker: View {
                 }
             }
 
-            Text(verbatim: link).font(.caption2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             DisclosureGroup(
                 "Sao chép URL",
                 isExpanded: Binding(

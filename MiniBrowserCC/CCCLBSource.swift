@@ -3,7 +3,7 @@ import WebKit
 
 struct CCCLBCandidate: Decodable, Identifiable {
     var index: Int
-    var score: Int?
+    var playing: Bool?
     var initial: [String: Int]?
     var nested: Bool?
     var previous: Bool?
@@ -141,7 +141,7 @@ final class CCCLBSourceReader {
                             return result
                         }
                         guard top.count <= 16, child.count <= 16 else { completion(.failure(.worker)); return }
-                        completion(.success(.init(rows: (child + top).sorted { ($0.score ?? 0) > ($1.score ?? 0) })))
+                        completion(.success(.init(rows: (child + top).sorted { $0.playing == true && $1.playing != true })))
                     } else {
                         MediaDiscovery.read(in: view, mode: "clear", frame: frame, token: ticket.job.uuidString) { _ in }
                         self.probedFrame = nil

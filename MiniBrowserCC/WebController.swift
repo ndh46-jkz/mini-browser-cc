@@ -422,7 +422,7 @@ final class WebController: ObservableObject {
     private func finishMediaScan(patterns: [String], timing: Diagnostics.Timing?, timedOut: Bool = false) {
         mediaDeadline?.cancel()
         mediaDeadline = nil
-        if timedOut, let view = mediaRequestView, let request = mediaRequestID {
+        if timedOut, evidence.isEmpty, let view = mediaRequestView, let request = mediaRequestID {
             clearMediaProbe(in: view, token: request)
         }
         let result = mediaResults.filtered(using: patterns, timedOut: timedOut)

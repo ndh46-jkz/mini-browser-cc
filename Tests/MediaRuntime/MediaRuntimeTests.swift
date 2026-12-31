@@ -30,6 +30,11 @@ final class MediaRuntimeTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), bytes)
         XCTAssertEqual(photo.0.format, .png)
         XCTAssertNil(photo.0.locator)
+        let independent = try AlbumCodec.compress(file)
+        XCTAssertTrue(independent.starts(with: [0x89,0x50,0x4e,0x47]))
+        XCTAssertNotNil(UIImage(data: independent))
+        XCTAssertEqual(VaultEngine.budget(1200), 35_000_000)
+        XCTAssertEqual(VaultEngine.budget(8), 1_000_000)
         XCTAssertNotNil(UIImage(contentsOfFile: photo.1.path))
         XCTAssertThrowsError(try VaultEngine.video(file))
         let broken = engine.path("png")
@@ -48,6 +53,16 @@ final class MediaRuntimeTests: XCTestCase {
         try await waitFor("commit only") { !retry.running }
         XCTAssertEqual(store.shelves().first?.media, batch.items)
         XCTAssertFalse(retry.occupied)
+        // Lost acknowledgement after durable catalog write. Only the
+        // installed files are authoritative, not the old staging links.
+        let pendingFolder = folder.appendingPathComponent("MiniCC-PendingMedia")
+        try fm.createDirectory(at: pendingFolder, withIntermediateDirectories: false)
+        try batch.persist(in: pendingFolder)
+        let lostAck = VaultJobs(support: folder)
+        lostAck.reconcile(store: store)
+        try await waitFor("acknowledged after readback") { !lostAck.running }
+        XCTAssertFalse(lostAck.occupied)
+        XCTAssertEqual(store.shelves().first?.media, batch.items)
         let (download, _) = try await URLSession.shared.download(from: URL(string: fixture + "/flower.mp4")!)
         let movie = engine.path("mp4")
         try fm.moveItem(at: download, to: movie)

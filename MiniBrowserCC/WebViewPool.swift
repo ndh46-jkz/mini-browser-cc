@@ -478,10 +478,9 @@ final class WebViewPool: ObservableObject {
         guard lastSyncedCosmeticScript != js else { return }
         lastSyncedCosmeticScript = js
         let hasRules = !store.blockedAdDomains.isEmpty || !store.blockedMediaPatterns.isEmpty
-        for (_, wv) in entries {
+        for (id, wv) in entries {
             wv.evaluateJavaScript(js, completionHandler: nil)
-            if let id = entries.first(where: { $0.value === wv })?.key,
-               let frame = mediaDiscoveryFrame(for: id, in: wv) {
+            if let frame = mediaDiscoveryFrame(for: id, in: wv) {
                 wv.evaluateJavaScript(js, in: frame, in: .page, completionHandler: nil)
             }
             let ucc = wv.configuration.userContentController

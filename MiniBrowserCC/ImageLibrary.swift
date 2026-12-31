@@ -205,7 +205,8 @@ final class AlbumStore: ObservableObject {
         switch source {
         case .paste(let provider):
             try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
-                provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { source, _ in
+                let identifier = provider.registeredTypeIdentifiers.first { UTType($0)?.conforms(to: .image) == true }
+                provider.loadFileRepresentation(forTypeIdentifier: identifier ?? UTType.image.identifier) { source, _ in
                     do {
                         guard let source, try VaultEngine.size(source) <= 100_000_000 else { throw MediaIssue.image }
                         try FileManager.default.copyItem(at: source, to: tmp)

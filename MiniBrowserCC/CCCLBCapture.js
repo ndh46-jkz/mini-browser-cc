@@ -688,8 +688,8 @@
             enter('compose');
             emit('finalize');
             if (state.stop) return false;
-            const sample = playerSample();
-            releaseVideo();
+            const sample = lab.local ? null : playerSample();
+            if (!lab.local) releaseVideo();
             const tiles = lab.local ? lab.seed : pack(duration);
             if (lab.retain && !tiles) fail('invalidResult');
             // Compose even the first preview from the canonical JPEG tiles.

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 #if canImport(Combine)
 import Combine
 #endif
@@ -233,7 +236,13 @@ struct PersonalToolsRegression {
         precondition(released == nil)
         let origin = URL(string: "https://example.test/secret?a=b")!
         let access = MediaAccess(page: origin, cookies: [], patterns: ["blocked"])
+        let cookie = HTTPCookie(properties: [.name: "fixture", .value: "ok", .domain: "example.test", .path: "/play"])!
+        let scoped = MediaAccess(page: origin, cookies: [cookie])
         let signed = URL(string: "https://example.test/play?t=%2F&t=a")!
+        precondition(scoped.request(signed)?.value(forHTTPHeaderField: "Cookie") == "fixture=ok")
+        for raw in ["https://cdn.test/play", "https://example.test:8443/play", "https://example.test/player"] {
+            precondition(scoped.request(URL(string: raw)!)?.value(forHTTPHeaderField: "Cookie") == nil)
+        }
         precondition(access.request(signed)?.url == signed)
         precondition(access.request(signed)?.value(forHTTPHeaderField: "Referer") == "https://example.test/")
         precondition(access.request(URL(string: "https://cdn.test/")!)?.value(forHTTPHeaderField: "Referer") == nil)

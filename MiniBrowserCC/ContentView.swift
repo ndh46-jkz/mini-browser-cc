@@ -20,6 +20,7 @@
 // - v0.2.16 (Local Blacklist UI): Add toggle (default OFF) for link contextMenu 'Chặn tên miền này' and BlacklistSettingsView for local ad domains & media path patterns.
 
 import SwiftUI
+import Combine
 import WebKit
 import UIKit
 import UniformTypeIdentifiers

@@ -32,7 +32,7 @@ final class DirectDownload: NSObject, URLSessionTaskDelegate, @unchecked Sendabl
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        guard let target = request.url, task.countOfBytesReceived < 1_000_000 else { completionHandler(nil); return }
+        guard let target = request.url else { completionHandler(nil); return }
         var next = access.request(target)
         if let from = response.url, !MediaAccess.sameOrigin(from, target) {
             next?.setValue(nil, forHTTPHeaderField: "Cookie")
@@ -49,10 +49,16 @@ final class DirectDownload: NSObject, URLSessionTaskDelegate, @unchecked Sendabl
 
     @discardableResult
     func fetch(_ url: URL, to file: URL, allowPlaylist: Bool = false) async throws -> URL {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
         if allowPlaylist && url.pathExtension.lowercased() == "m3u8" {
             let part = file.appendingPathExtension("part")
             defer { try? FileManager.default.removeItem(at: part) }
-            let base = try await fetch(url, to: part)
+            let base = try await transfer(url, to: part, session: session)
             guard try VaultEngine.size(part) <= 1_048_576,
                   let list = MediaAccess.fragments(try String(contentsOf: part, encoding: .utf8), base: base)
             else { throw MediaIssue.playlist }
@@ -61,7 +67,7 @@ final class DirectDownload: NSObject, URLSessionTaskDelegate, @unchecked Sendabl
             for (i, segment) in list.enumerated() {
                 try Task.checkCancellation()
                 try FileManager.default.removeItem(at: part)
-                try await fetch(segment, to: part)
+                _ = try await transfer(segment, to: part, session: session)
                 let input = try DataBackup.regularFile(part)
                 defer { try? input.close() }
                 while let chunk = try input.read(upToCount: 262144), !chunk.isEmpty {
@@ -73,13 +79,6 @@ final class DirectDownload: NSObject, URLSessionTaskDelegate, @unchecked Sendabl
             try output.synchronize()
             return base
         }
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieStorage = nil
-        config.urlCredentialStorage = nil
-        config.urlCache = nil
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        guard let request = access.request(url) else { throw MediaIssue.source }
         let monitor = Task {
             while !Task.isCancelled {
                 for task in await session.allTasks {
@@ -91,10 +90,16 @@ final class DirectDownload: NSObject, URLSessionTaskDelegate, @unchecked Sendabl
             }
         }
         defer { monitor.cancel() }
+        return try await transfer(url, to: file, session: session)
+    }
+
+    private func transfer(_ url: URL, to file: URL, session: URLSession) async throws -> URL {
+        guard let request = access.request(url) else { throw MediaIssue.source }
         let temp: URL, response: URLResponse
         do { (temp, response) = try await session.download(for: request) }
         catch { try Task.checkCancellation(); throw MediaIssue.network }
         guard let http = response as? HTTPURLResponse else { throw MediaIssue.http }
+        if (300..<400).contains(http.statusCode) { throw MediaIssue.source }
         if [401,403,410].contains(http.statusCode) { throw MediaIssue.expired }
         guard http.statusCode == 200, http.value(forHTTPHeaderField: "Content-Range") == nil else { throw MediaIssue.http }
         let count = try VaultEngine.size(temp)
@@ -262,9 +267,11 @@ struct VaultEngine {
         guard asset.isPlayable, asset.isExportable, !asset.hasProtectedContent,
               asset.duration.seconds.isFinite, asset.duration.seconds > 0,
               asset.tracks(withMediaType: .video).count == 1 else { throw MediaIssue.incomplete }
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.maximumSize = CGSize(width: 256, height: 256)
-        _ = try generator.copyCGImage(at: .zero, actualTime: nil)
+        try autoreleasepool {
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.maximumSize = CGSize(width: 256, height: 256)
+            _ = try generator.copyCGImage(at: .zero, actualTime: nil)
+        }
         for track in asset.tracks where track.mediaType == .video || track.mediaType == .audio {
             try Task.checkCancellation()
             let reader = try AVAssetReader(asset: asset)
@@ -275,7 +282,7 @@ struct VaultEngine {
             reader.add(output)
             guard reader.startReading() else { throw MediaIssue.incomplete }
             var last = -Double.infinity
-            while let sample = output.copyNextSampleBuffer() {
+            while let sample = autoreleasepool(invoking: { output.copyNextSampleBuffer() }) {
                 try Task.checkCancellation()
                 let time = CMSampleBufferGetPresentationTimeStamp(sample).seconds
                 let length = CMSampleBufferGetDuration(sample).seconds
