@@ -5704,7 +5704,10 @@ extension BrowserStore {
             case .edit(let change):
                 usesMediaSchema = true
                 for url in change.affectedURLs where metadataLeases[url] != nil {
-                    if let previous = savedResources[url], previous.id != change.resources[url]?.id {
+                    // A rename can also displace an unsaved capture at its destination.
+                    // A new save of the draft itself remains a valid promotion.
+                    if change.renameDestination == url ||
+                        (savedResources[url] != nil && savedResources[url]?.id != change.resources[url]?.id) {
                         captureEpoch[url] = UUID()
                     }
                 }
@@ -6299,6 +6302,7 @@ extension BrowserStore {
         var grids: [VaultAsset]
         var media: [VaultMedia]
         var affectedURLs = Set<ExactResourceURL>()
+        var renameDestination: ExactResourceURL?
         var ordered: [SavedResource] {
             resources.values.sorted { $0.url.rawValue.utf8.lexicographicallyPrecedes($1.url.rawValue.utf8) }
         }
@@ -6352,6 +6356,7 @@ extension BrowserStore {
                 throw VaultError.invalid
             }
             next.resources[row.url] = nil
+            next.renameDestination = url
             next.affectedURLs.insert(url)
             next.resources[url] = SavedResource(savedAt: record.savedAt, id: record.id, url: url, metadata: record.metadata)
         case .merge(let target), .move(_, let target):
@@ -6694,7 +6699,7 @@ extension BrowserStore {
         let partial = directory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: partial) }
         _ = try DataBackup.create(at: partial, state: state, catalog: catalog, source: VaultStorage(documents: directory),
-                                  version: "2.0.0.3", build: "2000003", cancellation: DataOperationCancellation(),
+                                  version: "2.3.1", build: "2030100", cancellation: DataOperationCancellation(),
                                   decode: backupCatalog)
         try FileManager.default.moveItem(at: partial, to: destination)
     }

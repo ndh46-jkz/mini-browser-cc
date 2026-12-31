@@ -20,7 +20,9 @@ final class WebViewPool: ObservableObject {
     weak var quickStage: UIView?
     @Published private(set) var quickTarget: UUID?
     private var quickGeneration = UUID()
+    // nil means the main frame, so keep selection separate from frame identity.
     private var quickFrame: WKFrameInfo?
+    private var quickPlaying = false
     private var quickTimer: DispatchWorkItem?
     private var quickCreated = false
 
@@ -68,16 +70,17 @@ final class WebViewPool: ObservableObject {
             guard store.presentedTabID != id, view.window != nil, !store.pendingDeletedIDs.contains(id) else {
                 self.cancelQuick(keepView: store.presentedTabID == id); return
             }
-            guard view.url != nil, !view.isLoading || self.videoFrames[id] != nil else {
+            guard view.url != nil else {
                 self.pollQuick(id, generation, store); return
             }
-            let frame = self.quickFrame ?? self.mediaDiscoveryFrame(for: id, in: view)
+            let frame = self.quickPlaying ? self.quickFrame : self.mediaDiscoveryFrame(for: id, in: view)
+            self.quickFrame = frame
             let epoch = self.navigationEpoch(for: id)
             MediaDiscovery.read(in: view, mode: "quick", frame: frame, token: generation.uuidString,
                                 blockedPatterns: store.blockedMediaPatterns) { [weak self, weak store] result in
                 guard let self, self.quickGeneration == generation, let store else { return }
                 if self.navigationEpoch(for: id) == epoch, case .success(let response) = result, let code = response as? String {
-                    if code == "play" { self.quickFrame = frame }
+                    if code == "play" { self.quickPlaying = true }
                     if code == "sent" { return } // wait for verified PiPMessageHandler ownership
                     if code == "changed" || code == "denied" {
                         self.cancelQuick()
@@ -105,6 +108,7 @@ final class WebViewPool: ObservableObject {
             }
         }
         quickFrame = nil
+        quickPlaying = false
     }
 
     func shedBackground(except reader: UUID?) {

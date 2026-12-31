@@ -219,7 +219,12 @@ final class VaultJobs: ObservableObject {
     }
 
     func reconcile(store: BrowserStore) {
-        guard !running, let pending else { return }
+        guard !running, occupied else { return }
+        if pending == nil, let recovered = try? PendingMedia.read(in: folder) {
+            pending = recovered
+            status = "Đã đọc lại kết quả chờ. Kiểm tra Kho trước khi thử lại."
+        }
+        guard let pending else { return }
         running = true
         store.acknowledgeInstalled(pending) { [self] installed in
             if installed {
@@ -274,7 +279,12 @@ final class VaultJobs: ObservableObject {
                 if pending != nil {
                     status += " Đã giữ kết quả. Kiểm tra Kho trước khi ghi lại."
                     revision += 1
-                } else if occupied { clean() }
+                } else if occupied {
+                    // A failed read does not establish that no checkpoint exists.
+                    let files = try? FileManager.default.contentsOfDirectory(atPath: folder.path)
+                    if files?.contains("ready.json") == false { clean() }
+                    else { status += " Chưa đọc được kết quả. Đã giữ tệp để kiểm tra lại khi mở Kho." }
+                }
             }
         }
     }

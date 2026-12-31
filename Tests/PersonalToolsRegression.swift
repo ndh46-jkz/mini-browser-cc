@@ -248,6 +248,13 @@ struct PersonalToolsRegression {
         precondition(access.request(URL(string: "https://cdn.test/")!)?.value(forHTTPHeaderField: "Referer") == nil)
         precondition(access.request(URL(string: "http://example.test/")!) == nil)
         precondition(access.request(URL(string: "https://cdn.test/blocked")!) == nil)
+        let foreign = URL(string: "https://cdn.test/play")!
+        precondition(scoped.redirect(from: origin, to: signed, confinedTo: origin)?.value(forHTTPHeaderField: "Cookie") == "fixture=ok")
+        for off in [foreign, URL(string: "https://example.test:8443/play")!] {
+            precondition(scoped.redirect(from: signed, to: off, confinedTo: origin) == nil)
+            precondition(scoped.redirect(from: signed, to: off, confinedTo: nil)?.url == off)
+            precondition(scoped.redirect(from: off, to: signed, confinedTo: nil)?.value(forHTTPHeaderField: "Cookie") == nil)
+        }
         let vod = """
         #EXTM3U
         #EXT-X-VERSION:7
@@ -257,6 +264,10 @@ struct PersonalToolsRegression {
         #EXT-X-ENDLIST
         """
         precondition(MediaAccess.fragments(vod, base: origin)?.count == 2)
+        let odd = "\u{feff}" + vod.replacingOccurrences(of: "#EXT-X-ENDLIST", with: "# comment")
+            .replacingOccurrences(of: "#EXTINF:", with: "#EXT-X-ENDLIST\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:")
+        precondition(MediaAccess.playlistHeader(Data(odd.utf8)) && !MediaAccess.playlistHeader(Data("ftyp".utf8)))
+        precondition(MediaAccess.fragments(odd, base: signed)?.last?.path == "/one.m4s")
         for bad in ["https://other.test/one", "#EXT-X-KEY:METHOD=AES-128", "#EXT-X-DISCONTINUITY", "file:///one"] {
             precondition(MediaAccess.fragments(vod.replacingOccurrences(of: "one.m4s", with: bad), base: origin) == nil)
         }

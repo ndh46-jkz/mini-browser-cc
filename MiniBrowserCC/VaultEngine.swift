@@ -5,112 +5,6 @@ import ImageIO
 import UniformTypeIdentifiers
 import CryptoKit
 
-enum MediaIssue: String, Error {
-    case source = "Nguồn bị chặn hoặc không phải HTTPS hợp lệ. Hãy dò lại."
-    case container = "Tệp không phải video MP4/MOV. Kiểm tra liên kết và đăng nhập."
-    case verification = "Không xác minh được video hoặc âm thanh. Kiểm tra nguồn và DRM."
-    case busy = "Đang lấy khung hình. Thử nén lại sau."
-    case network = "Kết nối bị gián đoạn. Kiểm tra mạng và thử lại."
-    case expired = "HTTP 401/403/410. Đăng nhập hoặc dò lại liên kết đã hết hạn."
-    case http = "Máy chủ từ chối hoặc trả về một phần tệp. Dò lại nguồn."
-    case playlist = "Cần playlist VOD fMP4 đơn, không mã hóa, cùng nguồn."
-    case incomplete = "Tệp không đầy đủ hoặc không đọc được. Kiểm tra nguồn và dung lượng trống."
-    case passthrough = "Không thể cắt mà không nén lại. Đã giữ bản gốc. Hãy đổi mốc hoặc bật Nén lại."
-    case edit = "Không xác minh được hình, tiếng hoặc thời lượng. Bản trong Kho vẫn được giữ."
-    case image = "Không đọc được ảnh tĩnh. Hãy chọn ảnh khác."
-    case larger = "Bản nén không nhỏ hơn bản hiện có. Đã giữ nguyên video."
-    case heat = "Máy quá nóng. Thử lại sau khi máy nguội."
-}
-
-final class DirectDownload: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    let progress: (String, Double) -> Void
-    let access: MediaAccess
-    init(access: MediaAccess = MediaAccess(), progress: @escaping (String, Double) -> Void) {
-        self.access = access
-        self.progress = progress
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        guard let target = request.url else { completionHandler(nil); return }
-        var next = access.request(target)
-        if let from = response.url, !MediaAccess.sameOrigin(from, target) {
-            next?.setValue(nil, forHTTPHeaderField: "Cookie")
-            next?.setValue(nil, forHTTPHeaderField: "Referer")
-        }
-        completionHandler(next)
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
-                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        completionHandler(challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust
-                          ? .performDefaultHandling : .cancelAuthenticationChallenge, nil)
-    }
-
-    @discardableResult
-    func fetch(_ url: URL, to file: URL, allowPlaylist: Bool = false) async throws -> URL {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieStorage = nil
-        config.urlCredentialStorage = nil
-        config.urlCache = nil
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        if allowPlaylist && url.pathExtension.lowercased() == "m3u8" {
-            let part = file.appendingPathExtension("part")
-            defer { try? FileManager.default.removeItem(at: part) }
-            let base = try await transfer(url, to: part, session: session)
-            guard try VaultEngine.size(part) <= 1_048_576,
-                  let list = MediaAccess.fragments(try String(contentsOf: part, encoding: .utf8), base: base)
-            else { throw MediaIssue.playlist }
-            let output = try DataBackup.exclusiveFile(file)
-            defer { try? output.close() }
-            for (i, segment) in list.enumerated() {
-                try Task.checkCancellation()
-                try FileManager.default.removeItem(at: part)
-                _ = try await transfer(segment, to: part, session: session)
-                let input = try DataBackup.regularFile(part)
-                defer { try? input.close() }
-                while let chunk = try input.read(upToCount: 262144), !chunk.isEmpty {
-                    try Task.checkCancellation()
-                    try output.write(contentsOf: chunk)
-                }
-                progress("Đang tải HLS", Double(i + 1) / Double(list.count))
-            }
-            try output.synchronize()
-            return base
-        }
-        let monitor = Task {
-            while !Task.isCancelled {
-                for task in await session.allTasks {
-                    let total = task.countOfBytesExpectedToReceive
-                    let count = task.countOfBytesReceived
-                    progress("Đang tải · \(count / 1_000_000) MB", total > 0 ? Double(count) / Double(total) : 0)
-                }
-                try await Task.sleep(nanoseconds: 250_000_000)
-            }
-        }
-        defer { monitor.cancel() }
-        return try await transfer(url, to: file, session: session)
-    }
-
-    private func transfer(_ url: URL, to file: URL, session: URLSession) async throws -> URL {
-        guard let request = access.request(url) else { throw MediaIssue.source }
-        let temp: URL, response: URLResponse
-        do { (temp, response) = try await session.download(for: request) }
-        catch { try Task.checkCancellation(); throw MediaIssue.network }
-        guard let http = response as? HTTPURLResponse else { throw MediaIssue.http }
-        if (300..<400).contains(http.statusCode) { throw MediaIssue.source }
-        if [401,403,410].contains(http.statusCode) { throw MediaIssue.expired }
-        guard http.statusCode == 200, http.value(forHTTPHeaderField: "Content-Range") == nil else { throw MediaIssue.http }
-        let count = try VaultEngine.size(temp)
-        guard count > 0, http.expectedContentLength < 0 || count == http.expectedContentLength else {
-            throw MediaIssue.incomplete
-        }
-        try FileManager.default.moveItem(at: temp, to: file)
-        return response.url ?? url
-    }
-}
-
 struct VaultEngine {
     typealias Output = (VaultMedia, URL)
     let folder: URL
@@ -143,7 +37,8 @@ struct VaultEngine {
             defer { Diagnostics.shared.end(.mediaDownload, timing) }
             var access = context ?? MediaAccess()
             access.patterns = patterns
-            try await DirectDownload(access: access, progress: progress).fetch(url, to: file, allowPlaylist: video)
+            try await DirectDownload(access: access, progress: progress).fetch(url, to: file, allowPlaylist: video && context != nil,
+                byteLimit: video ? 32 * 1024 * 1024 * 1024 : 100_000_000)
         }
         try Task.checkCancellation()
         let locator = ExactResourceURL(raw)

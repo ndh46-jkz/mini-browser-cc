@@ -6,35 +6,48 @@ if (mode === 'quick') {
     let q = old?.token === token ? old : (root.miniQuick = { token, began: clock });
     if (q.sent) return 'sent';
     if (!q.started) {
-        const choices = inspect().filter(c => c.evidence === 'currentSrc' && c.node?.isConnected &&
-            !c.node.mediaKeys && !c.node.srcObject && !c.node.ended && !c.node.hasAttribute('data-minicc-blocked-video'));
+        const usable = v => v?.isConnected && !v.mediaKeys && !v.srcObject && !v.ended &&
+            !v.hasAttribute('data-minicc-blocked-video');
+        // With gesture-gated loading WebKit can leave currentSrc empty until
+        // play(). Use a declared source to start, never as proof of readiness.
+        const choices = inspect().filter(c => usable(c.node) &&
+            (c.node.currentSrc ? c.node.currentSrc === new URL(c.url).href :
+                c.evidence === 'video' || c.evidence === 'source'));
         const best = choices[0];
-        // A blob player has no transferable URL but PiP can use its live element.
         const blob = Array.from(document.getElementsByTagName('video')).slice(0, 16).find(v =>
-            v.currentSrc?.startsWith('blob:') && !v.mediaKeys && !v.srcObject && !v.ended && !v.paused);
-        const v = blob || best?.node;
-        if (!v) return 'wait';
-        if (v !== q.v || q.src !== v.currentSrc) {
-            q.v = v; q.src = v.currentSrc; q.stable = clock;
+            v.currentSrc?.startsWith('blob:') && usable(v) && !v.paused);
+        const v = best?.playing ? best.node : blob || best?.node;
+        if (!v) { q.v = null; return 'wait'; }
+        const src = v.currentSrc || new URL(best.url).href;
+        if (v !== q.v || q.src !== src) {
+            q.v = v; q.src = src; q.stable = clock;
             return 'settle';
         }
         const short = v.duration > 0 && v.duration <= 20;
         if (clock - q.stable < (short ? 3400 : 900) || !q.src) return 'settle';
         q.started = clock;
+        q.activating = !v.currentSrc;
+        q.declared = v.getAttribute('src');
         q.at = v.currentTime;
         q.last = clock;
         q.inline = v.playsInline;
         v.playsInline = true;
         if (v.paused) {
             q.initiated = true;
-            try { v.play().catch(() => { q.denied = true; }); } catch { q.denied = true; }
+            try {
+                if (q.activating && v.networkState === 0) v.load();
+                v.play().catch(() => { q.denied = true; });
+            } catch { q.denied = true; }
         }
         return 'play';
     }
     const v = q.v;
-    if (!v?.isConnected || v.currentSrc !== q.src || v.mediaKeys || v.srcObject ||
+    if (!v?.isConnected || v.mediaKeys || v.srcObject ||
         v.hasAttribute('data-minicc-blocked-video') || v.ended) return 'changed';
     if (q.denied || (v.paused && clock - q.started > 1500)) return 'denied';
+    if (!v.currentSrc && q.activating && v.getAttribute('src') === q.declared) return 'wait';
+    if (v.currentSrc !== q.src) return 'changed';
+    q.activating = false;
     if (v.paused || v.seeking) return 'wait';
     if (v.readyState >= 3 && v.videoWidth && v.currentTime > q.at + 0.18) {
         if (!v.webkitSupportsPresentationMode?.('picture-in-picture')) return 'denied';
@@ -58,7 +71,9 @@ if (mode === 'quick') {
 if (mode === 'stopQuick') {
     const q = root.miniQuick;
     if (q?.token === token) {
-        if (q.v?.currentSrc === q.src && q.started && q.v.webkitPresentationMode !== 'picture-in-picture') {
+        if (q.started && (q.v.currentSrc === q.src ||
+            (q.activating && !q.v.currentSrc && q.v.getAttribute('src') === q.declared)) &&
+            q.v.webkitPresentationMode !== 'picture-in-picture') {
             if (q.initiated) q.v.pause();
             q.v.playsInline = q.inline;
         }

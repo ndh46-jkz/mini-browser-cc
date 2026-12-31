@@ -483,36 +483,49 @@
                 ctx.font = previousFont;
             }
         });
-        const encoded = grid.toDataURL('image/jpeg', 0.6);
-        if (!encoded.startsWith('data:image/jpeg;base64,') || encoded.length > 2_000_023) fail('invalidResult');
-        return encoded.slice(23);
+        for (const quality of [0.6, 0.5, 0.4]) {
+            const encoded = grid.toDataURL('image/jpeg', quality);
+            if (encoded.startsWith('data:image/jpeg;base64,') && encoded.length <= 2_000_023)
+                return encoded.slice(23);
+        }
+        fail('invalidResult');
     }
 
     // Session-only compressed originals. Never include these pixels in report/TRACE.
     function pack(duration) {
         if (!lab.retain) return '';
-        let bytes = 0;
         const tiles = [];
+        // Keep the full payload bounded. Credit unused space from small tiles
+        // to later slots, reserving room for every missing or unvisited slot.
+        const share = Math.floor(3800000 / state.shots.length);
+        let spare = 0;
         try {
-            for (const shot of state.shots) {
+            // Reserve immutable tiles first, including ones after a repair hole.
+            for (const shot of state.shots) if (shot.jpeg) spare += share - shot.jpeg.length;
+            if (spare < 0) return '';
+            for (const [i, shot] of state.shots.entries()) {
                 const { time, status } = shot;
                 if (!shot.canvas) { tiles.push({ time, status }); continue; }
-                // Reserve a share even for missing slots so a later repair
-                // never has to recompress any retained original.
                 let jpeg = shot.jpeg;
-                const limit = Math.floor(3800000 / state.shots.length);
                 if (!jpeg) {
+                    const limit = share + spare;
                     for (const quality of [0.88, 0.76, 0.6, 0.45, 0.32, 0.2]) {
                         jpeg = shot.canvas.toDataURL('image/jpeg', quality);
-                        if (jpeg.length <= limit) break;
+                        if (jpeg.startsWith('data:image/jpeg;base64,') && jpeg.length <= limit) break;
+                        jpeg = null;
                     }
+                    if (!jpeg) {
+                        clearCanvas(shot.canvas);
+                        state.shots[i] = { time, status: 'missing' };
+                        tiles.push(state.shots[i]);
+                        continue;
+                    }
+                    spare += share - jpeg.length;
                 }
-                if (jpeg.length > limit) return '';
-                bytes += jpeg.length;
-                if (bytes > 3800000 || !jpeg.startsWith('data:image/jpeg;base64,')) return '';
                 tiles.push({ time, status, jpeg, sig: Array.from(shot.sig) });
             }
-            const first = state.shots.find(shot => shot.canvas).canvas;
+            const first = state.shots.find(shot => shot.canvas)?.canvas;
+            if (!first) return '';
             state.base ??= {width:first.width, height:first.height};
             const payload = JSON.stringify({ duration, box: state.box, base:state.base, tiles });
             return payload.length <= 4000000 ? payload : '';
@@ -698,7 +711,11 @@
                 const canonical = JSON.parse(tiles);
                 for (const [i, tile] of canonical.tiles.entries()) {
                     const shot = state.shots[i];
-                    if (!tile.jpeg || shot.jpeg) continue;
+                    if (!tile.jpeg) {
+                        frames[i].status = tile.status;
+                        continue;
+                    }
+                    if (shot.jpeg) continue;
                     const image = new Image();
                     image.src = tile.jpeg;
                     await image.decode();

@@ -70,6 +70,9 @@ function inspect(match, job) {
         const path = doc.URL;
         function add(raw, evidence, trust, node, type = '', attached = false, blocked = false, sourceNode = null) {
             if (match && evidence !== match.evidence) return;
+            // A direct-document URL, audio or iframe can otherwise displace
+            // the actual video element at that URL during deduplication.
+            if (mode === 'quick' && !['currentSrc', 'video', 'source'].includes(evidence)) return;
             const value = media(raw, base, type, attached);
             if (!value) return;
             if (patterns.length) {
@@ -82,7 +85,8 @@ function inspect(match, job) {
             const capture = value.kind !== 'other' && !blocked && !live && evidence !== 'audio';
             const short = duration > 0 && duration < 20;
             const small = width > 0 && Math.max(width, height) < 400;
-            const playing = evidence === 'currentSrc' && node?.paused === false && !node.ended &&
+            const playing = (evidence === 'currentSrc' || (evidence === 'source' && node.currentSrc === value.url)) &&
+                node?.paused === false && !node.ended &&
                 !node.seeking && node.readyState >= 2 && !blocked;
             const score = (playing ? 95 : 0) + trust * 10 + Math.min(25, Math.log2(1 + width * height)) +
                 Math.min(25, 5 * Math.log2(1 + duration)) + (value.kind === 'HLS' ? 8 : 0) -
@@ -140,7 +144,7 @@ function inspect(match, job) {
             add(src, 'video', 10, video, '', true, blocked);
             for (let j = 0; j < Math.min(video.children.length, 12); j++) {
                 const child = video.children[j];
-                if (child.localName !== 'source') continue;
+                if (child.localName !== 'source' || (mode === 'quick' && src)) continue;
                 const raw = child.getAttribute('src');
                 block(raw);
                 add(raw, 'source', 10, video, child.type, true, blocked, child);

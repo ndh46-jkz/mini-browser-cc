@@ -145,11 +145,23 @@ struct MediaAccess {
         return result
     }
 
+    func redirect(from: URL, to target: URL, confinedTo origin: URL?) -> URLRequest? {
+        if let origin, !Self.sameOrigin(origin, target) { return nil }
+        if Self.sameOrigin(from, target) { return request(target) }
+        return MediaAccess(patterns: patterns).request(target)
+    }
+
+    static func playlistHeader(_ prefix: Data) -> Bool {
+        let bytes = prefix.starts(with: [0xef, 0xbb, 0xbf]) ? prefix.dropFirst(3) : prefix[...]
+        return bytes.starts(with: "#EXTM3U".utf8)
+    }
+
     // Single-rendition, contiguous fragmented MP4 VOD only. No key fetch,
     // variant guessing, byte ranges, arbitrary tags or off-origin segments.
     static func fragments(_ text: String, base: URL) -> [URL]? {
-        let lines = text.split(whereSeparator: { $0.isNewline }).map { $0.trimmingCharacters(in: .whitespaces) }
-        guard lines.first == "#EXTM3U", lines.last == "#EXT-X-ENDLIST" else { return nil }
+        let body = text.first == "\u{feff}" ? text.dropFirst() : text[...]
+        let lines = body.split(whereSeparator: { $0.isNewline }).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard lines.first == "#EXTM3U", lines.contains("#EXT-X-ENDLIST") else { return nil }
         var files = [URL]()
         var expectsFile = false
         for line in lines {
@@ -160,6 +172,8 @@ struct MediaAccess {
             } else if line.hasPrefix("#EXTINF:") {
                 guard !files.isEmpty, !expectsFile else { return nil }
                 expectsFile = true
+                continue
+            } else if line == "#EXT-X-KEY:METHOD=NONE" {
                 continue
             } else if line.hasPrefix("#") {
                 if line.hasPrefix("#EXT-X-") && !["VERSION:", "TARGETDURATION:", "MEDIA-SEQUENCE:", "PLAYLIST-TYPE:VOD",

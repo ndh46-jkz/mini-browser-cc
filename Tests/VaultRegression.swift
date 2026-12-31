@@ -275,7 +275,15 @@ struct VaultRegression {
             try wait { store.changeShelf(row, action, completion: $0) }.get()
             store.flushSaveState()
         }
+        let draftTab = store.openNewTab(urlString: b, bypassDedup: true)
+        let draftIntent = store.vaultIntent(job: UUID(), tab: draftTab.id, source: ExactResourceURL(b))!
+        store.flushSaveState()
+        reject = true
+        mustFail { try change(.rename(ExactResourceURL(b))) }
+        reject = false
+        precondition(store.renewVaultIntent(draftIntent, job: UUID()) != nil)
         try change(.rename(ExactResourceURL(b)))
+        precondition(store.renewVaultIntent(draftIntent, job: UUID()) == nil)
         let reload = BrowserStore(documents: dir)
         precondition(reload.shelves()[0].id == original.id && reload.shelves()[0].url == ExactResourceURL(b))
         precondition(reload.vaultRows()[0].asset.capture.source == grid.source)

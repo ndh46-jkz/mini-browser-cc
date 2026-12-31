@@ -54,6 +54,42 @@ async function playback() {
     video.currentSrc = 'https://example.test/changed.mp4';
     assert.equal(await run('quick','next'),'changed');
     assert.equal(attempts,1);
+
+    let loads = 0, pauses = 0;
+    const cold = {...video, currentSrc:'', paused:true, readyState:0, networkState:0,
+        getAttribute: key => key === 'src' ? '/lazy' : null, load(){loads++}, pause(){pauses++}};
+    videos.splice(0, videos.length, cold);
+    assert.equal(await run('quick','cold',0,['lazy']), 'wait');
+    assert.equal(await run('quick','cold'), 'settle');
+    clock += 1000;
+    assert.equal(await run('quick','cold'), 'play');
+    assert.equal(await run('quick','cold'), 'wait');
+    assert.equal(loads,1);
+    await run('stopQuick','old');
+    assert.equal(pauses,0);
+    cold.currentSrc = 'https://example.test/lazy';
+    cold.readyState = 4;
+    assert.equal(await run('quick','cold'), 'wait');
+    await run('stopQuick','cold');
+    assert.equal(pauses,1);
+    assert.equal(attempts,1);
+    cold.currentSrc = '';
+    cold.paused = true;
+    cold.getAttribute = () => null;
+    cold.children = [{localName:'source',type:'video/mp4',getAttribute:()=>'/movie'}];
+    assert.equal(await run('quick','child'),'settle');
+    clock += 1000;
+    assert.equal(await run('quick','child'),'play');
+    cold.currentSrc = 'https://example.test/movie';
+    cold.currentTime += 1;
+    assert.equal(await run('quick','child'),'sent');
+    assert.equal(attempts,2);
+    const mixed = await run('links','mixed');
+    assert.equal(mixed.playing[0],1);
+    assert.equal((await run('download','mixed')).url,cold.currentSrc);
+    videos.splice(0);
+    doc.getElementsByTagName = tag => tag === 'audio' ? [cold] : [];
+    assert.equal(await run('quick','audio'),'wait');
 }
 
 function grid() {
@@ -68,6 +104,22 @@ function grid() {
     const canvas = {width:640,height:360,toDataURL(type,q) {
         return 'data:image/jpeg;base64,'+'a'.repeat(Math.floor(q*380000));
     }};
+    const tile = n => ({time:1,status:'valid',sig:[1],canvas:{...canvas,
+        toDataURL:()=>'data:image/jpeg;base64,'+'x'.repeat(n)}});
+    const noisy = env.state.shots = Array.from({length:16},()=>tile(230000));
+    noisy[0] = tile(20000);
+    noisy[1] = tile(400000);
+    noisy[3] = tile(900000);
+    const partial = JSON.parse(env.pack(120));
+    assert.equal(partial.tiles[1].status,'valid');
+    assert.equal(partial.tiles[3].status,'missing');
+    assert.equal(noisy[3].canvas,undefined);
+    noisy.forEach((shot,i)=>shot.jpeg=partial.tiles[i].jpeg);
+    noisy[3] = tile(235000);
+    const repaired = JSON.parse(env.pack(120));
+    assert.equal(repaired.tiles[3].status,'valid');
+    assert.equal(repaired.tiles[1].jpeg,partial.tiles[1].jpeg);
+    assert.ok(repaired.tiles.reduce((n,t)=>n+t.jpeg.length,0)<=3800000);
     for (const count of [12,16]) {
         for (const layout of ['landscape','portrait','embedded']) {
             drawings.length = labels.length = 0;

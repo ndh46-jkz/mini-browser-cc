@@ -103,16 +103,36 @@ enum AlbumCodec {
             guard CGImageDestinationFinalize(writer) else { throw MediaIssue.image }
             return bytes as Data
         }
-        if alpha { return try encode(.png, 1) }
-        guard let input = CGImageSourceCreateWithURL(file as CFURL, nil) else { throw MediaIssue.image }
-        let type: UTType = (CGImageSourceGetType(input) as String?) == UTType.heic.identifier ? .heic : .jpeg
-        var best = try encode(type, 0.45)
+        guard let input = CGImageSourceCreateWithURL(file as CFURL, nil),
+              let source = CGImageSourceGetType(input) as String? else { throw MediaIssue.image }
+        let size = try VaultEngine.size(file)
+        // decode() already verified a single complete image. Keep a smaller
+        // supported original, especially text screenshots and indexed PNGs.
+        let supported = [UTType.png, .jpeg, .heic].contains { $0.identifier == source }
+        func original() throws -> Data {
+            let handle = try DataBackup.regularFile(file)
+            defer { try? handle.close() }
+            guard let data = try handle.read(upToCount: size + 1), data.count == size else { throw MediaIssue.image }
+            return data
+        }
+        if alpha {
+            let png = try encode(.png, 1)
+            if supported && size <= png.count { return try original() }
+            return png
+        }
+        let type: UTType = source == UTType.heic.identifier ? .heic : .jpeg
+        guard var best = try? encode(type, 0.45) else {
+            if supported { return try original() }
+            throw MediaIssue.image
+        }
         let target = best.count * 4 / 5
         for quality in [0.36, 0.30, 0.24] {
-            let candidate = try encode(type, quality)
+            if supported && size <= target { return try original() }
+            guard let candidate = try? encode(type, quality) else { break }
             if candidate.count < best.count { best = candidate }
             if best.count <= target { break }
         }
+        if supported && size <= best.count { return try original() }
         return best
     }
 }
@@ -224,7 +244,7 @@ final class AlbumStore: ObservableObject {
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             output = try DataBackup.coordinatedRead(url) { try AlbumCodec.compress($0) }
         case .web(let url):
-            try await DirectDownload(progress: { _,_ in }).fetch(url, to: tmp)
+            try await DirectDownload(progress: { _,_ in }).fetch(url, to: tmp, byteLimit: 100_000_000)
             output = try AlbumCodec.compress(tmp)
         }
         try output.write(to: dest, options: .withoutOverwriting)
