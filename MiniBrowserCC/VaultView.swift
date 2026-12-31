@@ -36,7 +36,8 @@ struct VaultView: View {
     @State private var showDraftImport = false
     @ObservedObject private var jobs = VaultJobs.shared
 
-    private let filters = ["Tất cả", "Video", "Ảnh", "Lưới", "Thẻ", "Ghi chú"]
+    private let filters = ["Tất cả", "Đang cắt", "Lưới thiếu khung", "Chưa có media", "Thiếu tệp",
+                           "Video", "Ảnh", "Lưới", "Thẻ", "Ghi chú"]
 
     var body: some View {
         List {
@@ -276,6 +277,9 @@ struct VaultView: View {
                     .foregroundStyle(.blue)
                     .lineLimit(1)
 
+                if row.media.contains(where: { store.cutDrafts[$0.id] != nil }) {
+                    Label("Cắt dở", systemImage: "scissors").font(.caption).foregroundStyle(.teal)
+                }
                 if !store.missingVaultFiles.isEmpty && !store.missingVaultFiles.isDisjoint(with: row.ids) {
                     Label("Thiếu tệp", systemImage: "exclamationmark.triangle").foregroundStyle(.red)
                 }
@@ -328,7 +332,12 @@ struct VaultView: View {
     @ViewBuilder
     private func rowThumbnail(_ row: BrowserStore.Shelf) -> some View {
         let size = CGSize(width: 72, height: 54)
-        if filter == "Lưới", let grid = row.grids.last {
+        if filter == "Lưới thiếu khung", let grid = row.grids.last(where: { $0.capture.validFrames < $0.capture.preset }) {
+            VaultImage(store: store, asset: grid, maxDimension: 192)
+                .frame(width: size.width, height: size.height).clipShape(RoundedRectangle(cornerRadius: 8))
+        } else if filter == "Đang cắt", let item = row.media.last(where: { store.cutDrafts[$0.id] != nil }) {
+            MediaThumb(store: store, item: item, size: size)
+        } else if filter == "Lưới", let grid = row.grids.last {
             VaultImage(store: store, asset: grid, maxDimension: 192)
                 .frame(width: size.width, height: size.height)
                 .background(Color(UIColor.tertiarySystemFill))
@@ -361,6 +370,10 @@ struct VaultView: View {
         let lookup = index
         visibleRows = rows.filter { r in
             switch filter {
+            case "Đang cắt": if !r.media.contains(where: { store.cutDrafts[$0.id] != nil }) { return false }
+            case "Lưới thiếu khung": if !r.grids.contains(where: { $0.capture.validFrames < $0.capture.preset }) { return false }
+            case "Chưa có media": if !r.media.isEmpty || !r.grids.isEmpty { return false }
+            case "Thiếu tệp": if store.missingVaultFiles.isDisjoint(with: r.ids) { return false }
             case "Ảnh": if !r.media.contains(where: { !$0.video }) { return false }
             case "Video": if !r.media.contains(where: { $0.video }) { return false }
             case "Lưới": if r.grids.isEmpty { return false }
@@ -443,7 +456,19 @@ private struct ShelfDetail: View {
                 Section {
                     Label(problem.message, systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.red)
+                    if problem == .stale {
+                        Button("Đọc lại trang và bỏ các sửa đổi chưa lưu", role: .destructive) {
+                            self.problem = nil
+                            reset()
+                            reload()
+                        }
+                    }
                 }
+            }
+
+            if store.isProducing(row.id) || jobs.pending?.owner == row.id {
+                Label("Trang có tác vụ hoặc kết quả chờ. Vẫn có thể sửa ghi chú.", systemImage: "clock")
+                    .font(.footnote)
             }
 
             // Header / Source Card
@@ -541,7 +566,7 @@ private struct ShelfDetail: View {
                                         if store.missingVaultFiles.contains(item.id) {
                                             Text("Thiếu tệp").foregroundStyle(.red)
                                         }
-                                        Text(item.video ? "Video" : "Ảnh")
+                                        Text(store.cutDrafts[item.id] != nil ? "Video · cắt dở" : (item.video ? "Video" : "Ảnh"))
                                             .font(.subheadline.weight(.semibold))
                                         HStack(spacing: 6) {
                                             if let duration = item.duration {
@@ -612,7 +637,7 @@ private struct ShelfDetail: View {
                         Label("Xóa \(selected.count) mục đã chọn", systemImage: "trash")
                     }
                 }
-                .disabled(jobs.running)
+                .disabled(store.isProducing(row.id) || jobs.pending?.owner == row.id)
             }
 
             // Notes & Tags
@@ -699,7 +724,7 @@ private struct ShelfDetail: View {
                     Label("Xóa trang khỏi Kho", systemImage: "trash")
                 }
             }
-            .disabled(jobs.running)
+            .disabled(store.isProducing(row.id) || jobs.pending?.owner == row.id)
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Trang đã lưu")
@@ -740,13 +765,12 @@ private struct ShelfDetail: View {
         .sheet(item: $pickerMode) { mode in
             TargetResourcePickerSheet(
                 title: mode == .move ? "Chuyển \(selected.count) mục đến…" : "Gộp trang vào…",
-                targets: targets
+                targets: targets,
+                tagNames: Dictionary(uniqueKeysWithValues: store.tagCatalog.map { ($0.id, $0.name) })
             ) { target in
                 pickerMode = nil
                 if mode == .move {
                     apply(.move(selected, target))
-                    isSelecting = false
-                    selected.removeAll()
                 } else {
                     merge(target)
                 }
@@ -789,10 +813,16 @@ private struct ShelfDetail: View {
     }
 
     private func reload() {
+        let draftNote = note != (row.metadata.note ?? "") ? note : nil
+        let draftTags = tags != Set(row.metadata.tagIDs ?? []) ? tags : nil
+        let draftAddress = !address.utf8.elementsEqual(row.url.rawValue.utf8) ? address : nil
         changed()
         guard let fresh = store.shelves().first(where: { $0.id == row.id }) else { dismiss(); return }
         row = fresh
         reset()
+        if let draftNote { note = draftNote }
+        if let draftTags { tags = draftTags }
+        if let draftAddress { address = draftAddress }
     }
 
     private func apply(_ change: BrowserStore.ShelfAction) {
@@ -802,8 +832,12 @@ private struct ShelfDetail: View {
             busy = false
             if case .failure(let error) = result {
                 problem = error
-                if error == .invalid { return }
+                // Keep user input and selection on all failed transactions.
+                return
             }
+            if case .move = change { isSelecting = false }
+            if case .annotate = change { note = row.metadata.note ?? ""; tags = Set(row.metadata.tagIDs ?? []) }
+            if case .rename = change { address = row.url.rawValue }
             reload()
         }
     }
@@ -813,6 +847,7 @@ private struct TargetResourcePickerSheet: View {
     @Environment(\.dismiss) private var dismiss
     let title: String
     let targets: [BrowserStore.Shelf]
+    let tagNames: [UUID: String]
     let onSelect: (BrowserStore.Shelf) -> Void
     @State private var search = ""
 
@@ -820,7 +855,7 @@ private struct TargetResourcePickerSheet: View {
         let needle = BrowserStore.Shelf.fold(search.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !needle.isEmpty else { return targets }
         return targets.filter {
-            $0.searchText(tags: [:]).contains(needle)
+            $0.searchText(tags: tagNames).contains(needle)
         }
     }
 
@@ -854,7 +889,7 @@ private struct TargetResourcePickerSheet: View {
             .listStyle(.insetGrouped)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $search, prompt: "Tìm trang đích")
+            .searchable(text: $search, prompt: "Tìm URL, thẻ hoặc ghi chú đích")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Hủy") { dismiss() }

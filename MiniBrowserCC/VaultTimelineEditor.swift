@@ -486,9 +486,24 @@ struct VaultTimelineEditor: View {
         onSeekExact(next)
     }
 
+    private func markPlayhead(_ index: Int, side: HandleSide) {
+        guard ranges.indices.contains(index), let time = player?.currentTime().seconds, time.isFinite else { return }
+        let value = clampedValue(time, index: index, side: side, snap: false)
+        activeHandle = side
+        if side == .start { ranges[index].start = value } else { ranges[index].end = value }
+        zoomCenter = value
+        scrubbingTime = value
+        onSeekExact(value)
+    }
+
     private func selectedSegmentControls(index: Int, keptParts: [ClipInterval]?) -> some View {
         let seg = ranges[index]
         return VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                Button("Đầu tại đây") { markPlayhead(index, side: .start) }.frame(maxWidth: .infinity, minHeight: 44)
+                Button("Cuối tại đây") { markPlayhead(index, side: .end) }.frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .buttonStyle(.bordered)
             HStack(spacing: 10) {
                 nudgeBox(title: "Đầu", value: seg.start, index: index, side: .start)
                 nudgeBox(title: "Cuối", value: seg.end, index: index, side: .end)
@@ -505,9 +520,9 @@ struct VaultTimelineEditor: View {
                 }
                 .buttonStyle(.bordered)
 
-                if let parts = keptParts, parts.count >= 2 {
+                if let parts = keptParts, let seam = ClipInterval.seam(near: seg, kept: parts, removing: remove) {
                     Button {
-                        onPreviewSeam(parts[0], parts[1])
+                        onPreviewSeam(seam.0, seam.1)
                     } label: {
                         Label("Xem nối", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
                             .font(.subheadline.weight(.semibold))

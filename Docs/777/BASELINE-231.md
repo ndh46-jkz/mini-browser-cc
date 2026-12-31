@@ -1,6 +1,6 @@
 # MiniCC 2.3.1 dưới góc nhìn một phiên duyệt dài
 
-**Báo cáo độc lập, đóng băng trước khi phát triển 7.7.7**  
+**Báo cáo độc lập, đóng băng trước khi phát triển 7.7.7**
 Mã nguồn `22a795bbfd366596734fd9e3d9fb27d03b31b6dc`, tree `c7321db5486528da5b0adf5eacfb114ea31c2c01`, build 2030100. Mọi số dòng bên dưới thuộc commit này, đường dẫn Swift và JS tương đối với MiniBrowserCC. Chỉ dùng dữ liệu tổng hợp. Không đọc hồ sơ trình duyệt hay bản sao của người dùng.
 
 ## Kết luận cho đội duy trì

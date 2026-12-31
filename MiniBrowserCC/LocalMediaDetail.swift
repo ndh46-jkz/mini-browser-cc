@@ -113,6 +113,47 @@ struct LocalMediaDetail: View {
     @State private var keep = false
     @State private var compress = false
     @State private var showEditor = false
+    @State private var restoredCut = false
+    @State private var confirmReset = false
+    @Environment(\.scenePhase) private var phase
+
+    private struct CutState: Equatable {
+        let ranges: [ClipInterval]
+        let remove: Bool
+        let split: Bool
+    }
+
+    private func checkpointCut() {
+        guard let duration = item.duration, !ranges.isEmpty else { return }
+        if !remove, !split, ranges.count == 1, ranges[0].start == 0, ranges[0].end == duration {
+            store.rememberCut(nil, for: item)
+        } else if let draft = CutDraft(item: item, ranges: ranges, removing: remove, split: split) {
+            store.rememberCut(draft, for: item)
+        }
+    }
+
+    private func cutControls(_ duration: Double) -> some View {
+        HStack {
+            Label(restoredCut ? "Đã mở lại bản nháp" : "Tự nhớ các đoạn cắt", systemImage: "scissors")
+                .font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            Button("Đặt lại") { confirmReset = true }
+                .disabled(jobs.running)
+                .confirmationDialog("Bỏ các mốc cắt của video này?", isPresented: $confirmReset, titleVisibility: .visible) {
+                    Button("Bỏ mốc cắt", role: .destructive) {
+                        seamTask?.cancel()
+                        player?.pause()
+                        ranges = [ClipInterval(start: 0, end: duration)]
+                        remove = false
+                        split = false
+                        restoredCut = false
+                        checkpointCut()
+                    }
+                    Button("Hủy", role: .cancel) {}
+                }
+        }.padding(.horizontal)
+    }
+
     @State private var showFullscreen = false
     @State private var showFullImage = false
     @State private var showProvenance = false
@@ -144,6 +185,7 @@ struct LocalMediaDetail: View {
                 }
 
                 if showEditor, let duration = item.duration, player != nil {
+                    cutControls(duration)
                     VaultTimelineEditor(
                         duration: duration,
                         player: player,
@@ -260,7 +302,16 @@ struct LocalMediaDetail: View {
                     lease = url
                     let avPlayer = AVPlayer(playerItem: AVPlayerItem(asset: asset))
                     player = avPlayer
-                    ranges = [ClipInterval(start: 0, end: duration)]
+                    if let draft = store.cutDrafts[item.id], let restored = draft.restore(for: item) {
+                        ranges = restored
+                        remove = draft.removing
+                        split = draft.split
+                        keep = true
+                        restoredCut = true
+                        showEditor = true
+                    } else {
+                        ranges = [ClipInterval(start: 0, end: duration)]
+                    }
                 } else {
                     try await store.localCopy(item, to: url)
                     try Task.checkCancellation()
@@ -273,7 +324,14 @@ struct LocalMediaDetail: View {
                 self.error = "Không thể đọc hoặc xác minh tệp. Kiểm tra dung lượng và bản sao lưu."
             }
         }
+        .task(id: CutState(ranges: ranges, remove: remove, split: split)) {
+            guard !ranges.isEmpty else { return }
+            do { try await Task.sleep(nanoseconds: 650_000_000) } catch { return }
+            if !Task.isCancelled { checkpointCut() }
+        }
+        .onChange(of: phase) { if $0 != .active { checkpointCut() } }
         .onDisappear {
+            checkpointCut()
             guard !showFullscreen && !showFullImage else { return }
             seamTask?.cancel()
             seamTask = nil
@@ -541,6 +599,7 @@ struct LocalMediaDetail: View {
     }
 
     private func save() {
+        checkpointCut()
         seamTask?.cancel()
         player?.pause()
         isPlaying = false

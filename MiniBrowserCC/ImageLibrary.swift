@@ -36,6 +36,33 @@ struct ImageLibrary: Codable {
         }
     }
 
+    func folderPaths() -> [UUID: String] {
+        let lookup = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0) })
+        var paths: [UUID: String] = [:]
+        var counts: [String: Int] = [:]
+        for item in folders {
+            var current: Folder? = item, names = [String]()
+            while let folder = current, names.count < 64 {
+                names.append(folder.name)
+                current = folder.parent.flatMap { lookup[$0] }
+            }
+            let path = names.reversed().joined(separator: " › ")
+            paths[item.id] = path
+            counts[path, default: 0] += 1
+        }
+        for (id, path) in paths where counts[path, default: 0] > 1 {
+            paths[id] = path + " · " + id.uuidString.prefix(6)
+        }
+        return paths
+    }
+
+    mutating func movePictures(_ ids: Set<UUID>, from source: UUID?, to target: UUID?) throws {
+        guard !ids.isEmpty, target == nil || folders.contains(where: { $0.id == target }) else { throw Issue.missing }
+        let indices = pictures.indices.filter { ids.contains(pictures[$0].id) && pictures[$0].parent == source }
+        guard indices.count == ids.count else { throw Issue.missing }
+        for i in indices { pictures[i].parent = target }
+    }
+
     mutating func removeFolder(_ folder: Folder, dissolve: Bool) throws {
         guard folders.contains(folder) else { throw Issue.missing }
         if dissolve {
@@ -161,13 +188,18 @@ final class AlbumStore: ObservableObject {
 
     func file(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString) }
 
-    func change(_ mutation: (inout ImageLibrary) throws -> Void) {
-        guard ready, !busy else { return }
+    @discardableResult
+    func change(_ mutation: (inout ImageLibrary) throws -> Void) -> Bool {
+        guard ready, !busy else { return false }
         do {
             var next = library
             try mutation(&next)
             try commit(next)
+            return true
+        } catch ImageLibrary.Issue.missing {
+            message = "Thư mục hoặc ảnh đã thay đổi. Chưa chuyển ảnh nào."
         } catch { message = "Không cập nhật được thư viện. Hãy kiểm tra dung lượng." }
+        return false
     }
 
     private func commit(_ next: ImageLibrary) throws {
@@ -189,8 +221,15 @@ final class AlbumStore: ObservableObject {
                 remaining.remove(id)
             } catch { message = "Chưa xóa được một số tệp trên đĩa. Sẽ thử lại khi mở thư viện." }
         }
-        library.retired = remaining
-        try? library.save(root)
+        var cleaned = library
+        cleaned.retired = remaining
+        do {
+            try cleaned.save(root)
+            library = cleaned
+        } catch {
+            // Keep the last committed retirement list. Removal is idempotent.
+            message = "Chưa ghi được kết quả dọn tệp. Sẽ thử lại khi mở thư viện."
+        }
     }
 
     enum Source { case paste(NSItemProvider), photo(PhotosPickerItem), file(URL), web(URL) }
@@ -262,6 +301,13 @@ struct AlbumView: View {
     @State private var deleting: ImageLibrary.Folder?
     @State private var removing: ImageLibrary.Picture?
     @State private var viewing: ImageLibrary.Picture?
+    @State private var selecting = false
+    @State private var selected = Set<UUID>()
+    @State private var choosingDestination = false
+    @State private var destinationQuery = ""
+    @State private var lastMove: (ids: Set<UUID>, target: UUID?)?
+
+    private var pictures: [ImageLibrary.Picture] { store.library.pictures.filter { $0.parent == parent } }
 
     var body: some View {
         List {
@@ -283,36 +329,55 @@ struct AlbumView: View {
                 HStack {
                     TextField("Thư mục mới", text: $name)
                     Button("Tạo") {
-                        store.change { $0.folders.append(.init(id: UUID(), parent: parent, name: name)) }
-                        name = ""
+                        if store.change({ $0.folders.append(.init(id: UUID(), parent: parent, name: name)) }) {
+                            name = ""
+                        }
                     }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 if !store.message.isEmpty { Text(store.message) }
             } footer: { Text("Ảnh riêng trên máy, ngoài bản sao lưu trình duyệt và Kho.") }
             ForEach(store.library.folders.filter { $0.parent == parent }) { folder in
                 NavigationLink { AlbumView(parent: folder.id) } label: { Label(folder.name, systemImage: "folder") }
+                    .disabled(selecting)
                     .swipeActions { Button("Xóa", role: .destructive) { deleting = folder } }
             }
-            ForEach(store.library.pictures.filter { $0.parent == parent }) { pic in
-                HStack {
-                    Button { viewing = pic } label: {
-                        AlbumImage(file: store.file(pic.id), limit: 192).frame(width: 88, height: 80)
-                        Text(ByteCountFormatter.string(fromByteCount: Int64(pic.bytes), countStyle: .file))
-                    }.buttonStyle(.borderless)
-                    Spacer()
-                    Menu("Chuyển") {
-                        Button("Gốc") { move(pic, nil) }
-                        ForEach(store.library.folders) { folder in Button(folder.name) { move(pic, folder.id) } }
+            Section {
+                ForEach(pictures) { pic in
+                    HStack {
+                        Button {
+                            if selecting {
+                                if !selected.insert(pic.id).inserted { selected.remove(pic.id) }
+                            } else { viewing = pic }
+                        } label: {
+                            HStack {
+                                if selecting {
+                                    Image(systemName: selected.contains(pic.id) ? "checkmark.circle.fill" : "circle")
+                                }
+                                AlbumImage(file: store.file(pic.id), limit: 192).frame(width: 88, height: 80)
+                                Text(ByteCountFormatter.string(fromByteCount: Int64(pic.bytes), countStyle: .file))
+                                Spacer()
+                            }.contentShape(Rectangle())
+                        }.buttonStyle(.borderless)
+                        if !selecting {
+                            Button("Chuyển") { selected = [pic.id]; choosingDestination = true }
+                                .buttonStyle(.borderless)
+                        }
+                    }.swipeActions {
+                        if !selecting { Button("Xóa", role: .destructive) { removing = pic } }
                     }
-                }.swipeActions { Button("Xóa", role: .destructive) { removing = pic } }
-            }
+                }
+            } header: { Text("\(pictures.count) ảnh") }
         }
+        .safeAreaInset(edge: .bottom) { selectionBar }
+        .sheet(isPresented: $choosingDestination) { destinationPicker }
         .disabled(store.busy)
         .navigationTitle(store.library.folders.first { $0.id == parent }?.name ?? "Ảnh riêng")
         .fileImporter(isPresented: $files, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { store.add(urls.map(AlbumStore.Source.file), to: parent) }
         }
-        .sheet(item: $viewing) { pic in AlbumImage(file: store.file(pic.id), limit: 1920) }
+        .sheet(item: $viewing) { pic in
+            AlbumReader(store: store, photos: pictures, index: pictures.firstIndex(of: pic) ?? 0)
+        }
         .alert("Xóa vĩnh viễn ảnh?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { pic in
             Button("Xóa", role: .destructive) { store.change { $0.pictures.removeAll { $0 == pic } } }
             Button("Hủy", role: .cancel) {}
@@ -324,10 +389,90 @@ struct AlbumView: View {
         }
     }
 
-    private func move(_ pic: ImageLibrary.Picture, _ target: UUID?) {
-        store.change { library in
-            guard let index = library.pictures.firstIndex(of: pic) else { throw ImageLibrary.Issue.missing }
-            library.pictures[index].parent = target
+    private var selectionBar: some View {
+        HStack {
+            if let lastMove, !selecting {
+                Button("Hoàn tác chuyển \(lastMove.ids.count) ảnh") {
+                    if store.change({ try $0.movePictures(lastMove.ids, from: lastMove.target, to: parent) }) {
+                        self.lastMove = nil
+                    }
+                }
+                Button { self.lastMove = nil } label: { Image(systemName: "xmark").frame(width: 44, height: 44) }
+                    .accessibilityLabel("Bỏ qua hoàn tác")
+            }
+            Spacer()
+            if selecting {
+                Button("Tất cả") { selected = Set(pictures.map(\.id)) }
+                Button("Chuyển \(selected.count)") { choosingDestination = true }
+                    .disabled(selected.isEmpty).buttonStyle(.borderedProminent)
+            }
+            Button(selecting ? "Hủy" : "Chọn ảnh") {
+                selecting.toggle()
+                selected.removeAll()
+            }.disabled(!selecting && pictures.isEmpty)
+        }
+        .frame(minHeight: 48).padding(.horizontal).background(.bar)
+    }
+
+    private var destinationPicker: some View {
+        let paths = store.library.folderPaths()
+        let query = LocalSearch.fold(destinationQuery)
+        let targets = store.library.folders.filter {
+            $0.id != parent && (query.isEmpty || LocalSearch.fold(paths[$0.id] ?? "").contains(query))
+        }
+        return NavigationStack {
+            List {
+                if parent != nil { Button("Gốc") { move(to: nil) } }
+                ForEach(targets) { folder in
+                    Button(paths[folder.id] ?? folder.name) { move(to: folder.id) }
+                }
+                if targets.isEmpty && parent == nil { Text("Không có thư mục phù hợp. Có thể tạo thư mục ở màn hình trước.") }
+            }
+            .searchable(text: $destinationQuery, prompt: "Tìm theo đường dẫn")
+            .navigationTitle("Chuyển \(selected.count) ảnh")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Hủy") { choosingDestination = false } } }
+        }
+    }
+
+    private func move(to target: UUID?) {
+        choosingDestination = false
+        destinationQuery = ""
+        guard store.change({ try $0.movePictures(selected, from: parent, to: target) }) else { return }
+        lastMove = (selected, target)
+        selecting = false
+        selected.removeAll()
+    }
+}
+
+private struct AlbumReader: View {
+    let store: AlbumStore
+    let photos: [ImageLibrary.Picture]
+    @State var index: Int
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack {
+            if photos.indices.contains(index) {
+                AlbumImage(file: store.file(photos[index].id), limit: 1920)
+                    .id(photos[index].id)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 30).onEnded { drag in
+                        let delta = drag.translation
+                        guard abs(delta.width) > abs(delta.height) else { return }
+                        index = min(photos.count - 1, max(0, index + (delta.width < 0 ? 1 : -1)))
+                    })
+            }
+            HStack {
+                Button { index -= 1 } label: { Image(systemName: "chevron.left").frame(width: 48, height: 48) }
+                    .disabled(index <= 0).accessibilityLabel("Ảnh trước")
+                Text("\(index + 1)/\(photos.count)").monospacedDigit()
+                Button { index += 1 } label: { Image(systemName: "chevron.right").frame(width: 48, height: 48) }
+                    .disabled(index + 1 >= photos.count).accessibilityLabel("Ảnh sau")
+                Spacer()
+                Button("Xong") { dismiss() }
+            }.padding(.horizontal)
         }
     }
 }

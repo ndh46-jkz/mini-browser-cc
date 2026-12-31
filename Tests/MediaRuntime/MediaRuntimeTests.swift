@@ -786,3 +786,32 @@ final class MediaRuntimeTests: XCTestCase {
         }
     }
 }
+
+extension MediaRuntimeTests {
+    @MainActor
+    func testIndependentReaderWidthsAndGuard() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = BrowserStore(documents: folder)
+        let tab = store.openNewTab(urlString: "https://fixture.example/one")
+        let other = store.openNewTab(urlString: "https://fixture.example/two")
+        XCTAssertTrue(store.beginReading([tab.id, other.id], scope: .all))
+        let run = try XCTUnwrap(store.readingRun)
+        let origin = ToolbarContext(tabID: tab.id, homeID: nil, documentID: UUID(), selectionID: UUID(),
+                                    isHome: false, isTemporary: false, location: tab.urlString)
+        let ui = UIHostingController(rootView: ReadingBar(store: store, run: run, revision: store.readingRevision,
+                                                          context: { origin }, mayAdvance: { true }, notice: { _ in }))
+        for width in [375, 414] as [CGFloat] {
+            let size = ui.sizeThatFits(in: CGSize(width: width, height: 300))
+            XCTAssertLessThanOrEqual(size.width, width + 1)
+            XCTAssertGreaterThanOrEqual(size.height, 44)
+            XCTAssertLessThan(size.height, 90)
+        }
+        XCTAssertTrue(origin.permits(origin, in: store))
+        XCTAssertTrue(store.stepReading(1, revision: store.readingRevision))
+        XCTAssertFalse(origin.permits(origin, in: store))
+        store.flushSaveState()
+        XCTAssertEqual(BrowserStore(documents: folder).readingRun?.current, other.id)
+    }
+}

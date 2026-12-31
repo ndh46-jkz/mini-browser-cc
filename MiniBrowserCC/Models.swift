@@ -621,6 +621,8 @@ struct TabCloseConfirmation {
     let checkedURL: String?
     let staged: Bool
     var undoable = false
+    // Confirmation must not silently close a different page after a redirect.
+    let pages: [UUID: ExactResourceURL]
 }
 
 enum TabBranchClose { case branch, promote, dissolve }
@@ -801,6 +803,7 @@ final class TabListSnapshot {
     let tags: [TabTag]
     private let tagNames: [UUID: String]
     private var lastFilter: (section: TabFilterSection, chip: String, root: UUID?, clusters: [Cluster])?
+    private var searchText: TabSearchIndex?
     private var recentSearches: [(query: String, tabs: [BrowserTab])] = []
     private let diagnostics: Diagnostics
 
@@ -856,6 +859,7 @@ final class TabListSnapshot {
         lastRows = nil
         lastFilter = nil
         recentSearches.removeAll()
+        searchText = nil
     }
 
     // Preserve branch order without materializing a second flattened list
@@ -926,6 +930,8 @@ final class TabListSnapshot {
     }
 
     func search(_ query: String) -> [BrowserTab] {
+        let query = BrowserStore.Shelf.fold(query.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !query.isEmpty else { return [] }
         let lookup = diagnostics.beginSampledLookup()
         let cached = recentSearches.first(where: { $0.query == query })
         diagnostics.end(.searchLookup, lookup)
@@ -936,16 +942,8 @@ final class TabListSnapshot {
         diagnostics.count(.searchMiss)
         let timing = diagnostics.begin()
         defer { diagnostics.end(.searchBuild, timing) }
-        let matches = layout.byRecency.compactMap { index -> BrowserTab? in
-            let tab = tabs[index]
-            if tab.title.localizedCaseInsensitiveContains(query) ||
-                tab.urlString.localizedCaseInsensitiveContains(query) ||
-                tab.groupTag?.localizedCaseInsensitiveContains(query) == true ||
-                tab.tagIDs?.contains(where: { tagNames[$0]?.localizedCaseInsensitiveContains(query) == true }) == true {
-                return tab
-            }
-            return nil
-        }
+        if searchText == nil { searchText = TabSearchIndex(tabs: tabs, names: tagNames) }
+        let matches = searchText?.results(query, tabs: tabs, order: layout.byRecency) ?? []
         recentSearches.append((query, matches))
         if recentSearches.count > 4 { recentSearches.removeFirst() }
         return matches
@@ -1036,6 +1034,14 @@ final class TabListChanges: ObservableObject {
 
 final class BrowserStore: ObservableObject {
     private let diagnostics: Diagnostics
+    private(set) var readingRevision = UUID()
+    @Published private(set) var readingRun: ReadingRun? {
+        didSet {
+            readingRevision = UUID()
+            markStateDirty(urgent: true)
+            didChangeTabList()
+        }
+    }
     private var newChildIDs: Set<UUID> = []
 
     func consumeNewChild(_ id: UUID) -> Bool { newChildIDs.remove(id) != nil }
@@ -1088,6 +1094,23 @@ final class BrowserStore: ObservableObject {
     private(set) var missingVaultFiles = Set<UUID>()
     private var vaultBusy = false
     private var producing = Set<ResourceID>()
+
+    func isProducing(_ owner: ResourceID) -> Bool { producing.contains(owner) || captureOwner == owner }
+
+    private(set) var cutDrafts = [UUID: CutDraft]()
+    func rememberCut(_ draft: CutDraft?, for item: VaultMedia) {
+        guard !recoveryRequired, !dataRestartRequired, containsMedia(item),
+              draft == nil || draft?.restore(for: item) != nil,
+              cutDrafts[item.id] != draft else { return }
+        cutDrafts[item.id] = draft
+        markStateDirty(urgent: true)
+    }
+
+    private func drafts(for items: [VaultMedia]) -> [CutDraft]? {
+        guard !cutDrafts.isEmpty else { return nil }
+        let live = items.compactMap { cutDrafts[$0.id] }
+        return live.isEmpty ? nil : live
+    }
     private var captureOwner: ResourceID?
     private var captureEpoch = [ExactResourceURL: UUID]()
 
@@ -1577,9 +1600,37 @@ final class BrowserStore: ObservableObject {
         ])
     }
 
-    @Published var checkedEntries: [CheckedEntry] = [] { didSet { if oldValue != checkedEntries { markStateDirty() } } }
+    private var checkedIndex: [String: Int]?
+    @Published var checkedEntries: [CheckedEntry] = [] {
+        didSet {
+            checkedIndex = nil
+            if oldValue != checkedEntries { markStateDirty() }
+        }
+    }
+
+    // A historical file can contain several IDs for the same navigation key.
+    // Preserve first-match semantics, including after reordering and Undo.
+    private func checkedPosition(_ key: String) -> Int? {
+        if checkedEntries.isEmpty { return nil }
+        if checkedIndex == nil {
+            var positions = [String: Int](minimumCapacity: checkedEntries.count)
+            for i in checkedEntries.indices where positions[checkedEntries[i].normalizedURL] == nil {
+                positions[checkedEntries[i].normalizedURL] = i
+            }
+            checkedIndex = positions
+        }
+        return checkedIndex?[key]
+    }
+    private var bookmarkKeys: Set<String>?
+    private var bookmarkText: [String]?
+    private var folderText: [String]?
     private var cachedBookmarkIndex: BookmarkTreeIndex?
-    private func invalidateBookmarkIndex() { cachedBookmarkIndex = nil }
+    private func invalidateBookmarkIndex() {
+        cachedBookmarkIndex = nil
+        bookmarkKeys = nil
+        bookmarkText = nil
+        folderText = nil
+    }
     private func bookmarkIndex() -> BookmarkTreeIndex {
         if let cached = cachedBookmarkIndex { return cached }
         let built = BookmarkTreeIndex.build(folders: bookmarkFolders, bookmarks: bookmarks)
@@ -1793,8 +1844,7 @@ final class BrowserStore: ObservableObject {
 
     @discardableResult
     func interceptCheckedOpen(_ url: String, requiresExact: Bool = false) -> Bool {
-        guard checkedEntry(for: url) != nil else { return false }
-        guard blockCheckedContent else { return false }
+        guard blockCheckedContent, checkedEntry(for: url) != nil else { return false }
         checkedOpenPrompt = CheckedOpenPrompt(url: url, origin: presentedTabID, requiresExact: requiresExact)
         return true
     }
@@ -2174,7 +2224,11 @@ final class BrowserStore: ObservableObject {
             children = visibleChildIDs(of: id)
         }
         if !children.isEmpty {
-            return TabCloseConfirmation(tabID: id, childIDs: children, checkedURL: checkedURL, staged: staged, undoable: undoable)
+            let pages = Dictionary(uniqueKeysWithValues: children.union([id]).compactMap { key in
+                urlIndex.entries[key].map { (key, $0.exact) }
+            })
+            return TabCloseConfirmation(tabID: id, childIDs: children, checkedURL: checkedURL,
+                                        staged: staged, undoable: undoable, pages: pages)
         }
         let batch = PendingTabClose(ids: [id], confirmedChildren: [], checkedURL: checkedURL)
         if staged {
@@ -2190,7 +2244,11 @@ final class BrowserStore: ObservableObject {
     func confirmTabClose(_ request: TabCloseConfirmation, choice: TabBranchClose) -> Bool {
         let id = request.tabID
         guard positions[id] != nil, !pendingDeletedIDs.contains(id),
-              visibleChildIDs(of: id) == request.childIDs else { return false }
+              visibleChildIDs(of: id) == request.childIDs,
+              request.pages[id] == urlIndex.entries[id]?.exact else { return false }
+        if choice == .branch && request.childIDs.contains(where: {
+            request.pages[$0] != urlIndex.entries[$0]?.exact
+        }) { return false }
         if choice == .promote { diagnostics.count(.deletePromotion) }
         let ids = choice == .branch ? [id] + Array(request.childIDs) : [id]
         let batch = PendingTabClose(ids: ids, confirmedChildren: request.childIDs, checkedURL: request.checkedURL)
@@ -2457,6 +2515,14 @@ final class BrowserStore: ObservableObject {
                 }
                 store.replaceTabs(restored, selecting: restoredSelection, touchSelection: false,
                                   urlDelta: URLDelta(removed: droppedPlaceholder, added: removed.map(\.tab)))
+                // Undo can reselect the closed page. Keep the visible run aligned,
+                // without disturbing a paused run or a different manual selection.
+                if let id = restoredSelection, plan.closing.contains(id),
+                   var run = store.readingRun, !run.paused,
+                   let index = run.ids.firstIndex(of: id), index != run.index {
+                    run.index = index
+                    store.readingRun = run
+                }
                 return true
             }
         }
@@ -2626,9 +2692,12 @@ final class BrowserStore: ObservableObject {
     func deleteCheckedEntry(_ id: UUID) {
         guard let index = checkedEntries.firstIndex(where: { $0.id == id }) else { return }
         let entry = checkedEntries.remove(at: index)
+        let hash = contentHash(normalizedURL: entry.normalizedURL)
+        // Legacy records can coexist with an older history marker. Only a NEW close invalidates Undo.
+        let prior = closedHistory[hash]
         registerUndo("Đã xóa mục Đã kiểm tra", valid: { store in
             !store.checkedEntries.contains(where: { $0.id == id || $0.normalizedURL == entry.normalizedURL }) &&
-                store.closedHistory[store.contentHash(normalizedURL: entry.normalizedURL)] == nil
+                store.closedHistory[hash] == prior
         }) { store in
             store.checkedEntries.insert(entry, at: min(index, store.checkedEntries.count))
             return true
@@ -2648,6 +2717,8 @@ final class BrowserStore: ObservableObject {
 
     func trimTabProjections() {
         cachedTabList?.trimProjections()
+        checkedIndex = nil
+        invalidateBookmarkIndex()
     }
 
     func tabListSnapshot() -> TabListSnapshot {
@@ -2712,7 +2783,8 @@ final class BrowserStore: ObservableObject {
     @discardableResult
     private func upsertCheckedEntry(for tab: BrowserTab, note: String?) -> CheckedEntry {
         let key = tab.normalizedKey
-        if let idx = checkedEntries.firstIndex(where: { $0.normalizedURL == key }) {
+        closedHistory.removeValue(forKey: contentHash(normalizedURL: key))
+        if let idx = checkedPosition(key) {
             if let note = note {
                 checkedEntries[idx].note = note.trimmingCharacters(in: .whitespacesAndNewlines)
             }
@@ -2774,7 +2846,7 @@ final class BrowserStore: ObservableObject {
     func checkedEntry(for urlString: String) -> CheckedEntry? {
         guard !checkedEntries.isEmpty, urlString.lowercased() != URLNormalizer.homeURL else { return nil }
         let key = URLNormalizer.normalize(urlString)
-        return checkedEntries.first(where: { $0.normalizedURL == key })
+        return checkedPosition(key).map { checkedEntries[$0] }
     }
 
     // MARK: - v0.2.7 Cảnh báo link trùng tầng 2 (Đã check + Đã đóng tối giản)
@@ -3028,18 +3100,19 @@ final class BrowserStore: ObservableObject {
     }
 
     func searchBookmarks(query: String) -> (folders: [BookmarkFolder], bookmarks: [BookmarkItem]) {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !trimmed.isEmpty else { return ([], []) }
-        let matchedFolders = bookmarkFolders.filter { $0.name.lowercased().contains(trimmed) }
-        let matchedBookmarks = bookmarks.filter {
-            $0.title.lowercased().contains(trimmed) || $0.urlString.lowercased().contains(trimmed)
-        }
-        return (matchedFolders, matchedBookmarks)
+        let needle = Shelf.fold(query.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !needle.isEmpty else { return ([], []) }
+        if folderText == nil { folderText = bookmarkFolders.map { Shelf.fold($0.name) } }
+        if bookmarkText == nil { bookmarkText = bookmarks.map { Shelf.fold($0.title + "\n" + $0.urlString) } }
+        let folders = zip(bookmarkFolders, folderText ?? []).compactMap { $1.contains(needle) ? $0 : nil }
+        let items = zip(bookmarks, bookmarkText ?? []).compactMap { $1.contains(needle) ? $0 : nil }
+        return (folders, items)
     }
 
     func containsBookmark(urlString: String) -> Bool {
         let key = URLNormalizer.normalize(urlString)
-        return bookmarks.contains { URLNormalizer.normalize($0.urlString) == key }
+        if bookmarkKeys == nil { bookmarkKeys = Set(bookmarks.map { URLNormalizer.normalize($0.urlString) }) }
+        return bookmarkKeys?.contains(key) == true
     }
 
     @discardableResult
@@ -3235,13 +3308,21 @@ final class BrowserStore: ObservableObject {
         return true
     }
 
-    @discardableResult
-    func removeDuplicateTabs(liveTabIDs: Set<UUID> = [], activePiPTabID: UUID? = nil) -> Int {
-        let metric = diagnostics.begin()
-        defer { diagnostics.end(.tabDedup, metric) }
-        commitPendingTabCloses()
-        guard positions.count == tabs.count else { return 0 }
+    struct CleanupPlan {
+        let exactOnly: Bool
+        let replacements: [UUID: UUID]
+        fileprivate let metadata: [UUID: BrowserTab]
+        fileprivate let pages: [UUID: ExactResourceURL]
+        fileprivate let parents: [UUID: UUID]
+        var count: Int { replacements.count }
 
+        func agrees(with other: Self) -> Bool {
+            exactOnly == other.exactOnly && replacements == other.replacements &&
+                pages == other.pages && parents == other.parents && metadata == other.metadata
+        }
+    }
+
+    func cleanupPlan(exactOnly: Bool, liveTabIDs: Set<UUID> = [], activePiPTabID: UUID? = nil) -> CleanupPlan {
         var loserToWinner: [UUID: UUID] = [:]
         var winnerMetadata: [UUID: BrowserTab] = [:]
 
@@ -3253,7 +3334,7 @@ final class BrowserStore: ObservableObject {
             var winnerByExact = [winner.exactResourceURL: winner]
             for loser in sorted.dropFirst() {
                 let url = loser.exactResourceURL
-                if winnerByExact[url] == nil, metadata(for: url)?.isEmpty == false {
+                if winnerByExact[url] == nil, exactOnly || metadata(for: url)?.isEmpty == false {
                     // Preserve an annotated exact identity even if its navigation key collides.
                     winnerByExact[url] = loser
                     continue
@@ -3268,6 +3349,31 @@ final class BrowserStore: ObservableObject {
             }
         }
 
+        let involved = Set(loserToWinner.keys).union(loserToWinner.values)
+        var pages = [UUID: ExactResourceURL]()
+        var parents = [UUID: UUID]()
+        for id in involved {
+            pages[id] = urlIndex.entries[id]?.exact
+            parents[id] = tab(withID: id)?.groupRootID
+            for child in childrenByRoot[id] ?? [] { parents[child] = id }
+        }
+        return CleanupPlan(exactOnly: exactOnly, replacements: loserToWinner, metadata: winnerMetadata,
+                           pages: pages, parents: parents)
+    }
+
+    @discardableResult
+    func removeDuplicateTabs(liveTabIDs: Set<UUID> = [], activePiPTabID: UUID? = nil,
+                             approved: CleanupPlan? = nil) -> Int {
+        let metric = diagnostics.begin()
+        defer { diagnostics.end(.tabDedup, metric) }
+        if approved != nil && !pendingTabCloses.isEmpty { return 0 }
+        commitPendingTabCloses()
+        guard positions.count == tabs.count else { return 0 }
+        let plan = cleanupPlan(exactOnly: approved?.exactOnly ?? false,
+                               liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID)
+        if let approved, !approved.agrees(with: plan) { return 0 }
+        let loserToWinner = plan.replacements
+        let winnerMetadata = plan.metadata
         guard !loserToWinner.isEmpty else { return 0 }
 
         let survivors = tabs.filter { loserToWinner[$0.id] == nil }
@@ -3414,6 +3520,7 @@ final class BrowserStore: ObservableObject {
         for tab in tabs { onTabClosed?(tab.id) }
         pendingTabCloses.removeAll()
         pendingDeletedIDs.removeAll()
+        endReading()
         newChildIDs.removeAll()
         clearUndoFeedback()
         restoredPage = nil
@@ -3487,6 +3594,8 @@ final class BrowserStore: ObservableObject {
         var pendingTabCloses: [PendingTabClose]?
         var visitedHashes: [String: Date]?
         var blockCheckedContent: Bool?
+        var readingRun: ReadingRun? = nil
+        var cuts: [CutDraft]? = nil
     }
 
     private static func withoutMetadataProjections(_ tabs: [BrowserTab]) -> [BrowserTab] {
@@ -3557,7 +3666,9 @@ final class BrowserStore: ObservableObject {
             blockedMediaPatterns: blockedMediaPatterns,
             pendingTabCloses: pendingTabCloses.isEmpty ? nil : pendingTabCloses,
             visitedHashes: loadedEmbeddedHistory ? closedHistory : nil,
-            blockCheckedContent: blockCheckedContent
+            blockCheckedContent: blockCheckedContent,
+            readingRun: readingRun,
+            cuts: drafts(for: edit?.media ?? media)
         )
     }
 
@@ -4361,6 +4472,13 @@ final class BrowserStore: ObservableObject {
         usesMediaSchema = snap.tabMetadataVersion == 6
         missingVaultFiles.removeAll()
         media = snap.media ?? []
+        cutDrafts.removeAll()
+        if let cuts = snap.cuts {
+            let byID = Dictionary(cuts.map { ($0.mediaID, $0) }, uniquingKeysWith: { first, _ in first })
+            for item in media {
+                if let draft = byID[item.id], draft.restore(for: item) != nil { cutDrafts[item.id] = draft }
+            }
+        }
         usesVaultSchema = usesMediaSchema || snap.tabMetadataVersion == Self.vaultSchemaVersion
         vaultReservations = Dictionary(uniqueKeysWithValues: (snap.vaultReservations ?? []).map { ($0.id, $0) })
         vaultSnapshotCache = snap.vaultAssets ?? []
@@ -4381,6 +4499,9 @@ final class BrowserStore: ObservableObject {
         loadedEmbeddedHistory = snap.visitedHashes != nil
         closedHistoryReadFailed = false
         blockCheckedContent = snap.blockCheckedContent ?? false
+        if let run = snap.readingRun {
+            readingRun = run.reconciled(with: Set(tabs.lazy.filter { !$0.isHome }.map(\.id)))
+        } else { readingRun = nil }
         adBlockMode = snap.adBlockMode
         searchEngine = snap.searchEngine ?? .google
         let (cleanFolders, cleanBookmarks) = Self.sanitizeBookmarkTree(
@@ -5716,6 +5837,10 @@ extension BrowserStore {
                 vaultSnapshotCache = change.grids
                 vaultAssets = Dictionary(uniqueKeysWithValues: change.grids.map { ($0.id, $0) })
                 media = change.media
+                if !cutDrafts.isEmpty {
+                    let retained = drafts(for: media) ?? []
+                    cutDrafts = Dictionary(uniqueKeysWithValues: retained.map { ($0.mediaID, $0) })
+                }
                 if !missingVaultFiles.isEmpty { missingVaultFiles.formIntersection(files.map(\.id)) }
                 objectWillChange.send()
                 for url in change.affectedURLs {
@@ -6619,10 +6744,7 @@ extension BrowserStore {
 }
 
 extension BrowserStore.Shelf {
-    static func fold(_ text: String) -> String {
-        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "vi_VN"))
-            .replacingOccurrences(of: "đ", with: "d")
-    }
+    static func fold(_ text: String) -> String { LocalSearch.fold(text) }
 
     func searchText(tags: [UUID: String]) -> String {
         let names = (metadata.tagIDs ?? []).compactMap { tags[$0] }
@@ -6699,8 +6821,243 @@ extension BrowserStore {
         let partial = directory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: partial) }
         _ = try DataBackup.create(at: partial, state: state, catalog: catalog, source: VaultStorage(documents: directory),
-                                  version: "2.3.1", build: "2030100", cancellation: DataOperationCancellation(),
+                                  version: "7.7.7", build: "7070700", cancellation: DataOperationCancellation(),
                                   decode: backupCatalog)
         try FileManager.default.moveItem(at: partial, to: destination)
+    }
+}
+
+// MARK: - Reading runs
+// A run follows open tabs, never URLs. Closing a tab cannot reopen it through this list.
+// Only IDs + position persist. No second history, media owner or background loader.
+struct ReadingRun: Codable, Equatable {
+    let ids: [TabID]
+    var index: Int
+    var paused: Bool
+    var current: TabID? { ids.indices.contains(index) ? ids[index] : nil }
+
+    func reconciled(with live: Set<TabID>) -> Self? {
+        guard current != nil else { return nil }
+        var seen = Set<TabID>()
+        var before = 0
+        var next = [TabID]()
+        for (i, id) in ids.enumerated() where live.contains(id) && seen.insert(id).inserted {
+            if i < index { before += 1 }
+            next.append(id)
+        }
+        guard !next.isEmpty else { return nil }
+        return Self(ids: next, index: min(before, next.count - 1), paused: paused || !live.contains(ids[index]))
+    }
+}
+
+extension BrowserStore {
+    enum ReadingScope: String, CaseIterable {
+        case all = "Tất cả", unchecked = "Chưa kiểm tra", unsaved = "Chưa lưu Kho"
+    }
+
+    func readingCandidates(_ ids: [TabID], scope: ReadingScope) -> [TabID] {
+        var seen = Set<TabID>()
+        return ids.filter { id in
+            guard !pendingDeletedIDs.contains(id), let entry = urlIndex.entries[id],
+                  let key = entry.key, seen.insert(id).inserted else { return false }
+            switch scope {
+            case .all: return true
+            case .unchecked: return checkedPosition(key.value) == nil
+            case .unsaved: return savedResources[entry.exact] == nil
+            }
+        }
+    }
+
+    private func moveReading(to run: ReadingRun) -> Bool {
+        guard let id = run.current, !recoveryRequired, !dataRestartRequired,
+              let tab = tab(withID: id), !tab.isHome, selectTab(id) else { return false }
+        readingRun = run
+        return true
+    }
+
+    @discardableResult
+    func beginReading(_ ids: [TabID], scope: ReadingScope) -> Bool {
+        let ready = readingCandidates(ids, scope: scope)
+        return moveReading(to: ReadingRun(ids: ready, index: 0, paused: false))
+    }
+
+    func readingTarget(from index: Int, step: Int) -> Int? {
+        guard let run = readingRun, run.ids.indices.contains(index), step == 1 || step == -1 else { return nil }
+        var i = index
+        while run.ids.indices.contains(i) {
+            let id = run.ids[i]
+            if !pendingDeletedIDs.contains(id), tab(withID: id)?.isHome == false { return i }
+            i += step
+        }
+        return nil
+    }
+
+    @discardableResult
+    func resumeReading() -> Bool {
+        guard var run = readingRun,
+              let i = readingTarget(from: run.index, step: 1) ?? readingTarget(from: run.index, step: -1) else { return false }
+        run.index = i
+        run.paused = false
+        return moveReading(to: run)
+    }
+
+    func pauseReading() { if readingRun != nil { readingRun?.paused = true } }
+    func endReading() { readingRun = nil }
+
+    @discardableResult
+    func stepReading(_ step: Int, revision: UUID) -> Bool {
+        guard readingRevision == revision, var run = readingRun, !run.paused,
+              presentedTabID == run.current, step == 1 || step == -1 else { return false }
+        guard let i = readingTarget(from: run.index + step, step: step) else {
+            if step == 1 { endReading(); return true }
+            return false
+        }
+        run.index = i
+        return moveReading(to: run)
+    }
+
+    enum ReadingSave { case advanced, saved, rejected }
+
+    func saveReadingPage(revision: UUID, page: ExactResourceURL,
+                         stillReading: @escaping () -> Bool, completion: @escaping (ReadingSave) -> Void) {
+        guard readingRevision == revision, let run = readingRun, !run.paused, let id = run.current,
+              presentedTabID == id, tab(withID: id)?.exactResourceURL == page,
+              let intent = resourceSaveIntent(for: id), stillReading() else { completion(.rejected); return }
+        let epoch = exactLocationRevision(for: id)
+        saveResource(intent) { [weak self] result in
+            guard case .success(let owner) = result else { completion(.rejected); return }
+            guard let self, self.resourceReference(for: page) == owner,
+                  self.exactLocationRevision(for: id) == epoch, self.tab(withID: id)?.exactResourceURL == page,
+                  stillReading(), self.stepReading(1, revision: revision) else { completion(.saved); return }
+            completion(.advanced)
+        }
+    }
+
+    // Clipboard intake deliberately never adopts or navigates existing tabs.
+    // Preserve spelling. A navigation collision can be kept explicitly.
+    struct Intake: Equatable {
+        let root: TabID
+        let page: ExactResourceURL
+        let epoch: UUID?
+        let keepVariants: Bool
+        var urls = [ExactResourceURL]()
+        var repeated = 0
+        var similar = 0
+        var checked = 0
+        var invalid = 0
+    }
+
+    func previewIntake(_ text: String, root: TabID, keepVariants: Bool) -> Intake? {
+        guard let parent = tab(withID: root), parent.groupRootID == nil, !parent.isHome,
+              pendingTabCloses.isEmpty, !recoveryRequired, !dataRestartRequired else { return nil }
+        var plan = Intake(root: root, page: parent.exactResourceURL, epoch: exactLocationRevision(for: root),
+                          keepVariants: keepVariants)
+        var exact = Set<ExactResourceURL>(), keys = Set<NavigationKey>()
+        for raw in text.split(whereSeparator: { $0.isNewline }) {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            guard line.utf8.count <= 8192, !line.contains(where: { $0.isWhitespace }),
+                  let parts = URLComponents(string: line), let scheme = parts.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https", parts.host?.isEmpty == false,
+                  parts.user == nil, parts.password == nil, parts.url != nil else { plan.invalid += 1; continue }
+            let url = ExactResourceURL(line), key = NavigationKey(line)
+            if checkedPosition(key.value) != nil { plan.checked += 1; continue }
+            if urlIndex.byExact[url] != nil || !exact.insert(url).inserted { plan.repeated += 1; continue }
+            if !keepVariants && !URLNormalizer.isDedupExempt(line) &&
+                (urlIndex.byKey[key] != nil || keys.contains(key)) { plan.similar += 1; continue }
+            keys.insert(key)
+            plan.urls.append(url)
+        }
+        return plan
+    }
+
+    func acceptIntake(_ plan: Intake, text: String) -> [TabID]? {
+        guard !plan.urls.isEmpty, let fresh = previewIntake(text, root: plan.root, keepVariants: plan.keepVariants),
+              plan == fresh else { return nil }
+        let start = Date()
+        let added = plan.urls.enumerated().map { i, address -> BrowserTab in
+            let tab = BrowserTab(urlString: address.rawValue, title: address.rawValue,
+                                 createdAt: start.addingTimeInterval(-Double(i) / 1_000_000),
+                                 groupRootID: plan.root)
+            return projectMetadata(tab, for: address)
+        }
+        let ids = added.map(\.id)
+        newChildIDs.formUnion(ids)
+        replaceTabs(added + tabs, urlDelta: URLDelta(removed: [], added: added))
+        return ids
+    }
+}
+
+import Foundation
+enum LocalSearch {
+    // Direct lookup for ASCII and Vietnamese letters. Other scripts + decomposed input
+    // still get Foundation's locale and diacritic handling.
+    private static let viet: [UInt8] = {
+        var bytes = [UInt8](repeating: 0, count: 0x1efa)
+        for i in 1..<128 { bytes[i] = UInt8((65...90).contains(i) ? i + 32 : i) }
+        for group in ["aàáảãạăằắẳẵặâầấẩẫậ", "eèéẻẽẹêềếểễệ", "iìíỉĩị", "oòóỏõọôồốổỗộơờớởỡợ",
+                      "uùúủũụưừứửữự", "yỳýỷỹỵ", "dđ"] {
+            for scalar in (group + group.uppercased()).unicodeScalars { bytes[Int(scalar.value)] = group.utf8.first! }
+        }
+        return bytes
+    }()
+    static func fold(_ text: String) -> String {
+        let table = viet
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(text.utf8.count)
+        for scalar in text.unicodeScalars {
+            let i = Int(scalar.value)
+            if i >= table.count || table[i] == 0 {
+                return text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "vi_VN"))
+                    .replacingOccurrences(of: "đ", with: "d")
+            }
+            bytes.append(table[i])
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+}
+
+// One flat buffer and one end offset per tab. Use the prefix table of the query
+// to bound work even on repeated URL fragments. Never match across two tabs.
+struct TabSearchIndex {
+    private var text = [UInt8]()
+    private var ends = [Int]()
+
+    init(tabs: [BrowserTab], names: [UUID: String]) {
+        ends.reserveCapacity(tabs.count)
+        text.reserveCapacity(tabs.count * 64)
+        for tab in tabs {
+            var row = tab.title + "\n" + tab.urlString
+            if let note = tab.note { row += "\n" + note }
+            if let group = tab.groupTag { row += "\n" + group }
+            for id in tab.tagIDs ?? [] {
+                if let name = names[id] { row += "\n" + name }
+            }
+            text.append(contentsOf: LocalSearch.fold(row).utf8)
+            ends.append(text.count)
+        }
+    }
+
+    func results(_ query: String, tabs: [BrowserTab], order: [Int]) -> [BrowserTab] {
+        let term = Array(query.utf8)
+        guard !term.isEmpty else { return [] }
+        var prefix = [Int](repeating: 0, count: term.count)
+        var matched = 0
+        for i in term.indices.dropFirst() {
+            while matched > 0 && term[i] != term[matched] { matched = prefix[matched - 1] }
+            if term[i] == term[matched] { matched += 1 }
+            prefix[i] = matched
+        }
+        var result = [BrowserTab]()
+        for row in order {
+            let start = row == 0 ? 0 : ends[row - 1]
+            matched = 0
+            for i in start..<ends[row] {
+                while matched > 0 && text[i] != term[matched] { matched = prefix[matched - 1] }
+                if text[i] == term[matched] { matched += 1 }
+                if matched == term.count { result.append(tabs[row]); break }
+            }
+        }
+        return result
     }
 }

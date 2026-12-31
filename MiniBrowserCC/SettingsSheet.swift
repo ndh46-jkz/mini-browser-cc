@@ -14,6 +14,7 @@ struct SettingsSheet: View {
     @State private var importPreview: ImportPreview?
     @State private var statusMsg = ""
     @State private var showChecked = false
+    @State private var checkedQuery = ""
     @State private var showOrganizer = false
     @State private var editingChecked: CheckedEntry?
     @State private var checkedNote = ""
@@ -387,6 +388,8 @@ struct SettingsSheet: View {
             contentStatusHeader
             if showChecked {
                 if store.checkedEntries.isEmpty { Text("Chưa có mục đã kiểm tra.").foregroundColor(.secondary) }
+                TextField("Tìm URL hoặc ghi chú", text: $checkedQuery)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
                 ForEach(sortedChecked) { entry in
                     VStack(alignment: .leading, spacing: 3) {
                         Text(entry.displayURL).lineLimit(2)
@@ -411,7 +414,10 @@ struct SettingsSheet: View {
     }
 
     private var sortedChecked: [CheckedEntry] {
-        store.checkedEntries.sorted {
+        let query = BrowserStore.Shelf.fold(checkedQuery.trimmingCharacters(in: .whitespacesAndNewlines))
+        return store.checkedEntries.filter {
+            query.isEmpty || BrowserStore.Shelf.fold($0.displayURL + "\n" + $0.note).contains(query)
+        }.sorted {
             ($0.checkedAt ?? .distantPast) > ($1.checkedAt ?? .distantPast)
         }
     }

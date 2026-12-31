@@ -433,6 +433,11 @@ struct ContentView: View {
                 }
 
                 PageProgressBar(progress: webController.progress, tabID: store.presentedTabID, isHome: activeTabIsHome)
+                if let run = store.readingRun, !run.paused, !activeTabIsHome, !isURLEditing,
+                   run.current == store.presentedTabID {
+                    ReadingBar(store: store, run: run, revision: store.readingRevision,
+                               context: toolbarContext, mayAdvance: canAdvanceReading, notice: showQuickNotice)
+                }
                 bottomBar
             }
 
@@ -546,7 +551,9 @@ struct ContentView: View {
                 webController.detach()
             }
         }
-        .tabCloseDialog($closeConfirmation, store: store)
+        .tabCloseDialog($closeConfirmation, store: store, onStale: {
+            showQuickNotice("Nhánh đã thay đổi. Chưa đóng tab nào.")
+        })
         .onChange(of: store.autoPiPOnFullscreen) { _ in
             webPool.syncMediaPreferences(for: store)
         }
@@ -965,6 +972,13 @@ struct ContentView: View {
         }
     }
 
+    private func canAdvanceReading() -> Bool {
+        !toolbarSheet.isActive && !personalTools.isPresented && !isURLEditing &&
+        !showBasecore && !showMediaSheet && authPopupWebView == nil && backHistory == nil &&
+        noteEditorIntent == nil && groupPickerIntent == nil && closeConfirmation == nil &&
+        !showURLStatusSheet && shareFileURL == nil && checkedPromptForDialog == nil
+    }
+
     private func toolbarContext() -> ToolbarContext {
         let tabID = store.presentedTabID
         let isHome = activeTabIsHome
@@ -1159,7 +1173,7 @@ struct ContentView: View {
                     Circle()
                         .fill(urlStatusDotColor)
                         .frame(width: 7, height: 7)
-                        .frame(width: 18, height: 28)
+                        .frame(width: 34, height: 36)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

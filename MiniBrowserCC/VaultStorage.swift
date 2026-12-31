@@ -473,3 +473,53 @@ extension VaultStorage {
         }
     }
 }
+
+// Store only reversible edit decisions. Never persist permission to replace a source.
+struct CutDraft: Codable, Equatable {
+    struct Segment: Codable, Equatable {
+        let start: Double
+        let end: Double
+    }
+    let mediaID: UUID
+    let checksum: Data
+    let duration: Double
+    let segments: [Segment]
+    let removing: Bool
+    let split: Bool
+
+    init?(item: VaultMedia, ranges: [ClipInterval], removing: Bool, split: Bool) {
+        guard let duration = item.duration, !ranges.isEmpty else { return nil }
+        mediaID = item.id
+        checksum = item.checksum
+        self.duration = duration
+        segments = ranges.map { Segment(start: $0.start, end: $0.end) }
+        self.removing = removing
+        self.split = split
+        guard restore(for: item) != nil else { return nil }
+    }
+
+    func restore(for item: VaultMedia) -> [ClipInterval]? {
+        guard item.id == mediaID, item.checksum == checksum, item.duration == duration,
+              duration.isFinite, duration > 0, !segments.isEmpty else { return nil }
+        let ranges = segments.map { ClipInterval(start: $0.start, end: $0.end) }
+        // An unfinished remove operation may currently leave no output. Only validate
+        // geometry here. The real timeline still has to validate the output on Save.
+        guard (try? ClipInterval.timeline(ranges, duration: duration, removing: false)) != nil else { return nil }
+        return ranges
+    }
+}
+
+extension ClipInterval {
+    static func seam(near selected: ClipInterval, kept: [ClipInterval], removing: Bool) -> (Self, Self)? {
+        guard kept.count > 1 else { return nil }
+        if !removing, let index = kept.firstIndex(where: { $0.id == selected.id }) {
+            let left = min(index, kept.count - 2)
+            return (kept[left], kept[left + 1])
+        }
+        // In remove mode the cut lies between the surviving clips.
+        if let right = kept.firstIndex(where: { $0.start >= selected.end }), right > 0 {
+            return (kept[right - 1], kept[right])
+        }
+        return nil
+    }
+}

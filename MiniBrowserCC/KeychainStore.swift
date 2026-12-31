@@ -24,7 +24,7 @@ enum AIProvider: String, CaseIterable, Identifiable {
 
 final class KeychainStore {
     static let shared = KeychainStore()
-    private let service = "local.minibrowser.cc.ai"
+    private let service = "local.minibrowser.cc.lab777.ai"
     private init() {}
 
     static func updateOrAdd(update: () -> OSStatus, add: () -> OSStatus) -> OSStatus {

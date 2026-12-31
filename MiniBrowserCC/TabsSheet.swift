@@ -86,12 +86,15 @@ struct TabsSheet: View {
     @State private var filterSection: TabFilterSection
     @State private var selectedChip: String
     private enum Editor: Identifiable {
-        case group(MetadataIntent), note(MetadataIntent), filter
+        case group(MetadataIntent), note(MetadataIntent), filter, reading, intake(TabID), cleanup
         var id: Int {
             switch self {
             case .group: return 0
             case .note: return 1
             case .filter: return 2
+            case .reading: return 3
+            case .intake: return 4
+            case .cleanup: return 5
             }
         }
     }
@@ -103,6 +106,7 @@ struct TabsSheet: View {
     }
 
     @State private var editor: Editor?
+    @State private var readingStarted = false
     @State private var closeConfirmation: TabCloseConfirmation?
     @State private var dismissAfterClose = false
     @State private var dissolveTarget: DissolveTarget?
@@ -179,7 +183,7 @@ struct TabsSheet: View {
         }
         if !searchText.isEmpty { searchText = "" }
         let clusters = snapshot.clusters(filter: filterSection, chip: chip, activeRootID: nil)
-        if !clusters.contains(where: { $0.id == root }) {
+        if !clusters.contains(where: { $0.id == id || $0.children.contains(where: { $0.id == id }) }) {
             filterSection = .all
             selectedChip = ""
         }
@@ -272,9 +276,9 @@ struct TabsSheet: View {
                     if dupCount > 0 {
                         Button {
                             store.commitPendingTabCloses()
-                            _ = store.removeDuplicateTabs(liveTabIDs: webPool.liveTabIDs, activePiPTabID: webPool.activePiPTabID)
+                            editor = .cleanup
                         } label: {
-                            Label("Dọn tab trùng (giữ trang có ghi chú hoặc nhóm thẻ riêng)", systemImage: "sparkles")
+                            Label("Soát tab trùng trước khi gộp", systemImage: "sparkles")
                                 .foregroundColor(.orange)
                                 .font(.subheadline.weight(.semibold))
                         }
@@ -285,7 +289,8 @@ struct TabsSheet: View {
                     }
 
                     if !searchText.isEmpty {
-                        Section("Kết quả tìm kiếm (\(matched.count))") {
+                        Section("Tìm trong mọi tab (\(matched.count))") {
+                            if matched.isEmpty { Text("Không tìm thấy. Thử tên trang, ghi chú hoặc thẻ.").foregroundStyle(.secondary) }
                             ForEach(matched) { tab in
                                 tabRow(tab, in: snapshot, isChild: tab.groupRootID != nil, childCount: snapshot.childCount(for: tab.id), isExpanded: false, canExpand: false)
                             }
@@ -329,13 +334,16 @@ struct TabsSheet: View {
                     copyTask?.cancel()
                     clearOrganizerUndo()
                 }
-                .searchable(text: $searchText, prompt: "Tìm tab…")
+                .searchable(text: $searchText, prompt: "Tên, URL, ghi chú hoặc thẻ")
                 .onSubmit(of: .search) {
                     if !searchText.isEmpty { Diagnostics.shared.usage(.tabsSearch, surface: .tabsSheet) }
                 }
                 .onChange(of: searchText) { input in
                     Diagnostics.shared.count(.tabsSearchAction)
                     Diagnostics.shared.configure([.searchActive: input.isEmpty ? 0 : 1])
+                }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    readingControls(snapshot)
                 }
                 .overlay(alignment: .bottom) {
                     if let undo = organizerUndo {
@@ -360,7 +368,9 @@ struct TabsSheet: View {
                                      showCopy: copyNotice)
                     }
                 }
-                .tabCloseDialog($closeConfirmation, store: store) { choice in
+                .tabCloseDialog($closeConfirmation, store: store, onStale: {
+                    organizerError = "Nhánh đã thay đổi. Hãy kiểm tra lại trước khi đóng."
+                }) { choice in
                     if dismissAfterClose && choice != .promote { finishPresentation() }
                 }
                 .confirmationDialog(
@@ -379,7 +389,7 @@ struct TabsSheet: View {
                 } message: { target in
                     Text("Rã nhóm “\(target.title)” và giữ nguyên tab chính cùng \(target.childCount) tab phụ? Nhãn và ghi chú vẫn được giữ nguyên.")
                 }
-                .alert("Không thể rã nhóm", isPresented: Binding(
+                .alert("Chưa thể thực hiện", isPresented: Binding(
                     get: { organizerError != nil },
                     set: { if !$0 { organizerError = nil } }
                 )) {
@@ -413,12 +423,24 @@ struct TabsSheet: View {
                     }
                 }
                 .modifier(ShelfShortcutPresenter(action: shelfAction, store: store))
-                .sheet(item: $editor) { editor in
+                .sheet(item: $editor, onDismiss: {
+                    if readingStarted {
+                        readingStarted = false
+                        if let tab = store.presentedTab { onSelect(tab) }
+                        finishPresentation()
+                    }
+                }) { editor in
                     switch editor {
                     case let .group(intent):
                         GroupPickerSheet(store: store, intent: intent)
                     case let .note(intent):
                         TabNoteSheet(store: store, intent: intent)
+                    case .cleanup:
+                        CleanupReview(store: store, pool: webPool)
+                    case .reading:
+                        readingSetup(snapshot, chip: chip, matched: matched)
+                    case .intake(let root):
+                        LinkIntakeView(store: store, root: root, started: startReading)
                     case .filter:
                         TabFilterOptionsSheet(title: filterSection == .group ? "Nhóm thẻ" : "Tên miền",
                                               options: options, names: filterNames(in: snapshot), selected: chip) {
@@ -428,6 +450,52 @@ struct TabsSheet: View {
                 }
             }
         }
+    }
+
+    private func startReading() {
+        readingStarted = true
+        editor = nil
+    }
+
+    private func readingSetup(_ snapshot: TabListSnapshot, chip: String, matched: [BrowserTab]) -> some View {
+        let resultIDs = searchText.isEmpty
+            ? snapshot.clusters(filter: filterSection, chip: chip, activeRootID: nil).flatMap { [$0.id] + $0.children.map(\.id) }
+            : matched.map(\.id)
+        let root = store.tabListActiveRootID(in: snapshot)
+        let children = snapshot.clusters.first { $0.id == root }?.children.map(\.id) ?? []
+        let label = !searchText.isEmpty ? "Kết quả tìm kiếm" : filterSection == .all ? "Tất cả tab" : "Danh sách đã lọc"
+        return ReadingSetup(store: store, results: resultIDs, resultLabel: label, branch: children, started: startReading)
+    }
+
+    private func readingControls(_ snapshot: TabListSnapshot) -> some View {
+        HStack(spacing: 8) {
+            Button { editor = .reading } label: {
+                Label("Lượt duyệt", systemImage: "rectangle.stack")
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            if let run = store.readingRun {
+                Button {
+                    if store.resumeReading(), let tab = store.presentedTab {
+                        onSelect(tab)
+                        finishPresentation()
+                    } else { organizerError = "Không còn tab trong lượt. Hãy kết thúc hoặc tạo lượt khác." }
+                } label: {
+                    Label("\(run.index + 1)/\(run.ids.count)", systemImage: "play.fill")
+                        .monospacedDigit().frame(minHeight: 44)
+                }
+                .accessibilityLabel("Tiếp tục lượt duyệt, mục \(run.index + 1) trên \(run.ids.count)")
+            }
+            if let root = store.tabListActiveRootID(in: snapshot), store.tab(withID: root)?.isHome == false,
+               store.transientSession?.isPresented != true {
+                Button { editor = .intake(root) } label: {
+                    Label("Gom link", systemImage: "link.badge.plus")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+            }
+        }
+        .font(.subheadline.weight(.semibold))
+        .lineLimit(1).minimumScaleFactor(0.75)
+        .padding(.horizontal, 8).background(.bar)
     }
 
     private func filterHeaderSection(_ snapshot: TabListSnapshot, chip: String, chipOptions: [String]) -> some View {
@@ -744,7 +812,7 @@ private struct TabListRow: View, Equatable {
 
 extension View {
     func tabCloseDialog(_ request: Binding<TabCloseConfirmation?>, store: BrowserStore,
-                        onClosed: @escaping (TabBranchClose) -> Void = { _ in }) -> some View {
+                        onStale: @escaping () -> Void = {}, onClosed: @escaping (TabBranchClose) -> Void = { _ in }) -> some View {
         confirmationDialog(
             "Đóng tab chính này?",
             isPresented: Binding(
@@ -755,7 +823,7 @@ extension View {
             presenting: request.wrappedValue
         ) { confirmation in
             let complete: (TabBranchClose) -> Void = { choice in
-                if store.confirmTabClose(confirmation, choice: choice) { onClosed(choice) }
+                if store.confirmTabClose(confirmation, choice: choice) { onClosed(choice) } else { onStale() }
             }
             Button("Cả nhánh (\(confirmation.childIDs.count + 1))", role: .destructive) {
                 Diagnostics.shared.usage(.tabsBranchClose, surface: .tabsSheet)
