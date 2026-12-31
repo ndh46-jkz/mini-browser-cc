@@ -6,7 +6,13 @@ import UniformTypeIdentifiers
 import CryptoKit
 
 enum MediaIssue: String, Error {
-    case source = "Cần liên kết HTTPS trực tiếp được phép tải. Không hỗ trợ HLS, DRM hoặc chuyển hướng. Hãy lấy liên kết mới."
+    case source = "Nguồn bị chặn hoặc không phải HTTPS hợp lệ. Hãy dò lại."
+    case container = "Tệp không phải video MP4/MOV. Kiểm tra liên kết và đăng nhập."
+    case verification = "Không xác minh được video hoặc âm thanh. Kiểm tra nguồn và DRM."
+    case network = "Kết nối bị gián đoạn. Kiểm tra mạng và thử lại."
+    case expired = "HTTP 401/403/410. Đăng nhập hoặc dò lại liên kết đã hết hạn."
+    case http = "Máy chủ từ chối hoặc trả về một phần tệp. Dò lại nguồn."
+    case playlist = "Cần playlist VOD fMP4 đơn, không mã hóa, cùng nguồn."
     case incomplete = "Tệp không đầy đủ hoặc không đọc được. Kiểm tra nguồn và dung lượng trống."
     case passthrough = "Không thể cắt mà không nén lại. Đã giữ bản gốc. Hãy đổi mốc hoặc bật Nén lại."
     case edit = "Không xác minh được hình, tiếng hoặc thời lượng. Bản trong Kho vẫn được giữ."
@@ -15,13 +21,23 @@ enum MediaIssue: String, Error {
     case heat = "Máy quá nóng. Thử lại sau khi máy nguội."
 }
 
-private final class DirectDownload: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class DirectDownload: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     let progress: (String, Double) -> Void
-    init(progress: @escaping (String, Double) -> Void) { self.progress = progress }
+    let access: MediaAccess
+    init(access: MediaAccess = MediaAccess(), progress: @escaping (String, Double) -> Void) {
+        self.access = access
+        self.progress = progress
+    }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
+        guard let target = request.url, task.countOfBytesReceived < 1_000_000 else { completionHandler(nil); return }
+        var next = access.request(target)
+        if let from = response.url, !MediaAccess.sameOrigin(from, target) {
+            next?.setValue(nil, forHTTPHeaderField: "Cookie")
+            next?.setValue(nil, forHTTPHeaderField: "Referer")
+        }
+        completionHandler(next)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
@@ -30,15 +46,39 @@ private final class DirectDownload: NSObject, URLSessionTaskDelegate, @unchecked
                           ? .performDefaultHandling : .cancelAuthenticationChallenge, nil)
     }
 
-    func fetch(_ url: URL, to file: URL) async throws {
+    @discardableResult
+    func fetch(_ url: URL, to file: URL, allowPlaylist: Bool = false) async throws -> URL {
+        if allowPlaylist && url.pathExtension.lowercased() == "m3u8" {
+            let part = file.appendingPathExtension("part")
+            defer { try? FileManager.default.removeItem(at: part) }
+            let base = try await fetch(url, to: part)
+            guard try VaultEngine.size(part) <= 1_048_576,
+                  let list = MediaAccess.fragments(try String(contentsOf: part, encoding: .utf8), base: base)
+            else { throw MediaIssue.playlist }
+            let output = try DataBackup.exclusiveFile(file)
+            defer { try? output.close() }
+            for (i, segment) in list.enumerated() {
+                try Task.checkCancellation()
+                try FileManager.default.removeItem(at: part)
+                try await fetch(segment, to: part)
+                let input = try DataBackup.regularFile(part)
+                defer { try? input.close() }
+                while let chunk = try input.read(upToCount: 262144), !chunk.isEmpty {
+                    try Task.checkCancellation()
+                    try output.write(contentsOf: chunk)
+                }
+                progress("Đang tải HLS", Double(i + 1) / Double(list.count))
+            }
+            try output.synchronize()
+            return base
+        }
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
         config.urlCache = nil
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: url)
-        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        guard let request = access.request(url) else { throw MediaIssue.source }
         let monitor = Task {
             while !Task.isCancelled {
                 for task in await session.allTasks {
@@ -50,15 +90,18 @@ private final class DirectDownload: NSObject, URLSessionTaskDelegate, @unchecked
             }
         }
         defer { monitor.cancel() }
-        let (temp, response) = try await session.download(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-              http.value(forHTTPHeaderField: "Content-Range") == nil,
-              http.mimeType?.contains("mpegurl") != true else { throw MediaIssue.source }
+        let temp: URL, response: URLResponse
+        do { (temp, response) = try await session.download(for: request) }
+        catch { try Task.checkCancellation(); throw MediaIssue.network }
+        guard let http = response as? HTTPURLResponse else { throw MediaIssue.http }
+        if [401,403,410].contains(http.statusCode) { throw MediaIssue.expired }
+        guard http.statusCode == 200, http.value(forHTTPHeaderField: "Content-Range") == nil else { throw MediaIssue.http }
         let count = try VaultEngine.size(temp)
         guard count > 0, http.expectedContentLength < 0 || count == http.expectedContentLength else {
             throw MediaIssue.incomplete
         }
         try FileManager.default.moveItem(at: temp, to: file)
+        return response.url ?? url
     }
 }
 
@@ -81,9 +124,9 @@ struct VaultEngine {
         folder.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
     }
 
-    func download(_ raw: String, video: Bool, original: Bool, patterns: [String]) async throws -> Output {
+    func download(_ raw: String, video: Bool, original: Bool, patterns: [String], context: MediaAccess? = nil) async throws -> Output {
         guard let parts = MediaDiscovery.httpURL(raw), parts.scheme?.lowercased() == "https", let url = parts.url,
-              url.pathExtension.lowercased() != "m3u8",
+              url.pathExtension.lowercased() != "m3u8" || (video && context != nil),
               !patterns.contains(where: { !$0.isEmpty && raw.localizedCaseInsensitiveContains($0) }) else {
             throw MediaIssue.source
         }
@@ -91,27 +134,46 @@ struct VaultEngine {
         let timing = Diagnostics.shared.begin(in: operation)
         do {
             defer { Diagnostics.shared.end(.mediaDownload, timing) }
-            try await DirectDownload(progress: progress).fetch(url, to: file)
+            var access = context ?? MediaAccess()
+            access.patterns = patterns
+            try await DirectDownload(access: access, progress: progress).fetch(url, to: file, allowPlaylist: video)
         }
         try Task.checkCancellation()
         let locator = ExactResourceURL(raw)
         if !video { return try image(file, locator: locator) }
         progress("Xác minh video đã tải", 0)
-        let asset = try Self.video(file)
+        let asset: AVURLAsset
+        do { asset = try Self.video(file) }
+        catch MediaIssue.container { throw MediaIssue.container }
+        catch { try Task.checkCancellation(); throw MediaIssue.verification }
         let bytes = try Self.size(file)
         let duration = asset.duration.seconds
-        let mbPerMinute = Double(bytes) * 60 / duration / 1e6
-        if !original && mbPerMinute > Self.budget(duration) * 60 / duration / 1e6 && ProcessInfo.processInfo.thermalState.rawValue < 2 {
+        var source = try record(file, format: .mp4, input: bytes, locator: locator, duration: duration)
+        source.0.compression = .interrupted
+        // Reuse the atomic receipt protocol. During encode only the verified
+        // original is eligible for explicit recovery, never the writer's file.
+        try PendingMedia(row: row, outputs: [source], replacing: nil, skipped: []).persist(in: folder)
+        if original { source.0.compression = .requested }
+        else if Double(bytes) <= Self.budget(duration) { source.0.compression = .light }
+        else if ProcessInfo.processInfo.thermalState.rawValue >= 2 { source.0.compression = .hot }
+        else {
             do {
                 let output = try await encode(asset, high: false, passthrough: false)
                 if try Self.size(output) < bytes {
-                    return try record(output, format: .mp4, input: bytes, locator: locator,
-                                      duration: Self.localAsset(output).duration.seconds)
+                    var result = try record(output, format: .mp4, input: bytes, locator: locator,
+                                            duration: Self.localAsset(output).duration.seconds)
+                    result.0.compression = .compressed
+                    try PendingMedia(row: row, outputs: [result], replacing: nil, skipped: []).persist(in: folder)
+                    return result
                 }
-            } catch { try Task.checkCancellation() }
+                source.0.compression = .larger
+            } catch {
+                try Task.checkCancellation()
+                source.0.compression = (error as? MediaIssue) == .heat ? .hot : .failed
+            }
         }
         progress("Giữ bản tải đã xác minh", 1)
-        return try record(file, format: .mp4, input: bytes, locator: locator, duration: duration)
+        return source
     }
 
     func image(_ file: URL, locator: ExactResourceURL? = nil) throws -> Output {
@@ -181,7 +243,7 @@ struct VaultEngine {
         let handle = try DataBackup.regularFile(url)
         defer { try? handle.close() }
         guard let header = try handle.read(upToCount: 12), header.count == 12,
-              header[4..<8] == Data("ftyp".utf8) else { throw MediaIssue.source }
+              header[4..<8] == Data("ftyp".utf8) else { throw MediaIssue.container }
     }
 
     static func video(_ url: URL) throws -> AVURLAsset {
@@ -246,9 +308,9 @@ struct VaultEngine {
     }
 
     // 35 decimal MB is a soft budget. Keep short clips below 7.5 MB/min
-    // and relax to 3.6 MB/min for long material before quality fallback.
+    // and relax to 1.74 MB/min for long material before quality fallback.
     static func budget(_ duration: Double) -> Double {
-        max(duration * 60_000, min(35e6, duration * 125_000))
+        max(duration * 29_000, min(35e6, duration * 125_000))
     }
 
     private func encode(_ asset: AVAsset, high: Bool, passthrough: Bool) async throws -> URL {
@@ -268,7 +330,7 @@ struct VaultEngine {
             let url = path("mp4")
             session.outputURL = url
             session.outputFileType = .mp4
-            if preset == compact {
+            if !high && !passthrough {
                 // 35 MB is a preference. Keep a duration-scaled budget for long clips.
                 session.fileLengthLimit = Int64(Self.budget(duration))
             }

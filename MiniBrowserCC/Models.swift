@@ -1087,6 +1087,14 @@ final class BrowserStore: ObservableObject {
     private var pendingVault: PendingVault?
     private(set) var missingVaultFiles = Set<UUID>()
     private var vaultBusy = false
+    private var producing = Set<ResourceID>()
+
+    func beginProduction(_ owner: ResourceID) -> Bool {
+        guard !vaultBusy, !dataRestartRequired, dataOperation == nil else { return false }
+        return producing.insert(owner).inserted
+    }
+
+    func finishProduction(_ owner: ResourceID) { producing.remove(owner) }
     private let vaultQueue = DispatchQueue(label: "local.minibrowser.cc.vault", qos: .utility)
     private var vaultStorage: VaultStorage { VaultStorage(documents: documents) }
 
@@ -4507,35 +4515,50 @@ final class BrowserStore: ObservableObject {
                 }
                 if (existing.textContent !== css) existing.textContent = css;
             }
-            if (patterns.length) {
-                try {
-                    document.querySelectorAll('video').forEach(function(v) {
-                        var s = ((v.currentSrc || v.src || '') + '').toLowerCase();
-                        var match = s && patterns.some(function(p) { return p && s.indexOf(p) !== -1; });
-                        if (!match) {
-                            var srcs = v.querySelectorAll('source');
-                            for (var i = 0; i < srcs.length; i++) {
-                                var cs = ((srcs[i].src || '') + '').toLowerCase();
-                                if (cs && patterns.some(function(p) { return p && cs.indexOf(p) !== -1; })) {
-                                    match = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (match) {
-                            try { v.pause(); } catch (_) {}
-                            v.style.setProperty('display', 'none', 'important');
-                            var p = v.parentElement;
-                            if (p && p.children && p.children.length <= 2 && p.tagName !== 'BODY' && p.tagName !== 'MAIN') {
-                                var rect = p.getBoundingClientRect ? p.getBoundingClientRect() : { height: 0 };
-                                if (rect.height > 0 && rect.height <= 260) {
-                                    p.style.setProperty('display', 'none', 'important');
-                                }
-                            }
-                        }
-                    });
-                } catch (_) {}
+            // One observer per document, replaced synchronously on rule edits.
+            // Keep page styles intact, including changes made while hidden.
+            window.__miniMediaStop?.();
+            if (!patterns.length) return;
+            const mark = 'data-minicc-blocked-video';
+            const rule = document.createElement('style');
+            rule.textContent = 'video[' + mark + '] {display:none!important}';
+            function install() {
+                if (!rule.isConnected && document.documentElement)
+                    (document.head || document.documentElement).appendChild(rule);
             }
+            const blocked = url => patterns.some(p => p && url.toLowerCase().includes(p.toLowerCase()));
+            function check(v) {
+                if (!v || v.localName !== 'video') return;
+                const src = v.getAttribute('src') ? v.src : v.currentSrc;
+                const hide = src ? blocked(src) : Array.from(v.querySelectorAll('source')).some(s => blocked(s.src));
+                v.toggleAttribute(mark, hide);
+                if (hide && !v.paused) { try { v.pause(); } catch (_) {} }
+            }
+            function visit(n) {
+                if (n.nodeType !== 1) return;
+                check(n.localName === 'source' ? n.parentElement : n);
+                if (n.childElementCount) n.querySelectorAll('video').forEach(check);
+            }
+            const events = ['loadstart','loadedmetadata','playing','emptied'];
+            const handle = e => check(e.target);
+            const observer = new MutationObserver(records => {
+                install();
+                for (const r of records) {
+                    check(r.target.localName === 'source' ? r.target.parentElement : r.target);
+                    r.addedNodes.forEach(visit);
+                }
+            });
+            install();
+            document.querySelectorAll('video').forEach(check);
+            observer.observe(document, {subtree:true, childList:true, attributes:true, attributeFilter:['src']});
+            events.forEach(e => document.addEventListener(e, handle, true));
+            window.__miniMediaStop = () => {
+                observer.disconnect();
+                events.forEach(e => document.removeEventListener(e, handle, true));
+                rule.remove();
+                document.querySelectorAll('video[' + mark + ']').forEach(v => v.removeAttribute(mark));
+                delete window.__miniMediaStop;
+            };
         })();
         """
     }
@@ -6275,6 +6298,12 @@ extension BrowserStore {
         guard let record = resources[row.url], record.id == row.id, record.metadata == row.metadata else {
             throw VaultError.stale
         }
+        if producing.contains(row.id) {
+            switch action {
+            case .erase, .merge: throw VaultError.busy
+            default: break
+            }
+        }
         var next = CatalogEdit(resources: resources, grids: vaultSnapshotCache, media: media)
         next.affectedURLs.insert(row.url)
         var removed = Set<UUID>()
@@ -6495,6 +6524,24 @@ struct PendingMedia: Codable {
 }
 
 extension BrowserStore {
+    // Only acknowledge an exact durable catalog match AND independently
+    // verified installed bytes. Never infer ownership from URL or filename.
+    func acknowledgeInstalled(_ receipt: PendingMedia, completion: @escaping (Bool) -> Void) {
+        @Sendable func matches() -> Bool {
+            !receipt.items.isEmpty && receipt.items.allSatisfy { self.containsMedia($0) } &&
+            (receipt.replacing.map { id in !self.media.contains { $0.id == id } } ?? true)
+        }
+        guard !vaultBusy, !savesSuspended, !dataRestartRequired, matches() else { completion(false); return }
+        let storage = vaultStorage
+        vaultQueue.async {
+            let result = Result { for item in receipt.items { try storage.copyMedia(item) } }
+            DispatchQueue.main.async {
+                if case .success = result, !self.vaultBusy, matches() { completion(true) }
+                else { completion(false) }
+            }
+        }
+    }
+
     func commitPending(_ receipt: PendingMedia, folder: URL, confirmedDraftOwner: ResourceID? = nil,
                        cancellation: DataOperationCancellation?, completion: @escaping (Result<Void, VaultError>) -> Void) {
         do {

@@ -82,11 +82,13 @@ function inspect(match, job) {
             const capture = value.kind !== 'other' && !blocked && !live && evidence !== 'audio';
             const short = duration > 0 && duration < 20;
             const small = width > 0 && Math.max(width, height) < 400;
-            const score = trust * 10 + Math.min(25, Math.log2(1 + width * height)) +
+            const playing = evidence === 'currentSrc' && node?.paused === false && !node.ended &&
+                !node.seeking && node.readyState >= 2 && !blocked;
+            const score = (playing ? 95 : 0) + trust * 10 + Math.min(25, Math.log2(1 + width * height)) +
                 Math.min(25, 5 * Math.log2(1 + duration)) + (value.kind === 'HLS' ? 8 : 0) -
                 (short ? 65 : 0) - (small ? 55 : 0);
             const strong = evidence === 'direct' || (trust >= 10 && !short && !small);
-            const candidate = { ...value, evidence, capture, strong, score, duration, width, height,
+            const candidate = { ...value, evidence, capture, playing, strong, score, duration, width, height,
                 node, sourceNode, doc, path, chain };
             if (match) {
                 if (value.url === match.url && value.kind === match.kind && capture &&
@@ -181,7 +183,7 @@ function inspect(match, job) {
         }
         // A completed request observed in this exact document can outlive
         // the page's timing buffer. The snapshot retains only the selected URL.
-        if (match && (match.evidence === 'network' || match.evidence === 'timing') && !excluded.has(match.url))
+        if (mode === 'confirm' && match && (match.evidence === 'network' || match.evidence === 'timing') && !excluded.has(match.url))
             add(match.url, match.evidence, 5, undefined, match.kind === 'HLS' ? 'application/x-mpegurl' : 'video/mp4');
 
         // Serialized outerHTML can allocate the entire DOM. Inspect bounded HTML
@@ -225,12 +227,81 @@ function inspect(match, job) {
     return [...found.values()].sort((a, b) => b.score - a.score).slice(0, maxRows);
 }
 
-if (mode === 'confirm') {
-    const snapshot = root.mediaDiscoveryJob;
+// Native polls only while this explicit hidden request owns a mounted
+// WebView. Separate play and PiP calls retain WebKit's evaluation gesture.
+if (mode === 'quick') {
+    const clock = performance.now();
+    const old = root.miniQuick;
+    let q = old?.token === token ? old : (root.miniQuick = { token, began: clock });
+    if (q.sent) return 'sent';
+    if (!q.started) {
+        const choices = inspect().filter(c => c.evidence === 'currentSrc' && c.node?.isConnected &&
+            !c.node.mediaKeys && !c.node.srcObject && !c.node.ended && !c.node.hasAttribute('data-minicc-blocked-video'));
+        const best = choices[0];
+        // A blob player has no transferable URL but PiP can use its live element.
+        const blob = Array.from(document.getElementsByTagName('video')).slice(0, 16).find(v =>
+            v.currentSrc?.startsWith('blob:') && !v.mediaKeys && !v.srcObject && !v.ended && !v.paused);
+        const v = blob || best?.node;
+        if (!v) return 'wait';
+        if (v !== q.v || q.src !== v.currentSrc) {
+            q.v = v; q.src = v.currentSrc; q.stable = clock;
+            return 'settle';
+        }
+        const short = v.duration > 0 && v.duration <= 20;
+        if (clock - q.stable < (short ? 3400 : 900) || !q.src) return 'settle';
+        q.started = clock;
+        q.at = v.currentTime;
+        q.last = clock;
+        q.inline = v.playsInline;
+        v.playsInline = true;
+        if (v.paused) {
+            q.initiated = true;
+            try { v.play().catch(() => { q.denied = true; }); } catch { q.denied = true; }
+        }
+        return 'play';
+    }
+    const v = q.v;
+    if (!v?.isConnected || v.currentSrc !== q.src || v.mediaKeys || v.srcObject ||
+        v.hasAttribute('data-minicc-blocked-video') || v.ended) return 'changed';
+    if (q.denied || (v.paused && clock - q.started > 1500)) return 'denied';
+    if (v.paused || v.seeking) return 'wait';
+    if (v.readyState >= 3 && v.videoWidth && v.currentTime > q.at + 0.18) {
+        if (!v.webkitSupportsPresentationMode?.('picture-in-picture')) return 'denied';
+        q.sent = true;
+        try { v.webkitSetPresentationMode('picture-in-picture'); return 'sent'; }
+        catch { return 'denied'; }
+    }
+    // One seek to the exact position, only if still in a buffered timeline.
+    if (!q.recovered && clock - q.last > 4000 && v.readyState < 3) {
+        for (let i = 0; i < v.seekable.length; i++) {
+            if (v.seekable.start(i) <= v.currentTime && v.currentTime < v.seekable.end(i)) {
+                q.recovered = true;
+                q.at = v.currentTime;
+                v.currentTime = q.at;
+                break;
+            }
+        }
+    }
+    return 'wait';
+}
+if (mode === 'stopQuick') {
+    const q = root.miniQuick;
+    if (q?.token === token) {
+        if (q.v?.currentSrc === q.src && q.started && q.v.webkitPresentationMode !== 'picture-in-picture') {
+            if (q.initiated) q.v.pause();
+            q.v.playsInline = q.inline;
+        }
+        delete root.miniQuick;
+    }
+    return true;
+}
+
+if (mode === 'confirm' || mode === 'download') {
+    const snapshot = mode === 'download' ? root.mediaLinkJob : root.mediaDiscoveryJob;
     if (!snapshot || snapshot.token !== token) return null;
     const entry = snapshot.entries[selection];
     const valid = snapshot.identity.every((value, index) => value === identity[index]);
-    clear(snapshot);
+    if (mode === 'confirm') clear(snapshot);
     if (!valid || !entry || !entry.capture) return null;
     const [candidate] = inspect(entry);
     if (!candidate?.capture) return null;
@@ -248,7 +319,7 @@ const slot = mode === 'capture' ? 'mediaDiscoveryJob' : 'mediaLinkJob';
 clear(root[slot]);
 const snapshot = { slot, token, identity, entries: [], expiry: null, cancelWait: null, observers: new Map() };
 root[slot] = snapshot;
-snapshot.expiry = setTimeout(() => clear(snapshot), mode === 'capture' ? 305_000 : 4_000);
+snapshot.expiry = setTimeout(() => clear(snapshot), mode === 'capture' ? 305_000 : 120_000);
 let entries = inspect(undefined, snapshot);
 let activation = 'off';
 if (mode === 'capture' && typeof activeScan !== 'undefined' && activeScan) {
@@ -291,8 +362,13 @@ stopObserving(snapshot);
 const counts = {};
 for (const { evidence } of entries) counts[evidence] = (counts[evidence] ?? 0) + 1;
 if (mode === 'links') {
-    clear(snapshot);
-    return { href, counts, urls: entries.map(entry => entry.url) };
+    snapshot.cancelWait = null;
+    snapshot.entries = entries.map(({ node, sourceNode, doc, chain, ...entry }) => ({
+        ...entry, node: node ? new WeakRef(node) : null, sourceNode: sourceNode ? new WeakRef(sourceNode) : null,
+        doc: new WeakRef(doc), chain: chain.map(frame => new WeakRef(frame))
+    }));
+    return { href, counts, urls: entries.map(entry => entry.url),
+        scores: entries.map(entry => Math.round(entry.score)), playing: entries.map(entry => +entry.playing) };
 }
 const capturable = entries.filter(entry => entry.capture);
 if (!capturable.length) {

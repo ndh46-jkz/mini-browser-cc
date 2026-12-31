@@ -16,6 +16,96 @@ final class ToolbarVideoAvailability: ObservableObject {
 /// LRU pool giữ tối đa 3 WKWebView sống trong RAM để xem PiP không bị ngắt khi đổi qua lại giữa 2-3 tab.
 final class WebViewPool: ObservableObject {
     static let maxLiveWebViews = 3
+    weak var quickStage: UIView?
+    @Published private(set) var quickTarget: UUID?
+    private var quickGeneration = UUID()
+    private var quickFrame: WKFrameInfo?
+    private var quickTimer: DispatchWorkItem?
+    private var quickCreated = false
+
+    func startQuick(_ raw: String, store: BrowserStore, controller: WebController) {
+        guard let stage = quickStage, stage.window != nil, let reader = store.presentedTabID,
+              MediaDiscovery.httpURL(raw) != nil, !store.interceptCheckedOpen(raw) else { return }
+        cancelQuick()
+        touch(reader)
+        let tab = store.openNewTab(urlString: raw, title: "QuickPiP", activate: false,
+                                   liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID)
+        guard tab.id != reader, tab.id != activePiPTabID else {
+            onPiPDiagnostic?("Nguồn đã mở. Bật PiP trực tiếp trên tab này."); return
+        }
+        quickTarget = tab.id
+        quickCreated = entries[tab.id] == nil
+        let generation = UUID()
+        quickGeneration = generation
+        let view = webView(for: tab, adBlockMode: store.adBlockMode, searchEngine: store.searchEngine,
+                           store: store, controller: controller,
+                           onPageChange: { [weak store] id, url, title in
+                               _ = store?.updateMetadata(tabID: id, url: url, title: title)
+                           }, onOpenInGroup: { _,_,_ in }, onOpenOutside: { _,_ in },
+                           onOpenDuplicate: { _,_ in }, onShareFile: { _ in }, onBlockPopup: { _ in })
+        view.translatesAutoresizingMaskIntoConstraints = true
+        view.frame = stage.bounds
+        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        stage.addSubview(view)
+        let deadline = DispatchWorkItem { [weak self] in
+            guard let self, self.quickGeneration == generation else { return }
+            self.cancelQuick()
+            self.onPiPDiagnostic?("Không bật được PiP. Mở tab nguồn để phát thủ công.")
+        }
+        quickTimer = deadline
+        DispatchQueue.main.asyncAfter(deadline: .now() + 22, execute: deadline)
+        pollQuick(tab.id, generation, store)
+    }
+
+    private func pollQuick(_ id: UUID, _ generation: UUID, _ store: BrowserStore) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self, weak store] in
+            guard let self, self.quickGeneration == generation, let store, let view = self.entries[id] else { return }
+            guard store.presentedTabID != id, view.window != nil, !store.pendingDeletedIDs.contains(id) else {
+                self.cancelQuick(keepView: store.presentedTabID == id); return
+            }
+            guard view.url != nil, !view.isLoading || self.videoFrames[id] != nil else {
+                self.pollQuick(id, generation, store); return
+            }
+            let frame = self.quickFrame ?? self.mediaDiscoveryFrame(for: id, in: view)
+            let epoch = self.navigationEpoch(for: id)
+            MediaDiscovery.read(in: view, mode: "quick", frame: frame, token: generation.uuidString,
+                                blockedPatterns: store.blockedMediaPatterns) { [weak self, weak store] result in
+                guard let self, self.quickGeneration == generation, let store else { return }
+                if self.navigationEpoch(for: id) == epoch, case .success(let response) = result, let code = response as? String {
+                    if code == "play" { self.quickFrame = frame }
+                    if code == "sent" { return } // wait for verified PiPMessageHandler ownership
+                    if code == "changed" || code == "denied" {
+                        self.cancelQuick()
+                        self.onPiPDiagnostic?("Nguồn đổi hoặc iOS từ chối. Hãy mở tab nguồn.")
+                        return
+                    }
+                }
+                self.pollQuick(id, generation, store)
+            }
+        }
+    }
+
+    func cancelQuick(keepView: Bool = false) {
+        guard let id = quickTarget else { return }
+        quickTimer?.cancel()
+        quickTimer = nil
+        let generation = quickGeneration
+        quickGeneration = UUID()
+        quickTarget = nil
+        if let view = entries[id], activePiPTabID != id {
+            MediaDiscovery.read(in: view, mode: "stopQuick", frame: quickFrame, token: generation.uuidString) { _ in }
+            if !keepView && view.superview === quickStage {
+                view.removeFromSuperview()
+                if quickCreated { remove(tabID: id) }
+            }
+        }
+        quickFrame = nil
+    }
+
+    func shedBackground(except reader: UUID?) {
+        cancelQuick(keepView: reader == quickTarget)
+        for id in Array(entries.keys) where id != reader && id != activePiPTabID { remove(tabID: id) }
+    }
 
     private var entries: [UUID: WKWebView] = [:]
     private var bridges: [UUID: BridgeManager] = [:]
@@ -93,7 +183,7 @@ final class WebViewPool: ObservableObject {
             currentURL: current.urlString,
             isHome: current.isHome,
             isPendingDeleted: store.pendingDeletedIDs.contains(tabID),
-            isPresented: store.presentedTabID == current.id,
+            isPresented: store.presentedTabID == current.id || quickTarget == current.id,
             isLoading: wv.isLoading,
             isBlank: isBlank(wv),
             rulesReady: rulesReady,
@@ -232,7 +322,7 @@ final class WebViewPool: ObservableObject {
                     onBlockPopup: onBlockPopup
                 )
             }
-            controller.attachIfNeeded(webView: existing, tabID: tab.id, mode: adBlockMode)
+            if quickTarget != tab.id || store.presentedTabID == tab.id { controller.attachIfNeeded(webView: existing, tabID: tab.id, mode: adBlockMode) }
             updateAdBlock(tabID: tab.id, mode: adBlockMode)
             coordinators[tab.id]?.restoreAfterTermination(existing)
             if pendingInitialLoads[tab.id] != nil || store.hasRestoredPage(for: tab.id, url: tab.urlString) {
@@ -335,7 +425,7 @@ final class WebViewPool: ObservableObject {
         coordinators[tab.id] = coord
 
         evictIfNeeded(excluding: tab.id)
-        controller.attachIfNeeded(webView: wv, tabID: tab.id, mode: adBlockMode)
+        if quickTarget != tab.id || store.presentedTabID == tab.id { controller.attachIfNeeded(webView: wv, tabID: tab.id, mode: adBlockMode) }
 
         let newChild = store.consumeNewChild(tab.id)
         let hasRestore = store.hasRestoredPage(for: tab.id, url: tab.urlString)
@@ -463,7 +553,13 @@ final class WebViewPool: ObservableObject {
         if activePiPTabID != tabID {
             Diagnostics.shared.count(.pipOwnershipChange)
             Diagnostics.shared.configure([.pip: tabID == nil ? 0 : 1])
+            let old = activePiPTabID
             activePiPTabID = tabID
+            if let tabID, quickTarget == tabID { cancelQuick(keepView: true) }
+            if let old, let previous = entries[old], previous.superview === quickStage {
+                previous.removeFromSuperview()
+                previous.pauseAllMediaPlayback()
+            }
         }
     }
 
@@ -499,6 +595,7 @@ final class WebViewPool: ObservableObject {
     }
 
     func remove(tabID: UUID) {
+        if quickTarget == tabID { cancelQuick(keepView: true) }
         lruOrder.removeAll { $0 == tabID }
         coordinators[tabID]?.invalidateObservers()
         if let bridge = bridges.removeValue(forKey: tabID) {

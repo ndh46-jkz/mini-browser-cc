@@ -1,5 +1,6 @@
 import Foundation
 import PhotosUI
+import WebKit
 import SwiftUI
 import CoreTransferable
 import UniformTypeIdentifiers
@@ -46,16 +47,16 @@ final class VaultJobs: ObservableObject {
     }
 
     enum Input {
-        case files([URL]), photos([PhotosPickerItem]), web(String, Bool, Bool)
+        case files([URL]), photos([PhotosPickerItem]), web(String, Bool, Bool, MediaAccess = MediaAccess())
         case edit(VaultMedia, [ClipInterval], remove: Bool, split: Bool, high: Bool, compress: Bool, keep: Bool)
 
         func produce(_ engine: VaultEngine, store: BrowserStore) async throws -> ([VaultEngine.Output], UUID?, [Int]) {
             var outputs = [VaultEngine.Output]()
             var skipped = [Int]()
             switch self {
-            case .web(let raw, let video, let original):
+            case .web(let raw, let video, let original, let access):
                 let patterns = await MainActor.run { store.blockedMediaPatterns }
-                outputs.append(try await engine.download(raw, video: video, original: original, patterns: patterns))
+                outputs.append(try await engine.download(raw, video: video, original: original, patterns: patterns, context: access))
             case .files(let urls):
                 for (index, url) in urls.enumerated() {
                     if Task.isCancelled && !outputs.isEmpty { break }
@@ -206,7 +207,8 @@ final class VaultJobs: ObservableObject {
             break
         }
         status = "Đã lưu \(receipt.items.count) mục."
-        if let item = receipt.items.first, item.video && item.bytes == item.originalBytes {
+        if let reason = receipt.items.first?.compression { status += " " + reason.label + "." }
+        else if let item = receipt.items.first, item.video && item.bytes == item.originalBytes {
             status += " Giữ video gốc. Có thể nén sau."
         }
         if !receipt.skipped.isEmpty {
@@ -216,9 +218,25 @@ final class VaultJobs: ObservableObject {
         revision += 1
     }
 
+    func reconcile(store: BrowserStore) {
+        guard !running, let pending else { return }
+        running = true
+        store.acknowledgeInstalled(pending) { [self] installed in
+            if installed {
+                status = "Đã xác minh kết quả đã lưu."
+                clean()
+                revision += 1
+            }
+            running = false
+        }
+    }
+
     func retry(store: BrowserStore, owner: ResourceID?) {
         guard !running, let pending else { return }
+        let id = pending.draft ? owner ?? pending.owner : pending.owner
+        guard store.beginProduction(id) else { status = VaultError.busy.message; return }
         run(store: store, draft: nil) { timing in
+            defer { store.finishProduction(id) }
             Diagnostics.shared.point(.mediaRetry, in: timing)
             try await self.commit(pending, store: store, owner: owner, timing: timing)
         }
@@ -246,6 +264,7 @@ final class VaultJobs: ObservableObject {
                 status = Task.isCancelled ? "Đã hủy." :
                     (error as? MediaIssue)?.rawValue ?? (error as? VaultError)?.message ??
                     "Không hoàn tất. Kiểm tra quyền đọc, kết nối và dung lượng."
+                if occupied && pending == nil { pending = try? PendingMedia.read(in: folder) }
                 if pending != nil {
                     status += " Đã giữ kết quả. Kiểm tra Kho trước khi ghi lại."
                     revision += 1
@@ -257,10 +276,12 @@ final class VaultJobs: ObservableObject {
     func start(_ input: Input, row: BrowserStore.Shelf, store: BrowserStore) {
         guard !running else { return }
         guard !occupied else { status = "Cần xử lý kết quả đang chờ trong Kho."; return }
+        guard store.beginProduction(row.id) else { status = VaultError.busy.message; return }
         let id = UUID()
         operation = id
         status = "Đang chuẩn bị…"
         run(store: store, draft: row.url) { [self] timing in
+            defer { store.finishProduction(row.id) }
             let fm = FileManager.default
             try fm.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
             try fm.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -462,7 +483,7 @@ struct VaultImportView: View {
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(2)
                         if info.isHLS {
-                            Label("HLS (.m3u8) hiện chưa hỗ trợ tải offline.", systemImage: "exclamationmark.triangle")
+                            Label("HLS chỉ hỗ trợ VOD fMP4 đơn, không mã hóa.", systemImage: "exclamationmark.triangle")
                                 .font(.caption2)
                                 .foregroundStyle(.orange)
                         }
@@ -514,9 +535,9 @@ struct VaultImportView: View {
                         .padding(.vertical, 6)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (selectedInfo?.isHLS == true))
+                .disabled(raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                Text("Chỉ hỗ trợ HTTPS trực tiếp (ảnh tĩnh, MP4). Chưa hỗ trợ HLS offline, redirect hoặc cookie đăng nhập.")
+                Text("HTTPS · ảnh tĩnh, MP4, HLS fMP4 đơn. Cookie chỉ dùng khi dò cùng nguồn.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -526,10 +547,28 @@ struct VaultImportView: View {
 
     private func start(_ input: VaultJobs.Input) {
         guard authorized() else { jobs.status = VaultError.stale.message; return }
-        if case .web(let link, _, _) = input {
+        if case .web(let link, let video, let original, _) = input {
             guard !row.isDraft || ExactResourceURL(link) != row.url,
                   detected != ExactResourceURL(link) || canScan() else {
                 jobs.status = "Trang đã đổi hoặc liên kết trùng với URL trang. Hãy dò lại."
+                return
+            }
+            if detected == ExactResourceURL(link), let discovery {
+                discovery.confirmDownload(link) { url in
+                    guard let url, let view = discovery.webView, canScan(), authorized(),
+                          ExactResourceURL(raw) == ExactResourceURL(link) else {
+                        jobs.status = "Nguồn đã thay đổi hoặc không hỗ trợ tải. Dò lại video."; return
+                    }
+                    let page = view.url
+                    let startVerified = { (cookies: [HTTPCookie]) in
+                        guard canScan(), authorized(), view.url == page, discovery.webView === view,
+                              ExactResourceURL(raw) == ExactResourceURL(link) else { return }
+                        jobs.start(.web(link, video, original, MediaAccess(page: page, cookies: cookies)), row: row, store: store)
+                    }
+                    if let page, MediaAccess.sameOrigin(page, url) {
+                        view.configuration.websiteDataStore.httpCookieStore.getAllCookies(startVerified)
+                    } else { startVerified([]) }
+                }
                 return
             }
         }
@@ -634,8 +673,8 @@ private struct VaultDiscoveryPicker: View {
 
                 Spacer(minLength: 4)
 
-                if info.isHLS {
-                    Text("Chưa hỗ trợ")
+                if !info.isHTTPS {
+                    Text("Cần HTTPS")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.orange)
                         .padding(.horizontal, 8)
@@ -655,8 +694,9 @@ private struct VaultDiscoveryPicker: View {
                 }
             }
 
+            Text(verbatim: link).font(.caption2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             DisclosureGroup(
-                "Xem URL đầy đủ",
+                "Sao chép URL",
                 isExpanded: Binding(
                     get: { isExpanded },
                     set: { open in
@@ -698,7 +738,7 @@ private struct VaultDiscoveryPicker: View {
     }
 
     private func classificationText(for info: (host: String, tail: String, ext: String, isHLS: Bool, isHTTPS: Bool)) -> String {
-        if info.isHLS { return "Luồng HLS (.m3u8) · chưa hỗ trợ tải offline" }
+        if info.isHLS { return "HLS · chỉ VOD fMP4 đơn" }
         if !info.isHTTPS { return "Không phải HTTPS · không tải trực tiếp được" }
         if ["JPG", "JPEG", "PNG", "HEIC", "WEBP"].contains(info.ext) { return "Ứng viên ảnh · kiểm tra trước khi tải" }
         if info.ext == "MP4" || info.ext == "M4V" || info.ext == "MOV" { return "Ứng viên video trực tiếp · chưa xác minh quảng cáo" }

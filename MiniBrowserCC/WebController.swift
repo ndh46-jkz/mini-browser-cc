@@ -95,6 +95,36 @@ final class WebController: ObservableObject {
     @Published private(set) var detectedMediaCount = 0
     @Published private(set) var detectedMediaURLs: [String] = []
     @Published private(set) var mediaStatus = GetVideoStatus.idle
+    private struct Evidence {
+        let index: Int
+        let score: Int
+        let frame: WKFrameInfo?
+    }
+    private var evidence = [ExactResourceURL: Evidence]()
+
+    private func remember(_ urls: [String], _ response: [String: Any], frame: WKFrameInfo?) {
+        guard let scores = response["scores"] as? [Int], scores.count == urls.count else { return }
+        for (index, url) in urls.enumerated() {
+            let key = ExactResourceURL(url)
+            if let old = evidence[key], old.score >= scores[index] { continue }
+            evidence[key] = Evidence(index: index, score: scores[index], frame: frame)
+        }
+    }
+
+    func confirmDownload(_ link: String, completion: @escaping (URL?) -> Void) {
+        let key = ExactResourceURL(link)
+        guard let id = mediaRequestID, let view = mediaRequestView, let hit = evidence[key] else {
+            completion(nil); return
+        }
+        MediaDiscovery.read(in: view, mode: "download", frame: hit.frame,
+                            token: id.uuidString, selection: hit.index) { [weak self] result in
+            guard self?.mediaRequestID == id, case .success(let raw) = result,
+                  let answer = raw as? [String: Any], let exact = answer["url"] as? String,
+                  ExactResourceURL(exact) == key else { completion(nil); return }
+            completion(URL(string: exact))
+        }
+    }
+
     private var mediaResults = GetVideoResults()
     private var mediaRequestFrame: WKFrameInfo?
     private weak var mediaRequestView: WKWebView?
@@ -256,6 +286,7 @@ final class WebController: ObservableObject {
         if let request = mediaRequestID, let view = mediaRequestView {
             clearMediaProbe(in: view, token: request)
         }
+        evidence.removeAll()
         mediaRequestID = nil
         mediaRequestView = nil
         mediaRequestFrame = nil
@@ -352,6 +383,7 @@ final class WebController: ObservableObject {
                 return
             }
             Diagnostics.shared.recordMediaCounts(response["counts"] as? [String: Int])
+            self.remember(urls, response, frame: nil)
             receive(urls, false, false)
         }
         if let frame {
@@ -365,6 +397,7 @@ final class WebController: ObservableObject {
                     return
                 }
                 Diagnostics.shared.recordMediaCounts(response["counts"] as? [String: Int])
+                self.remember(urls, response, frame: frame)
                 receive(urls, false, true)
             }
         }
@@ -392,7 +425,9 @@ final class WebController: ObservableObject {
         }
         let result = mediaResults.filtered(using: patterns, timedOut: timedOut)
         mediaResults = GetVideoResults()
-        detectedMediaURLs = result.urls
+        detectedMediaURLs = result.urls.sorted {
+            (evidence[ExactResourceURL($0)]?.score ?? -1) > (evidence[ExactResourceURL($1)]?.score ?? -1)
+        }
         detectedMediaCount = result.urls.count
         mediaStatus = result.status
         let diagnostics = Diagnostics.shared

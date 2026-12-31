@@ -470,6 +470,10 @@ struct ContentView: View {
             }
 
         }
+        .background(QuickStage(pool: webPool).allowsHitTesting(false).accessibilityHidden(true))
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            webPool.shedBackground(except: store.presentedTabID)
+        }
         .onAppear {
             webController.isSelected = { [weak store] id in
                 store?.presentedTabID == id && store?.presentedTab?.isHome == false
@@ -500,6 +504,7 @@ struct ContentView: View {
             networkMonitor.update(mode: store.networkOverlayMode, isVideoPlaying: webController.video.snapshot.playing)
         }
         .onChange(of: store.presentedTabID) { id in
+            if id == webPool.quickTarget { webPool.cancelQuick(keepView: true) }
             if let home, home.origin != id { self.home = nil }
             cleanTransientIfNeeded()
             addressDraftTabID = nil
@@ -542,6 +547,10 @@ struct ContentView: View {
         .onChange(of: store.autoPiPOnFullscreen) { _ in
             webPool.syncMediaPreferences(for: store)
         }
+        .onReceive(VaultJobs.shared.$revision.dropFirst()) { _ in
+            showQuickNotice(VaultJobs.shared.status)
+        }
+        .onAppear { VaultJobs.shared.reconcile(store: store) }
         .onChange(of: store.pipSpeed2x) { _ in
             webPool.syncMediaPreferences(for: store)
         }
@@ -985,6 +994,16 @@ struct ContentView: View {
 
     @ViewBuilder private var urlActions: some View {
         let context = toolbarContext()
+        if webPool.quickTarget != nil {
+            Button("Hủy QuickPiP") { webPool.cancelQuick() }
+        }
+        if let id = webPool.activePiPTabID, id != store.presentedTabID {
+            Button("Về tab đang phát PiP") {
+                if store.transientSession?.tab.id == id { _ = store.resumeTransient(id) }
+                else { store.leaveTransient(); _ = store.selectTab(id) }
+                home = nil
+            }
+        }
         Button("Dán & mở", systemImage: "doc.on.clipboard") {
             runURLAction(context, action: .urlPasteGo) {
                 if let pasted = UIPasteboard.general.string, !pasted.isEmpty {

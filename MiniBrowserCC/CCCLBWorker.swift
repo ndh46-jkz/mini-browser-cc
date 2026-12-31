@@ -83,6 +83,7 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
     private var mode: LabMode { plan[0] }
     private var libraryOnly: Bool { kind == "HLS" && !mode.nativeOnly && (mode != .control || loopbackHLS) }
     private let detailed: Bool
+    var layout = "landscape"
     var seed = ""
     var local = false
     var inset = -1.0
@@ -306,7 +307,7 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         view.callAsyncJavaScript("void window.ccclbCapture.start(url, kind, count, budgetMs, bundledOnly, options); return true;",
                                  arguments: ["url": local ? "" : url, "kind": kind, "count": preset.rawValue,
                                              "budgetMs": Int(remaining * 1000), "bundledOnly": libraryOnly,
-                                             "options": ["seed": seed, "local": local, "inset": inset, "retain": true,
+                                             "options": ["layout": layout, "seed": seed, "local": local, "inset": inset, "retain": true,
                                                          "strict": mode != .control, "trace": detailed,
                                                          "progressive": mode.progressive,
                                                          "relaxed": mode != .control && mode != .seekGate,

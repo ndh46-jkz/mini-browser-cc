@@ -222,6 +222,9 @@ struct LocalMediaDetail: View {
             if let player {
                 FullScreenVideoSheet(player: player)
                     .ignoresSafeArea()
+                    .overlay(alignment: .topTrailing) {
+                        Button("Đóng") { showFullscreen = false }.buttonStyle(.borderedProminent).padding()
+                    }
             }
         }
         .fullScreenCover(isPresented: $showFullImage) {
@@ -316,6 +319,7 @@ struct LocalMediaDetail: View {
                     Text(sizeText)
                     if duration > 0 {
                         Text("·")
+                        if let status = item.compression { Text(status.label) }
                         Text(String(format: "%.2f MB/phút", Double(item.bytes) * 60 / duration / 1e6))
                     }
                     Spacer()
@@ -494,46 +498,42 @@ struct LocalMediaDetail: View {
     }
 
     private func previewRange(_ start: Double, _ end: Double) {
-        seamTask?.cancel()
-        guard let player else { return }
-        player.currentItem?.forwardPlaybackEndTime = CMTime(seconds: end, preferredTimescale: 60000)
-        player.seek(to: CMTime(seconds: start, preferredTimescale: 60000), toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-            Task { @MainActor in
-                player.play()
-                isPlaying = true
-            }
-        }
+        playPreview([(start, end)])
     }
 
     private func previewSeam(_ first: ClipInterval, _ second: ClipInterval) {
-        seamTask?.cancel()
-        guard let player else { return }
-        let leadStart = max(first.start, first.end - 3.0)
-        let tailEnd = min(second.end, second.start + 3.0)
-        let firstWait = max(0.3, first.end - leadStart)
-        let secondWait = max(0.3, tailEnd - second.start)
+        playPreview([(max(first.start, first.end - 3), first.end),
+                     (second.start, min(second.end, second.start + 3))])
+    }
 
-        seamTask = Task {
-            await MainActor.run {
-                player.currentItem?.forwardPlaybackEndTime = CMTime(seconds: first.end, preferredTimescale: 60000)
-                player.seek(to: CMTime(seconds: leadStart, preferredTimescale: 60000), toleranceBefore: .zero, toleranceAfter: .zero)
+    private func playPreview(_ parts: [(Double, Double)]) {
+        seamTask?.cancel()
+        guard let player, let item = player.currentItem else { return }
+        player.pause()
+        isPlaying = false
+        seamTask = Task { @MainActor in
+            defer {
+                if !Task.isCancelled {
+                    player.pause()
+                    item.forwardPlaybackEndTime = .invalid
+                    isPlaying = false
+                }
+            }
+            for (start, end) in parts {
+                guard !Task.isCancelled, player.currentItem === item else { return }
+                item.forwardPlaybackEndTime = CMTime(seconds: end, preferredTimescale: 60000)
+                let ready = await player.seek(to: CMTime(seconds: start, preferredTimescale: 60000),
+                                              toleranceBefore: .zero, toleranceAfter: .zero)
+                guard ready, !Task.isCancelled, player.currentItem === item else { return }
                 player.play()
                 isPlaying = true
-            }
-            try? await Task.sleep(nanoseconds: UInt64(firstWait * 1_000_000_000))
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                player.currentItem?.forwardPlaybackEndTime = CMTime(seconds: tailEnd, preferredTimescale: 60000)
-                player.seek(to: CMTime(seconds: second.start, preferredTimescale: 60000), toleranceBefore: .zero, toleranceAfter: .zero)
-                player.play()
-                isPlaying = true
-            }
-            try? await Task.sleep(nanoseconds: UInt64(secondWait * 1_000_000_000))
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
+                // A stalled decoder must not advance to the next cut by wall time.
+                while player.currentTime().seconds < end - 0.025 {
+                    guard !Task.isCancelled, player.currentItem === item,
+                          item.status != .failed, player.timeControlStatus != .paused else { return }
+                    do { try await Task.sleep(nanoseconds: 25_000_000) } catch { return }
+                }
                 player.pause()
-                player.currentItem?.forwardPlaybackEndTime = .invalid
-                isPlaying = false
             }
         }
     }

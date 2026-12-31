@@ -71,3 +71,15 @@ struct WebViewHost: UIViewRepresentable {
         }
     }
 }
+struct QuickStage: UIViewRepresentable {
+    let pool: WebViewPool
+    func makeUIView(context: Context) -> UIView {
+        let stage = UIView()
+        stage.isUserInteractionEnabled = false
+        stage.accessibilityElementsHidden = true
+        stage.alpha = 0.02
+        pool.quickStage = stage
+        return stage
+    }
+    func updateUIView(_ uiView: UIView, context: Context) {}
+}

@@ -17,6 +17,7 @@ final class CCCLBController: ObservableObject {
     @Published private(set) var traceError = false
     @Published private(set) var notice: String?
     @Published private(set) var hasTiles = false
+    @Published var layout = "landscape"
     @Published var cropInset = -1.0
     let session = UUID()
     private var identity = try? LabIdentity()
@@ -30,6 +31,7 @@ final class CCCLBController: ObservableObject {
         let save: SaveState
         let run: LabRun
         let timing: Diagnostics.Timing?
+        let layout: String
         let inset: Double
     }
     private var draft: Draft?
@@ -269,11 +271,11 @@ final class CCCLBController: ObservableObject {
         notice = nil
         if (repair || local), let old = draft, let run {
             backup = Draft(input: old.input, tiles: old.tiles, preview: old.preview, intent: old.intent,
-                           save: saveState, run: run, timing: jobTiming, inset: old.inset)
+                           save: saveState, run: run, timing: jobTiming, layout: old.layout, inset: old.inset)
         } else { backup = nil }
         draft = nil
         hasTiles = false
-        if backup == nil { cropInset = -1 }
+        if backup == nil { cropInset = -1; layout = "landscape" }
         lastFailure = nil
         pendingTiles = ""
         pendingInput = nil
@@ -443,6 +445,8 @@ final class CCCLBController: ObservableObject {
             self?.receive(result, from: worker, ticket: ticket)
         }
         worker?.seed = backup?.tiles ?? ""
+        if repair, let backup { layout = backup.layout }
+        worker?.layout = layout
         worker?.local = local
         worker?.inset = local ? cropInset : backup?.inset ?? -1
         Diagnostics.shared.quantity(.ccclbWorkers, 1, in: totalTiming)
@@ -542,6 +546,7 @@ final class CCCLBController: ObservableObject {
                 return
             }
             pendingInput = input
+            guard !worker.tiles.isEmpty else { finish(ticket, reason: .invalidResult); return }
             pendingTiles = worker.tiles
             finish(ticket, reason: nil, preview: preview)
         case .failure(let reason):
@@ -655,7 +660,7 @@ final class CCCLBController: ObservableObject {
                     let inset = self.local ? self.cropInset : self.backup?.inset ?? -1
                     self.cropInset = inset
                     self.draft = Draft(input: input, tiles: self.pendingTiles, preview: preview, intent: self.vaultIntent,
-                                       save: .ready, run: run, timing: self.jobTiming, inset: inset)
+                                       save: .ready, run: run, timing: self.jobTiming, layout: self.layout, inset: inset)
                     self.hasTiles = !self.pendingTiles.isEmpty
                     self.notice = preview.report.issue
                 } else if let old = self.backup {
@@ -666,6 +671,7 @@ final class CCCLBController: ObservableObject {
                     self.run = old.run
                     self.jobTiming = old.timing
                     self.previousJob = old.run.id
+                    self.layout = old.layout
                     self.cropInset = old.inset
                     self.vaultIntent = old.intent
                     self.saveState = old.save

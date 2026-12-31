@@ -416,7 +416,7 @@
             if (state.shots.some(shot => shot?.sig && same(shot.sig, shown.sig)))
                 return { time, status: 'duplicate' };
             const old = state.box;
-            state.box = old ? box.map((value, i) => i < 2 ? Math.min(value, old[i]) : Math.max(value, old[i])) : box;
+            if (!lab.seed) state.box = old ? box.map((value, i) => i < 2 ? Math.min(value, old[i]) : Math.max(value, old[i])) : box;
             keep = true;
             return { time, status: 'valid', sig: shown.sig, canvas };
         } finally {
@@ -426,10 +426,11 @@
 
     function crop(canvas) {
         const [x0, y0, x1, y1] = state.box;
-        if (lab.inset >= 0) {
-            const dx = Math.floor(canvas.width * Math.min(0.2, lab.inset));
-            const dy = Math.floor(canvas.height * Math.min(0.2, lab.inset));
-            return [dx, dy, canvas.width - dx * 2, canvas.height - dy * 2];
+        if (lab.layout === 'embedded' || lab.inset >= 0) {
+            const w = lab.layout === 'embedded' ? Math.min(canvas.width, canvas.height * 9 / 16) : canvas.width;
+            const ratio = lab.inset === 0.15 ? 0.7 : 1;
+            const width = w * ratio, height = canvas.height * ratio;
+            return [(canvas.width - width) / 2, (canvas.height - height) / 2, width, height];
         }
         const left = Math.max(0, Math.floor(x0 * canvas.width) - 2);
         const top = Math.max(0, Math.floor(y0 * canvas.height) - 2);
@@ -443,24 +444,13 @@
     function compose(frames) {
         const first = state.shots.find(shot => shot.canvas);
         const [, , w, h] = crop(first.canvas);
-        const scale = Math.min(1, (w >= h ? 320 : 240) / w, 640 / h);
-        const width = Math.max(1, Math.round(w * scale)), height = Math.max(1, Math.round(h * scale));
-        const gap = 6, label = w > h ? 14 : 18;
         const count = frames.length;
-        let layout, best = Infinity;
-        for (let cols = 1; cols <= count; cols++) {
-            if (count % cols) continue;
-            const rows = count / cols;
-            const gw = cols * width + (cols + 1) * gap;
-            const gh = rows * (height + label) + (rows + 1) * gap;
-            if (gw > 4096 || gh > 4096 || gw * gh > 3_500_000) continue;
-            const error = Math.abs(Math.log((gw / gh) / 1.35));
-            if (error < best) {
-                best = error;
-                layout = { cols, gw, gh };
-            }
-        }
-        if (!layout) fail('invalidResult');
+        const cols = lab.layout === 'embedded' ? 6 : lab.layout === 'portrait' ? count / 2 : 4;
+        const rows = Math.ceil(count / cols);
+        const gap = 6, label = 18;
+        const scale = Math.min(1, 320 / w, 470 / h, Math.sqrt(2_850_000 / (cols * rows * w * h)));
+        const width = Math.max(1, Math.round(w * scale)), height = Math.max(1, Math.round(h * scale));
+        const layout = { cols, gw: cols * (width + gap) + gap, gh: rows * (height + label + gap) + gap };
         grid = document.createElement('canvas');
         grid.width = layout.gw;
         grid.height = layout.gh;
@@ -468,7 +458,6 @@
         ctx.fillStyle = '#000';
         ctx.fillRect(0, 0, grid.width, grid.height);
         ctx.font = w > h ? '10px sans-serif' : '12px sans-serif';
-        const names = { missing: 'THIẾU', black: 'ĐEN', duplicate: 'TRÙNG', unconfirmed: 'CHƯA XÁC MINH' };
         frames.forEach(({ time, status }, i) => {
             const x = gap + i % layout.cols * (width + gap);
             const y = gap + Math.floor(i / layout.cols) * (height + label + gap);
@@ -485,10 +474,13 @@
                 ctx.drawImage(canvas, sx, sy, sw, sh, x + (width - dw) / 2, y + label + (height - dh) / 2, dw, dh);
                 clearCanvas(canvas);
             } else {
-                ctx.fillStyle = '#333';
+                ctx.fillStyle = '#000';
                 ctx.fillRect(x, y + label, width, height);
                 ctx.fillStyle = '#fff';
-                ctx.fillText(names[status], x + 2, y + label + Math.min(16, height), width - 4);
+                const previousFont = ctx.font;
+                ctx.font = 'bold ' + Math.max(16, Math.floor(Math.min(width / 4, height / 3))) + 'px sans-serif';
+                ctx.fillText('THIẾU', x + width * 0.1, y + label + height * 0.6, width * 0.8);
+                ctx.font = previousFont;
             }
         });
         const encoded = grid.toDataURL('image/jpeg', 0.6);
@@ -505,7 +497,17 @@
             for (const shot of state.shots) {
                 const { time, status } = shot;
                 if (!shot.canvas) { tiles.push({ time, status }); continue; }
-                const jpeg = shot.jpeg || shot.canvas.toDataURL('image/jpeg', 0.88);
+                // Reserve a share even for missing slots so a later repair
+                // never has to recompress any retained original.
+                let jpeg = shot.jpeg;
+                const limit = Math.floor(3800000 / state.shots.length);
+                if (!jpeg) {
+                    for (const quality of [0.88, 0.76, 0.6, 0.45, 0.32, 0.2]) {
+                        jpeg = shot.canvas.toDataURL('image/jpeg', quality);
+                        if (jpeg.length <= limit) break;
+                    }
+                }
+                if (jpeg.length > limit) return '';
                 bytes += jpeg.length;
                 if (bytes > 3800000 || !jpeg.startsWith('data:image/jpeg;base64,')) return '';
                 tiles.push({ time, status, jpeg, sig: Array.from(shot.sig) });
@@ -632,8 +634,7 @@
                 }
                 if (state.stop) return false;
                 if (now() >= deadline) { interruption = { code: 'timeout' }; break; }
-                if (failures >= 2) {
-                    if (playerReloaded) { interruption = { code: lastFrameFailure || 'seekFailed' }; break; }
+                if (failures >= 2 && !playerReloaded) {
                     playerReloaded = true;
                     recovered("reload");
                     try {
@@ -687,6 +688,21 @@
             const sample = playerSample();
             releaseVideo();
             const tiles = lab.local ? lab.seed : pack(duration);
+            if (lab.retain && !tiles) fail('invalidResult');
+            // Compose even the first preview from the canonical JPEG tiles.
+            // Repaired previews thus decode identical bytes at retained slots.
+            if (lab.retain && !lab.local) {
+                const canonical = JSON.parse(tiles);
+                for (const [i, tile] of canonical.tiles.entries()) {
+                    const shot = state.shots[i];
+                    if (!tile.jpeg || shot.jpeg) continue;
+                    const image = new Image();
+                    image.src = tile.jpeg;
+                    await image.decode();
+                    if (state.stop) return false;
+                    shot.canvas.getContext('2d').drawImage(image, 0, 0);
+                }
+            }
             mark('tileBytes', tiles.length);
             const jpeg = compose(frames);
             clearCanvas(grid);

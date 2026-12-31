@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 #if canImport(WebKit)
 import WebKit
 #endif
@@ -92,5 +95,76 @@ struct GetVideoResults {
         if timedOut { return ([], .timedOut) }
         if dom == nil || expanded == nil { return ([], dom == nil && expanded == nil ? .failed : .partial) }
         return ([], valid.isEmpty ? .empty : .filtered)
+    }
+}
+
+// Credentials are opt-in only for an explicitly selected first-party player.
+// Fresh requests on every hop prevent URLSession carrying headers to a CDN.
+struct MediaAccess {
+    var page: URL?
+    var cookies: [HTTPCookie] = []
+    var patterns: [String] = []
+
+    static func sameOrigin(_ a: URL, _ b: URL) -> Bool {
+        a.scheme?.lowercased() == "https" && b.scheme?.lowercased() == "https" &&
+        a.host != nil && a.host?.lowercased() == b.host?.lowercased() && (a.port ?? 443) == (b.port ?? 443)
+    }
+
+    func request(_ url: URL) -> URLRequest? {
+        guard MediaDiscovery.httpURL(url.absoluteString)?.scheme?.lowercased() == "https",
+              !patterns.contains(where: { !$0.isEmpty && url.absoluteString.localizedCaseInsensitiveContains($0) }) else { return nil }
+        var result = URLRequest(url: url)
+        result.httpShouldHandleCookies = false
+        result.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if let page, Self.sameOrigin(page, url), page.user == nil, page.password == nil {
+            var ref = URLComponents(url: page, resolvingAgainstBaseURL: false)
+            ref?.path = "/"
+            ref?.query = nil
+            ref?.fragment = nil
+            result.setValue(ref?.string, forHTTPHeaderField: "Referer")
+            let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? ""
+            let selected = cookies.filter { c in
+                let host = url.host?.lowercased() ?? ""
+                let domain = c.domain.lowercased()
+                return (host == domain || (domain.hasPrefix(".") && (host.hasSuffix(domain) || host == String(domain.dropFirst())))) &&
+                    (path == c.path || path.hasPrefix(c.path.hasSuffix("/") ? c.path : c.path + "/")) &&
+                    (c.expiresDate ?? .distantFuture) > Date()
+            }
+            if !selected.isEmpty {
+                result.setValue(HTTPCookie.requestHeaderFields(with: selected)["Cookie"], forHTTPHeaderField: "Cookie")
+            }
+        }
+        return result
+    }
+
+    // Single-rendition, contiguous fragmented MP4 VOD only. No key fetch,
+    // variant guessing, byte ranges, arbitrary tags or off-origin segments.
+    static func fragments(_ text: String, base: URL) -> [URL]? {
+        let lines = text.split(whereSeparator: { $0.isNewline }).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard lines.first == "#EXTM3U", lines.last == "#EXT-X-ENDLIST" else { return nil }
+        var files = [URL]()
+        var expectsFile = false
+        for line in lines {
+            var raw = line
+            if line.hasPrefix("#EXT-X-MAP:URI=\""), line.hasSuffix("\""), files.isEmpty {
+                raw = String(line.dropFirst("#EXT-X-MAP:URI=\"".count).dropLast())
+                guard !raw.contains("\"") else { return nil }
+            } else if line.hasPrefix("#EXTINF:") {
+                guard !files.isEmpty, !expectsFile else { return nil }
+                expectsFile = true
+                continue
+            } else if line.hasPrefix("#") {
+                if line.hasPrefix("#EXT-X-") && !["VERSION:", "TARGETDURATION:", "MEDIA-SEQUENCE:", "PLAYLIST-TYPE:VOD",
+                    "INDEPENDENT-SEGMENTS", "ENDLIST", "PROGRAM-DATE-TIME:"].contains(where: { line.dropFirst(7).hasPrefix($0) }) { return nil }
+                continue
+            } else {
+                guard expectsFile else { return nil }
+                expectsFile = false
+            }
+            guard !raw.isEmpty, files.count < 4097, let url = URL(string: raw, relativeTo: base)?.absoluteURL,
+                  sameOrigin(base, url), url.user == nil, url.password == nil else { return nil }
+            files.append(url)
+        }
+        return files.count > 1 && !expectsFile ? files : nil
     }
 }

@@ -231,6 +231,26 @@ struct PersonalToolsRegression {
             local.workspace = nil
         }
         precondition(released == nil)
+        let origin = URL(string: "https://example.test/secret?a=b")!
+        let access = MediaAccess(page: origin, cookies: [], patterns: ["blocked"])
+        let signed = URL(string: "https://example.test/play?t=%2F&t=a")!
+        precondition(access.request(signed)?.url == signed)
+        precondition(access.request(signed)?.value(forHTTPHeaderField: "Referer") == "https://example.test/")
+        precondition(access.request(URL(string: "https://cdn.test/")!)?.value(forHTTPHeaderField: "Referer") == nil)
+        precondition(access.request(URL(string: "http://example.test/")!) == nil)
+        precondition(access.request(URL(string: "https://cdn.test/blocked")!) == nil)
+        let vod = """
+        #EXTM3U
+        #EXT-X-VERSION:7
+        #EXT-X-MAP:URI="start.mp4"
+        #EXTINF:2,
+        one.m4s
+        #EXT-X-ENDLIST
+        """
+        precondition(MediaAccess.fragments(vod, base: origin)?.count == 2)
+        for bad in ["https://other.test/one", "#EXT-X-KEY:METHOD=AES-128", "#EXT-X-DISCONTINUITY", "file:///one"] {
+            precondition(MediaAccess.fragments(vod.replacingOccurrences(of: "one.m4s", with: bad), base: origin) == nil)
+        }
         print("Personal Tools model: exact source, stale rejection, repeated presentation and browser return passed")
     }
 }

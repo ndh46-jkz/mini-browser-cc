@@ -373,11 +373,16 @@ struct CCCLBWorkspaceView: View {
                         }.buttonStyle(.borderedProminent)
                         Text("Kiểm tra lại nguồn và một mốc cũ trước khi ghép.").font(.caption)
                     }
+                    Picker("Bố cục", selection: $controller.layout) {
+                        Text("Ngang").tag("landscape")
+                        Text("Dọc").tag("portrait")
+                        Text("Dọc trong ngang").tag("embedded")
+                    }.pickerStyle(.segmented)
                     HStack {
                         Picker("Cắt viền", selection: $controller.cropInset) {
                             Text("Tự động").tag(-1.0)
                             Text("Giữ nguyên").tag(0.0)
-                            ForEach([3, 6, 10, 15, 20], id: \.self) { n in
+                            ForEach([15], id: \.self) { n in
                                 Text("Cắt \(n)% mỗi cạnh").tag(Double(n) / 100)
                             }
                         }

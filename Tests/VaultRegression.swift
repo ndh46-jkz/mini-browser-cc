@@ -204,6 +204,13 @@ struct VaultRegression {
                 precondition(store.shelves()[0].searchText(tags: [:]).contains("duong dan"))
             }
             mustFail { try retry() }
+            var acknowledged: Bool?
+            store.acknowledgeInstalled(receipt) { acknowledged = $0 }
+            spin { acknowledged != nil }
+            precondition(acknowledged == true)
+            precondition(store.beginProduction(receipt.owner))
+            mustFail { try wait { store.changeShelf(store.shelves()[0], .erase, completion: $0) }.get() }
+            store.finishProduction(receipt.owner)
             precondition(store.shelves()[0].media == receipt.items && receipt.skipped == [2])
             try storage.copyMedia(receipt.items[0])
             mustFail { try storage.copyMedia(receipt.parent!) }

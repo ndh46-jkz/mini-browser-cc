@@ -199,9 +199,18 @@ extension TabWebCoordinator: WKUIDelegate {
                         UIPasteboard.general.string = URLNormalizer.cleanURLForCopy(urlStr)
                         self?.controller?.poolRef?.onCopyLink?()
                     }
-                    return UIMenu(title: linkURL.host ?? urlStr, children: [open, copy])
+                    let normal = UIAction(title: "Mở ở tab thường", image: UIImage(systemName: "plus.square")) { _ in
+                        guard isCurrent(), let store = self?.bridge?.store, !store.interceptCheckedOpen(urlStr) else { return }
+                        store.leaveTransient()
+                        store.openNewTab(urlString: urlStr, title: "Đang tải…")
+                    }
+                    return UIMenu(title: linkURL.host ?? urlStr, children: [open, normal, copy])
                 }
                 var items: [UIMenuElement] = [
+                    UIAction(title: "QuickPiP · giữ trang đang đọc", image: UIImage(systemName: "pip.enter")) { _ in
+                        guard isCurrent(), let controller = self?.controller, let store = self?.bridge?.store else { return }
+                        controller.poolRef?.startQuick(urlStr, store: store, controller: controller)
+                    },
                     UIAction(title: "Mở trong nhóm (chuyển tới)", image: UIImage(systemName: "arrow.right.square")) { _ in
                         guard isCurrent() else { return }
                         self?.onOpenInGroup(currentTab, urlStr, true)
