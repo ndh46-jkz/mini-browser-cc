@@ -1,0 +1,71 @@
+MiniCC CleanGraph • Chuyển sang 2.3.1 / 2030100
+
+Chỉ dùng bản sao. 2.0.0.1 và 2.3.1 cùng mã ứng dụng Astra 2.
+Trước khi cài hay mở, bảo đảm đích là container LiveContainer MỚI,
+tách hẳn ba container cũ. Nếu chưa tách được, dừng ở bước xuất trên PC.
+
+1. Lấy ba bản sao
+
+Giữ từng container gốc kèm bản app tương ứng. Sao chép riêng ra PC,
+đặt vào ba thư mục khác nhau. Không ghi đè bản cũ, không mở nhầm app
+đời cũ trên dữ liệu mới. Đợi lưu xong, không còn Hoàn tác hay tác vụ Kho.
+
+• 1.4.0.5 — dùng bản sao Documents/minibrowser_state.json sau khi
+  đóng hẳn app. Tệp .json.bak là lần lưu trước, chỉ dùng để cứu dữ liệu
+  và phải đối chiếu lại nếu bản chính lỗi.
+• 6.6.6 và 2.0.0.1 — ưu tiên bản .miniccbackup mỗi app tự tạo.
+  Trong Cài đặt → Quản lý dữ liệu → Tạo bản sao lưu, chọn bản vừa tạo
+  ở Bản sao lưu cục bộ → Xuất sang Tệp. Gói nguồn có thể rất lớn.
+  Nếu chỉ có Documents, xem phần cuối trước khi chọn JSON.
+
+2. Chạy thử trên Windows
+
+Giải nén ZIP vào thư mục riêng, ngoài OneDrive hay thư mục đồng bộ.
+Mở MiniCC-CleanGraph.html bằng Edge hoặc Chrome mới. Không cần cài
+phần mềm, tài khoản hay Internet. Có thể ngắt mạng. Không mở bằng
+trình xem trước trên Drive. Chọn đúng ba tệp rồi bấm Chạy thử.
+
+• So số lượng đầu vào. Đọc Lưu ý, nhất là URL bị loại, tab chờ đóng,
+  liên kết bị tách và thay đổi thứ tự. Home trống được bỏ.
+• Mở Quyết định nếu có hai mẹ, hai tên nhóm hoặc tab vừa làm mẹ
+  vừa là con. Chọn mẹ có bằng chứng hoặc giữ ở gốc. Nếu đưa một mẹ
+  xuống làm con, con của nó có thể phải tách riêng. Kiểm tra lại Lưu ý.
+• Tab trùng URL chính xác được gộp. Dấu trang chỉ gộp cùng thư mục.
+  So Tab, Dấu trang, Tiêu đề khác và URL gần giống. Có thể tìm kiếm.
+  Đừng chạy dọn trùng trong app trước khi so các URL gần giống.
+• Trong Cách hợp nhất có thể đổi nguồn ưu tiên, giữ cả tab chờ đóng
+  hoặc cho gộp thư mục trùng tên cùng đường dẫn. Mặc định giữ riêng
+  nếu khác ID. Đổi tùy chọn hoặc tệp sẽ xóa các lựa chọn vừa làm.
+• Bấm Lưu báo cáo JSON để đối chiếu. Báo cáo có URL, tiêu đề và tên
+  nhóm riêng tư. Giữ nội bộ như bản sao lưu. Không gửi báo cáo thô.
+  Nếu chỉ chạy thử, dừng tại đây. Trang không lưu lựa chọn sau khi đóng.
+
+3. Xuất và kiểm tra trên iPhone
+
+Duyệt kết quả, đánh dấu xác nhận, bấm Xuất .miniccbackup. Nhận tệp
+trong mục Tải xuống. Chuyển riêng tệp .miniccbackup vừa tạo sang Tệp
+trên iPhone. Không dùng báo cáo JSON hay gói của nguồn để khôi phục.
+
+• Trong container mới của 2.3.1 → Cài đặt → Quản lý dữ liệu →
+  Chọn bản sao lưu trong Tệp. Kiểm tra đúng 2.3.1 / 2030100,
+  số tab và dấu trang khớp báo cáo, 0 Resource và 0 media.
+  Nếu sai, chọn Hủy khôi phục. Thao tác xác nhận sẽ thay dữ liệu đích.
+• Chọn Thay thế dữ liệu MiniCC, đợi xong, đóng hẳn MiniCC rồi mở lại.
+  Tab đầu có thể tải website. Có thể ngắt mạng khi kiểm tra lần đầu.
+• So vài nhánh mẹ–con, thứ tự, một tab nhận nuôi, nhóm cũ bằng ô
+  tìm kiếm tab và một thư mục con có dấu trang ở nhiều nơi. Tên nhóm
+  cũ còn trong tab. Bộ lọc dùng tag nên có thể không hiện nhóm đó.
+  Không chuyển Kho, media, tag, ghi chú, lịch sử, cookie hay cài đặt cũ.
+• Mở lại lần nữa. Khi đã hài lòng, tạo bản sao lưu mới từ 2.3.1.
+  Nếu có lỗi, giữ tệp và đích để kiểm tra, quay về app và container
+  gốc tương ứng. Không xóa nguồn, sửa selector hay chép JSON vào đích.
+
+Nếu chỉ có bản sao Documents của 6.6.6 hoặc 2.0.0.1
+
+Kiểm tra bản sao đầy đủ, có cả tệp ẩn. Nếu chắc chắn không có
+.minicc-active-dataset, lấy Documents/minibrowser_state.json.
+Nếu tệp này đúng 36 byte, gồm UUID chữ thường, lấy
+Documents/.minicc-datasets/<uuid>/minibrowser_state.json.
+Nếu 69 byte, lần khôi phục đang chờ xác nhận khi app khởi động.
+Khi selector bất thường, thiếu tệp ẩn hoặc chưa rõ thế hệ đang dùng,
+hãy lấy bản sao lưu đã xuất qua app. Không chọn theo ngày sửa gần nhất.

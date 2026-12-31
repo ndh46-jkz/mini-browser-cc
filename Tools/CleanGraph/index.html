@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="vi">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CleanGraph · Chuyển dữ liệu MiniCC</title>
+<style>
+:root{--ink:#182d28;--green:#00654e;--quiet:#526962;--line:#d5dfd9;--wash:#e6f2ec;--gold:#8b4c14}
+*{box-sizing:border-box}body{background:#f5f7f3;margin:0;color:var(--ink);font:15px/1.55 "Segoe UI",Arial,sans-serif}
+main,header>div{max-width:1130px;margin:auto;padding:0 32px}header{background:#0c382e;color:white}
+header>div,.row,nav,.cardtop,.title{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header>div{height:64px;font-weight:600}header span{color:#c5e6d9;font-size:13px}
+.spacer{flex:1}.offline{display:flex;gap:7px;align-items:center}.offline:before{background:#92deb5;border-radius:50%;content:'';width:8px;height:8px}
+h1{font-size:34px;letter-spacing:-1px;line-height:1.22;margin:0}h2{margin:0;font-size:20px;line-height:1.4}
+h3{margin:0;font-size:16px}p{margin:6px 0;color:var(--quiet)}.intro{margin:32px 0 26px}.muted,small{font-size:13px;color:var(--quiet)}
+section{margin:21px 0}.step{border-radius:50%;background:#d9ece2;color:var(--green);font-size:14px;font-weight:700;display:grid;place-items:center;width:28px;height:28px}
+.inputs,.metrics{display:grid;gap:14px;grid-template-columns:repeat(3,1fr);margin:14px 0}
+.input,.panel{border:1px solid var(--line);border-radius:15px;background:white;padding:20px;min-width:0}
+.input{display:flex;flex-direction:column;gap:10px}.input p{margin:0;font-size:14px;flex:1}.input.ready{border-color:#7cb69b}
+button,select,input{font:inherit;color:inherit}button,select,input[type=search]{padding:9px 14px;border-radius:9px;background:white;border:1px solid #bccdc4;max-width:100%}
+input[type=checkbox]{accent-color:var(--green);width:17px;height:17px;vertical-align:-3px;margin:0 6px 0 0}
+button{font-weight:600;cursor:pointer;color:var(--green)}button:hover:enabled{background:var(--wash)}button:disabled{opacity:.48;cursor:default}
+.primary{background:var(--green);color:white;border-color:transparent;padding:11px 22px}.primary:hover:enabled{background:#084f40}
+.input button{border-style:dashed;background:#f8fbf9}.ready button{border-style:solid}.tag{font-weight:600;font-size:12px;color:var(--green);border-radius:6px;background:var(--wash);padding:3px 8px}
+.status{color:var(--green);font-size:14px;overflow-wrap:anywhere}.error{color:#a53522}.warn{color:var(--gold);background:#fff3dc;border-radius:9px;margin:10px 0;padding:12px 16px}
+details{border-top:1px solid var(--line);padding:13px 0}summary{font-weight:600;cursor:pointer}.line{margin:10px 0;display:block}
+.actions{padding:18px 0;border-top:1px solid var(--line)}.metrics{grid-template-columns:repeat(5,1fr);gap:0}
+.metrics div{display:flex;flex-direction:column;padding-left:19px;border-left:1px solid var(--line);font-size:13px;color:var(--quiet)}
+.metrics div:first-child{padding-left:0;border:0}.metrics strong{font-size:25px;color:var(--green)}
+nav{gap:7px;margin:18px 0 10px}nav button{border:0;padding:8px 11px;font-size:14px}nav .chosen{background:var(--wash)}
+.list{border-top:1px solid var(--line);margin-top:12px;max-height:490px;overflow:auto}
+.item{padding:11px 6px;border-bottom:1px solid #e8ede9;overflow-wrap:anywhere}.item b{font-weight:600}
+.child{border-left:2px solid #c7dfd3;margin-left:14px;padding-left:20px}.item select{display:block;margin-top:7px;width:100%}
+.url{color:var(--quiet);font:13px/1.6 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;unicode-bidi:plaintext}
+.foot{margin:22px 0 45px;border-top:1px solid var(--line);padding-top:14px}.count{color:var(--quiet);font-size:14px}
+[hidden]{display:none!important}@media(max-width:740px){main,header>div{padding:0 15px}.inputs{grid-template-columns:1fr}.metrics{grid-template-columns:repeat(2,1fr);gap:10px}.metrics div{padding:0;border:0}h1{font-size:27px}.panel{padding:14px}}
+</style>
+<header><div><svg width="29" height="29" viewBox="0 0 32 32" fill="none" stroke="#9ee4bc" stroke-width="2.4"><rect x="3" y="4" width="10" height="8" rx="2"/><path d="M8 12v13h11M8 17h11"/><circle cx="23" cy="17" r="3"/><circle cx="23" cy="25" r="3"/></svg>
+CleanGraph <span>MiniCC 2.3.1</span><div class="spacer"></div><span class="offline">Chạy trên máy</span></div></header>
+<main>
+<div class="intro"><h1>Chuyển tab và dấu trang</h1>
+<p>Hợp nhất ba bản sao, kiểm tra các nhánh rồi xuất một tệp để khôi phục trên iPhone.</p></div>
+<section>
+<div class="title"><span class="step">1</span><h2>Chọn bản sao nguồn</h2><div class="spacer"></div><span class="count" id="count"></span></div>
+<div id="inputs" class="inputs"></div>
+<details><summary>Chọn đúng tệp nào?</summary>
+<p><b>1.4.0.5</b> · Lấy bản sao Documents/minibrowser_state.json sau khi lưu và đóng ứng dụng. Không chọn bản .bak nếu bản chính vẫn tốt.</p>
+<p><b>6.6.6 và 2.0.0.1</b> · Vào Cài đặt → Quản lý dữ liệu → Tạo bản sao lưu → Xuất sang Tệp. Nếu chỉ có bản sao Documents, xem hướng dẫn về .minicc-active-dataset trước khi lấy JSON.</p>
+<p>Không đọc nội dung media. Tệp và báo cáo đều có thể chứa URL riêng tư. Hãy dùng thư mục cục bộ không đồng bộ đám mây.</p></details>
+<details><summary>Cách hợp nhất và các lựa chọn</summary>
+<p>Chỉ gộp tab có URL giống hệt, kể cả chữ hoa, query và fragment. Một bản lẻ không xóa quan hệ đã biết. Dấu trang cùng URL ở hai thư mục vẫn là hai mục. Mặc định chỉ gộp thư mục cùng UUID, tên và cùng cha đã khớp.</p>
+<label class="line">Nguồn ưu tiên cho thứ tự và tiêu đề ngang nhau <select id="prefer"><option value="0">1.4.0.5</option><option value="1">6.6.6</option><option value="2">2.0.0.1</option></select></label>
+<label class="line"><input type="checkbox" id="joinNames">Gộp cả thư mục khác ID nếu cùng đường dẫn và tên duy nhất trong từng cấp</label>
+<label class="line"><input type="checkbox" id="keepPending">Giữ cả tab đang chờ đóng thay vì áp dụng lệnh đóng khi mở lại</label>
+<p class="muted">Đổi nguồn hoặc tùy chọn sẽ đặt lại các lựa chọn mâu thuẫn. Thứ tự hiển thị nhánh dùng thời gian tạo. Nếu cùng URL có nhiều ngày tạo, ưu tiên bản có đúng quan hệ đã chọn.</p>
+</details>
+<div class="actions row"><button id="run" class="primary" disabled>Chạy thử</button><span class="muted">Chỉ tạo bản xem trước trong bộ nhớ.</span>
+<div class="spacer"></div><button id="reset">Làm lại</button></div><div id="error" role="alert" class="error"></div>
+</section>
+<section id="review" hidden>
+<div class="title"><span class="step">2</span><h2>Đối chiếu kết quả</h2><div class="spacer"></div><button id="report">Lưu báo cáo JSON</button></div>
+<div class="panel" style="margin-top:14px">
+<div id="metrics" class="metrics"></div><p id="dedup"></p><div id="alerts"></div>
+<nav id="nav"></nav>
+<div class="row"><input id="search" type="search" placeholder="Tìm trong mục này" aria-label="Tìm trong mục này"><span id="total" class="count"></span></div>
+<div class="list" id="list"></div>
+<div class="row" style="margin-top:12px"><button id="prev">Trước</button><span class="count" id="page"></span><button id="next">Sau</button></div>
+</div>
+</section>
+<section id="final" hidden>
+<div class="title"><span class="step">3</span><h2>Xuất cho MiniCC 2.3.1</h2></div>
+<p>2.0.0.1 và 2.3.1 dùng chung mã ứng dụng. Chỉ khôi phục vào container mới. Thao tác khôi phục sẽ thay bộ dữ liệu đang được chọn trong MiniCC.</p>
+<p id="blocked" class="error" role="status"></p>
+<label class="line"><input id="approve" type="checkbox">Tôi đã xem kết quả, các mục bị loại và các lựa chọn trước khi xuất.</label>
+<button class="primary" id="save" disabled>Xuất .miniccbackup</button>
+<p id="saved" role="status"></p>
+</section>
+<div class="foot muted">Giữ nhánh mẹ–con, nhóm cũ gắn trên tab và cây dấu trang. Bỏ Kho, media, tag, ghi chú, lịch sử, cài đặt và trạng thái phiên. Nhóm cũ có thể không xuất hiện trong bộ lọc tag của 2.3.1.</div>
+</main>
+<script src="core.js"></script>
+<script src="ui.js"></script>
+</html>
