@@ -64,6 +64,7 @@ struct VaultTimelineEditor: View {
 
     @State private var selectedID: UUID?
     @State private var activeHandle: HandleSide = .start
+    @State private var playhead = 0.0
     @State private var scrubbingTime: Double?
     @State private var isDragging = false
     @State private var isZoomed = false
@@ -331,9 +332,9 @@ struct VaultTimelineEditor: View {
                         }
                     }
 
-                    // Active playhead indicator while scrubbing
-                    if let scrubbingTime {
-                        let px = xForTime(scrubbingTime)
+                    let actual = isDragging ? scrubbingTime ?? playhead : playhead
+                    if actual >= win.lower && actual <= win.upper {
+                        let px = xForTime(actual)
                         Rectangle()
                             .fill(Color.primary)
                             .frame(width: 2, height: trackHeight + 8)
@@ -344,6 +345,16 @@ struct VaultTimelineEditor: View {
                 .frame(height: trackHeight)
             }
             .frame(height: trackHeight)
+            .coordinateSpace(name: "clipTrack")
+            .task {
+                while !Task.isCancelled {
+                    if !isDragging, let t = player?.currentTime().seconds, t.isFinite {
+                        playhead = t
+                        scrubbingTime = nil
+                    }
+                    do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+                }
+            }
 
             Text("Kéo nhanh trên thanh để định vị. Giữ dừng ~0,5 giây ở đầu kéo để phóng to chỉnh ~1 giây.")
                 .font(.caption2)
@@ -383,7 +394,7 @@ struct VaultTimelineEditor: View {
     }
 
     private func dragGesture(for index: Int, side: HandleSide, timeForX: @escaping (CGFloat) -> Double) -> some Gesture {
-        DragGesture(minimumDistance: 0)
+        DragGesture(minimumDistance: 2, coordinateSpace: .named("clipTrack"))
             .onChanged { value in
                 guard ranges.indices.contains(index) else { return }
                 let locX = value.location.x

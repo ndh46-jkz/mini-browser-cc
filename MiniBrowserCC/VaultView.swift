@@ -294,6 +294,9 @@ struct VaultView: View {
                 }
 
                 HStack(spacing: 8) {
+                    if row.media.contains(where: { $0.locator != nil }) || row.grids.contains(where: { $0.capture.locator != nil }) {
+                        Label("Stream", systemImage: "link")
+                    }
                     if videoCount > 0 {
                         Label("\(videoCount)", systemImage: "film")
                     }
@@ -381,6 +384,7 @@ struct VaultView: View {
         error = nil
         store.recoverVault { result in
             if case .failure(let failure) = result { error = failure }
+            else { jobs.reconcile(store: store) }
             reload()
             loading = false
         }
@@ -974,5 +978,61 @@ private actor VaultImageDecoder {
         defer { Diagnostics.shared.end(.vaultDecode, timing) }
         guard let frame = CCCLBImage.thumbnail(jpeg, maxDimension: maxDimension) else { throw VaultError.damaged }
         return frame
+    }
+}
+
+// Shared confirmation for the browser and tab list. Keep the original
+// catalog snapshot for compare-and-swap, even if the tab later navigates.
+final class ShelfShortcut: ObservableObject {
+    @Published var deleting: BrowserStore.Shelf?
+    @Published var reviewing: BrowserStore.Shelf?
+    @Published var error: String?
+
+    func toggle(_ id: UUID, expected: ExactResourceURL, saved: Bool, store: BrowserStore) {
+        guard let intent = store.resourceSaveIntent(for: id), intent.url == expected,
+              saved == (store.resourceReference(for: expected) != nil) else {
+            error = VaultError.stale.message
+            return
+        }
+        if saved {
+            deleting = store.shelves().first { $0.url == expected }
+        } else {
+            store.saveResource(intent) { [weak self] result in
+                if case .failure = result { self?.error = "Không lưu được URL. Kiểm tra trang và dung lượng." }
+            }
+        }
+    }
+}
+
+struct ShelfShortcutPresenter: ViewModifier {
+    @ObservedObject var action: ShelfShortcut
+    let store: BrowserStore
+    func body(content: Content) -> some View {
+        content
+            .alert("Xóa toàn bộ trang khỏi Kho?", isPresented: Binding(
+                get: { action.deleting != nil }, set: { if !$0 { action.deleting = nil } }
+            ), presenting: action.deleting) { row in
+                Button("Vào Kho xem lại") { action.reviewing = row }
+                Button("Xóa toàn bộ", role: .destructive) {
+                    store.changeShelf(row, .erase) { result in
+                        if case .failure(let error) = result { action.error = error.message }
+                    }
+                }
+                Button("Hủy", role: .cancel) {}
+            } message: { row in
+                Text(verbatim: "\(row.url.rawValue)\nXóa vĩnh viễn URL, \(row.ids.count) media, ghi chú và liên kết thẻ. Giữ tab.")
+            }
+            .alert("Kho", isPresented: Binding(get: { action.error != nil }, set: { if !$0 { action.error = nil } })) {
+                Button("Đóng") {}
+            } message: { Text(action.error ?? "") }
+            .sheet(item: $action.reviewing) { row in
+                NavigationStack {
+                    ShelfDetail(store: store, row: row, discovery: nil, canScan: { false },
+                                openSource: { url in
+                                    if store.openVaultSource(url) { action.reviewing = nil }
+                                }, changed: {})
+                        .toolbar { Button("Xong") { action.reviewing = nil } }
+                }
+            }
     }
 }

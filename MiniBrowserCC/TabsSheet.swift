@@ -73,6 +73,7 @@ struct TabsSheet: View {
     let store: BrowserStore
     @ObservedObject private var listChanges: TabListChanges
     @State private var collapsed: Set<UUID>
+    @StateObject private var shelfAction = ShelfShortcut()
     @State private var viewport = TabSheetViewport()
     @State private var jumpTarget: UUID?
     @State private var copyNotice = false
@@ -411,6 +412,7 @@ struct TabsSheet: View {
                         }
                     }
                 }
+                .modifier(ShelfShortcutPresenter(action: shelfAction, store: store))
                 .sheet(item: $editor) { editor in
                     switch editor {
                     case let .group(intent):
@@ -519,6 +521,7 @@ struct TabsSheet: View {
                 requestClose(id, markChecked: checked, dismissOnClose: dismissOnClose)
             },
             chooseGroup: { editor = .group(MetadataIntent(id: id, revision: store.organizerRevision)) },
+            toggleShelf: { saved in shelfAction.toggle(id, expected: tab.exactResourceURL, saved: saved, store: store) },
             editNote: { editor = .note(MetadataIntent(id: id, revision: store.organizerRevision)) },
             detach: {
                 store.commitPendingTabCloses()
@@ -578,6 +581,7 @@ private struct TabListRow: View, Equatable {
     let toggle: () -> Void
     let close: (Bool, Bool) -> Void
     let chooseGroup: () -> Void
+    let toggleShelf: (Bool) -> Void
     let editNote: () -> Void
     let detach: () -> Void
     let openChild: () -> Void
@@ -699,6 +703,7 @@ private struct TabListRow: View, Equatable {
                 editNote()
             }
             if !isHome {
+                Button(isSaved ? "Xóa khỏi Kho" : "Lưu URL vào Kho") { toggleShelf(isSaved) }
                 Button("Đóng & Đã kiểm tra", systemImage: "checkmark.circle") {
                     close(true, true)
                 }

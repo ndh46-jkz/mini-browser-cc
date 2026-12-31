@@ -233,6 +233,7 @@ struct LocalMediaDetail: View {
             }
         }
         .task {
+            guard lease == nil, file == nil else { return }
             let url: URL
             do { url = try PreviewFiles.destination(item) }
             catch { self.error = VaultError.storage.message; return }
@@ -273,6 +274,7 @@ struct LocalMediaDetail: View {
             }
         }
         .onDisappear {
+            guard !showFullscreen && !showFullImage else { return }
             seamTask?.cancel()
             seamTask = nil
             player?.pause()

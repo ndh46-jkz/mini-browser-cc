@@ -12,6 +12,12 @@ enum MediaDiscovery {
     private static let script = Bundle.main.url(forResource: "CCCLBDiscovery", withExtension: "js")
         .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
 
+    private static let quickScript: String? = {
+        guard let script, let url = Bundle.main.url(forResource: "QuickPiP", withExtension: "js"),
+              let actions = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        return script.replacingOccurrences(of: "// QUICK_PLAYBACK_HOOK", with: actions)
+    }()
+
     // The 1.4.5.5 compatibility path uses the page world's DOM properties and
     // the original evaluateJavaScript entry point, independent of expanded discovery.
     static let lightweightDOM = """
@@ -32,7 +38,7 @@ enum MediaDiscovery {
                      token: String = "", selection: Int = -1, blockedPatterns: [String] = [],
                      activeScan: Bool = false, previousURL: String = "",
                      completion: @escaping @MainActor @Sendable (Result<Any, Error>) -> Void) {
-        guard let script else { completion(.failure(CCCLBStop.worker)); return }
+        guard let script = (mode == "quick" || mode == "stopQuick") ? quickScript : Self.script else { completion(.failure(CCCLBStop.worker)); return }
         view.callAsyncJavaScript(script, arguments: ["mode": mode, "directType": directType ?? "",
                                                      "token": token, "selection": selection,
                                                      "blockedPatterns": blockedPatterns, "embedded": frame != nil,

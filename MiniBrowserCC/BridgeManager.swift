@@ -111,7 +111,7 @@ final class BridgeManager: NSObject, WKScriptMessageHandler {
         let accessing = sourceURL.startAccessingSecurityScopedResource()
         defer { if accessing { sourceURL.stopAccessingSecurityScopedResource() } }
         do {
-            let data = try Data(contentsOf: sourceURL)
+            let data = try DataBackup.coordinatedRead(sourceURL) { try Data(contentsOf: $0) }
             guard let script = String(data: data, encoding: .utf8) else {
                 return .failure(ExtensionManifestError.invalidEncoding)
             }

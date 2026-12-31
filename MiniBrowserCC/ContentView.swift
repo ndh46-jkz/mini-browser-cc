@@ -66,6 +66,7 @@ struct ToolbarSheetPresentation {
 struct ContentView: View {
     @EnvironmentObject var store: BrowserStore
     @StateObject private var webController = WebController()
+    @StateObject private var shelfAction = ShelfShortcut()
     @StateObject private var webPool = WebViewPool()
     @State private var networkMonitor = NetworkMonitor()
 
@@ -470,6 +471,7 @@ struct ContentView: View {
             }
 
         }
+        .modifier(ShelfShortcutPresenter(action: shelfAction, store: store))
         .background(QuickStage(pool: webPool).allowsHitTesting(false).accessibilityHidden(true))
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             webPool.shedBackground(except: store.presentedTabID)
@@ -999,7 +1001,7 @@ struct ContentView: View {
         }
         if let id = webPool.activePiPTabID, id != store.presentedTabID {
             Button("Về tab đang phát PiP") {
-                if store.transientSession?.tab.id == id { _ = store.resumeTransient(id) }
+                if let session = store.transientSession, session.tab.id == id { _ = store.resumeTransient(session.id) }
                 else { store.leaveTransient(); _ = store.selectTab(id) }
                 home = nil
             }
@@ -1030,6 +1032,17 @@ struct ContentView: View {
                 }
             }
             if !context.isTemporary {
+                let exact = ExactResourceURL(location)
+                let saved = store.resourceReference(for: exact) != nil
+                let checked = store.checkedEntry(for: location)?.id
+                Button(checked == nil ? "Đánh dấu đã kiểm tra" : "Bỏ đánh dấu đã kiểm tra") {
+                    runURLAction(context) {
+                        if !store.toggleChecked(tabID, expected: exact, previous: checked) { showStaleToolbarContext() }
+                    }
+                }
+                Button(saved ? "Xóa khỏi Kho" : "Lưu URL vào Kho") {
+                    runURLAction(context) { shelfAction.toggle(tabID, expected: exact, saved: saved, store: store) }
+                }
                 Button("Thêm vào nhóm", systemImage: "folder.badge.plus") {
                     runURLAction(context, action: .urlGroupOpen) { groupPickerIntent = MetadataIntent(id: tabID, revision: store.organizerRevision) }
                 }

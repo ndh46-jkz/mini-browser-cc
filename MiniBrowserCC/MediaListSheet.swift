@@ -34,7 +34,7 @@ struct MediaListSheet: View {
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundColor(.primary)
                                     .textSelection(.enabled)
-                                    .lineLimit(4)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                             Spacer(minLength: 4)
                             Button {

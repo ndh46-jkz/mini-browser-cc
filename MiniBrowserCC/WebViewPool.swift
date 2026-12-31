@@ -1,5 +1,6 @@
 // MiniCC — WebViewPool.swift (split from WebViewContainer.swift; PiPLogger removed)
 import Foundation
+import UIKit
 import WebKit
 import Combine
 
@@ -32,6 +33,10 @@ final class WebViewPool: ObservableObject {
                                    liveTabIDs: liveTabIDs, activePiPTabID: activePiPTabID)
         guard tab.id != reader, tab.id != activePiPTabID else {
             onPiPDiagnostic?("Nguồn đã mở. Bật PiP trực tiếp trên tab này."); return
+        }
+        guard tab.exactResourceURL == ExactResourceURL(raw),
+              entries[tab.id]?.url.map({ ExactResourceURL($0.absoluteString) == tab.exactResourceURL }) ?? true else {
+            onPiPDiagnostic?("Tab trùng có URL khác. Hãy chọn lại đúng nguồn."); return
         }
         quickTarget = tab.id
         quickCreated = entries[tab.id] == nil
@@ -475,6 +480,10 @@ final class WebViewPool: ObservableObject {
         let hasRules = !store.blockedAdDomains.isEmpty || !store.blockedMediaPatterns.isEmpty
         for (_, wv) in entries {
             wv.evaluateJavaScript(js, completionHandler: nil)
+            if let id = entries.first(where: { $0.value === wv })?.key,
+               let frame = mediaDiscoveryFrame(for: id, in: wv) {
+                wv.evaluateJavaScript(js, in: frame, in: .page, completionHandler: nil)
+            }
             let ucc = wv.configuration.userContentController
             let kept = ucc.userScripts.filter { !$0.source.contains("minicc-custom-adblock") }
             ucc.removeAllUserScripts()

@@ -152,8 +152,10 @@ extension TabWebCoordinator: WKUIDelegate {
             guard let self, let webView else { return false }
             return self.pageEpoch.value == epoch && self.selectedController(for: webView)?.selectionEpoch == selection
         }
-        webView.evaluateJavaScript("window.__miniccImageAtGesture?.() || null",
-                                   in: gesture?.frame, in: Self.imageWorld) { [weak self, weak webView] result in
+        var delivered = false
+        let deliver: (Result<Any, Error>) -> Void = { [weak self, weak webView] result in
+            guard !delivered else { return }
+            delivered = true
             guard let self, let webView, isCurrent() else {
                 completionHandler(nil)
                 return
@@ -260,5 +262,12 @@ extension TabWebCoordinator: WKUIDelegate {
             }
             completionHandler(config)
         }
+        if linkURL != nil {
+            // A known native link must not wait indefinitely for optional JS.
+            if gesture == nil { deliver(.success(NSNull())); return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.075) { deliver(.success(NSNull())) }
+        }
+        webView.evaluateJavaScript("window.__miniccImageAtGesture?.() || null",
+                                   in: gesture?.frame, in: Self.imageWorld, completionHandler: deliver)
     }
 }

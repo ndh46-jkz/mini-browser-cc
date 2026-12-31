@@ -350,6 +350,13 @@ final class CCCLBController: ObservableObject {
         }
     }
 
+    func displayLocator(_ row: CCCLBCandidate, show: @escaping (String) -> Void) {
+        guard let ticket = lifecycle.ticket, canRead(ticket, at: .selecting) else { return }
+        source.displayLocator(ticket, row: row) { [weak self] raw in
+            if self?.canRead(ticket, at: .selecting) == true { show(raw) }
+        }
+    }
+
     func confirm(candidate index: Int, preset: CCCLBPreset) {
         guard let ticket = lifecycle.ticket, lifecycle.accepts(ticket, phase: .selecting), !confirming,
               let candidate = candidates?.rows.first(where: { $0.index == index && $0.available }) else { return }
@@ -424,8 +431,12 @@ final class CCCLBController: ObservableObject {
         }
         let id = UUID()
         guard lifecycle.load(ticket, worker: id) else { return }
-        vaultIntent = input.allowsSavingPage
-            ? store.vaultIntent(job: ticket.job, tab: input.sourceTab, source: input.sourcePage) : nil
+        if let backup {
+            vaultIntent = backup.intent.flatMap { store.renewVaultIntent($0, job: ticket.job) }
+        } else {
+            vaultIntent = input.allowsSavingPage
+                ? store.vaultIntent(job: ticket.job, tab: input.sourceTab, source: input.sourcePage) : nil
+        }
         // Keep the location watch until dismissal. Every replay obtains a fresh ticket.
         source.discardDiscovery(ticket: ticket)
         self.input = input

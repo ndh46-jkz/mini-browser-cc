@@ -317,13 +317,14 @@ struct VaultMedia: Codable, Identifiable, Equatable {
     let originalBytes: Int
     let parent: UUID?
     enum Compression: String, Codable {
-        case requested, light, interrupted, hot, failed, larger, compressed
+        case requested, light, interrupted, hot, busy, failed, larger, compressed
         var label: String {
             switch self {
             case .requested: return "Giữ gốc theo lựa chọn"
             case .light: return "Bản tải đã nhẹ"
             case .interrupted: return "Giữ gốc sau gián đoạn"
             case .hot: return "Giữ gốc vì máy nóng"
+            case .busy: return "Giữ gốc vì đang lấy khung hình"
             case .failed: return "Giữ gốc vì không nén được"
             case .larger: return "Giữ gốc vì bản nén không nhỏ hơn"
             case .compressed: return "Đã nén"

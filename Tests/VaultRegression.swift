@@ -119,6 +119,7 @@ struct VaultRegression {
         let root = try fresh(fm.temporaryDirectory, "minicc-vault-" + UUID().uuidString)
         defer { try? fm.removeItem(at: root) }
         let fixture = try behavior(in: fresh(root, "v3"), output: CommandLine.arguments.dropFirst().first)
+        try cleanImport(root)
         try txnRecovery(root)
         try cacheRoundTrip(root)
         try mediaCatalog(in: root)
@@ -391,7 +392,23 @@ struct VaultRegression {
         mustFail { try apply(saved, .erase) }
         try apply(owner(a), .move([media.id], owner(b)))
         precondition(owner(b).media[0].source == ExactResourceURL(a) && owner(a).ids.isEmpty)
+        let lateGrid = capture(a)
+        precondition(store.acquireCCCLBDataLease())
+        let lateIntent = store.vaultIntent(job: lateGrid.id, tab: tab.id, source: lateGrid.source)!
+        precondition(!store.beginVideoEncoding())
+        mustFail { try apply(owner(a), .erase) }
+        mustFail { try apply(owner(a), .merge(owner(b))) }
+        store.releaseCCCLBDataLease()
+        precondition(store.beginVideoEncoding())
+        precondition(!store.acquireCCCLBDataLease())
+        store.endVideoEncoding()
         try apply(owner(a), .merge(owner(b)))
+        precondition(store.renewVaultIntent(lateIntent, job: UUID()) == nil)
+        failure(.stale) { try wait { store.saveVault(lateIntent, capture: lateGrid, jpeg: jpeg, completion: $0) }.get() }
+        precondition(store.toggleChecked(tab.id, expected: ExactResourceURL(a), previous: nil))
+        precondition(store.tab(withID: tab.id) != nil)
+        precondition(!store.toggleChecked(tab.id, expected: ExactResourceURL(a), previous: nil))
+        precondition(store.toggleChecked(tab.id, expected: ExactResourceURL(a), previous: store.checkedEntry(for: a)!.id))
         precondition(owner(b).metadata.note == "second" && owner(b).metadata.alternateNotes == ["first"])
         precondition(store.tab(withID: other.id)?.note == "second" && store.tab(withID: tab.id)?.note == nil)
         store.flushSaveState()
@@ -973,6 +990,41 @@ extension VaultRegression {
         precondition(kill(child.processIdentifier, SIGKILL) == 0)
         child.waitUntilExit()
         precondition(child.terminationReason == .uncaughtSignal && child.terminationStatus == SIGKILL)
+    }
+
+    private static func cleanImport(_ root: URL) throws {
+        let source = UUID(), folder = BookmarkFolder(name: "Root", sortOrder: 1)
+        let nested = BookmarkFolder(name: "Nested", parentID: folder.id, sortOrder: 3)
+        let graph = BrowserStore.CleanGraph(pages: [
+            .init(id: source, url: a, title: "A", group: "Main"),
+            .init(id: UUID(), url: b, title: "B", parent: source, group: "Other")
+        ], folders: [folder, nested], links: [.init(title: "Link", urlString: a, folderID: nested.id, sortOrder: 2)])
+        let url = root.appendingPathComponent("clean.miniccbackup")
+        for i in 0...5 {
+            var broken = graph
+            switch i {
+            case 0: broken.pages[1].url = a
+            case 1: broken.pages[0].parent = broken.pages[1].id
+            case 2: broken.folders[0].parentID = nested.id
+            case 3: broken.links[0].folderID = source
+            case 4: broken.pages[1].id = source
+            default: broken.pages[0].url = "file:///invalid"
+            }
+            mustFail { try BrowserStore.makeCleanBackup(broken, at: url) }
+        }
+        try BrowserStore.makeCleanBackup(graph, at: url)
+        let dir = try fresh(root, "clean")
+        let store = BrowserStore(documents: dir)
+        store.flushSaveState()
+        let stage = try waitData { try store.prepareDataRestore(from: url, completion: $0) }
+        try confirmRestore(store, stage.id)
+        let restored = openAfterActivation(dir)
+        precondition(restored.tabs.map(\.urlString) == [a,b] && restored.tabs[0].id != source)
+        precondition(restored.tabs[1].groupRootID == restored.tabs[0].id && restored.tabs[1].groupTag == "Other")
+        precondition(restored.bookmarkFolders[1].parentID == restored.bookmarkFolders[0].id)
+        precondition(restored.bookmarks[0].folderID == restored.bookmarkFolders[1].id && restored.bookmarks[0].sortOrder == 2)
+        precondition(restored.shelves().isEmpty && restored.checkedEntries.isEmpty)
+        print("Clean import remap, graph rejection and sealed restore passed")
     }
 
     private static func backupRestore(in root: URL) throws {

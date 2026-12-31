@@ -3,6 +3,7 @@ import WebKit
 
 struct CCCLBCandidate: Decodable, Identifiable {
     var index: Int
+    var score: Int?
     var initial: [String: Int]?
     var nested: Bool?
     var previous: Bool?
@@ -140,7 +141,7 @@ final class CCCLBSourceReader {
                             return result
                         }
                         guard top.count <= 16, child.count <= 16 else { completion(.failure(.worker)); return }
-                        completion(.success(.init(rows: child + top)))
+                        completion(.success(.init(rows: (child + top).sorted { ($0.score ?? 0) > ($1.score ?? 0) })))
                     } else {
                         MediaDiscovery.read(in: view, mode: "clear", frame: frame, token: ticket.job.uuidString) { _ in }
                         self.probedFrame = nil
@@ -163,6 +164,21 @@ final class CCCLBSourceReader {
         }
         Diagnostics.shared.count(.ccclbDiscoverySuccess)
         return .success(.init(rows: rows))
+    }
+
+    // Retrieve only the selected display value. This never authorizes a
+    // capture and never enters candidate telemetry or persisted reports.
+    func displayLocator(_ ticket: CCCLBLifecycle.Ticket, row: CCCLBCandidate, show: @escaping (String) -> Void) {
+        guard let view = inspectedView, let source = inspectedSource, let current = currentSource(),
+              source.matches(current), ticket.workspace == workspace.id else { return }
+        if attestedDirect { show(source.pageURL.rawValue); return }
+        MediaDiscovery.read(in: view, mode: "locator", frame: row.embedded ? probedFrame : nil,
+                            token: ticket.job.uuidString, selection: row.index % 16) { [weak self, weak view] result in
+            guard let self, let view, self.inspectedView === view, let current = self.currentSource(),
+                  source.matches(current), case .success(let value) = result,
+                  let raw = value as? String, MediaDiscovery.httpURL(raw) != nil else { return }
+            show(raw)
+        }
     }
 
     func confirm(ticket: CCCLBLifecycle.Ticket, candidate: CCCLBCandidate, preset: CCCLBPreset,

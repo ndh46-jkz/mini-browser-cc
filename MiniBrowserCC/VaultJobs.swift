@@ -6,7 +6,7 @@ import CoreTransferable
 import UniformTypeIdentifiers
 import UIKit
 
-private struct ImportedPhoto: Transferable {
+struct ImportedPhoto: Transferable {
     let url: URL
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(importedContentType: .image) { source in
@@ -238,7 +238,13 @@ final class VaultJobs: ObservableObject {
         run(store: store, draft: nil) { timing in
             defer { store.finishProduction(id) }
             Diagnostics.shared.point(.mediaRetry, in: timing)
-            try await self.commit(pending, store: store, owner: owner, timing: timing)
+            if pending.draft, let owner {
+                let bound = try store.bindDraft(pending, to: owner, in: self.folder)
+                self.pending = bound
+                try await self.commit(bound, store: store, owner: nil, timing: timing)
+            } else {
+                try await self.commit(pending, store: store, owner: nil, timing: timing)
+            }
         }
     }
 
@@ -286,7 +292,7 @@ final class VaultJobs: ObservableObject {
             try fm.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
             try fm.createDirectory(at: folder, withIntermediateDirectories: false)
             occupied = true
-            let engine = VaultEngine(folder: folder, row: row, operation: timing) { [weak self] label, value in
+            let engine = VaultEngine(folder: folder, row: row, operation: timing, coordinator: store) { [weak self] label, value in
                 Task { @MainActor in
                     guard self?.operation == id else { return }
                     if self?.status != label { self?.status = label }
@@ -554,7 +560,7 @@ struct VaultImportView: View {
                 return
             }
             if detected == ExactResourceURL(link), let discovery {
-                discovery.confirmDownload(link) { url in
+                discovery.confirmDownload(link) { url, firstParty in
                     guard let url, let view = discovery.webView, canScan(), authorized(),
                           ExactResourceURL(raw) == ExactResourceURL(link) else {
                         jobs.status = "Nguồn đã thay đổi hoặc không hỗ trợ tải. Dò lại video."; return
@@ -563,9 +569,9 @@ struct VaultImportView: View {
                     let startVerified = { (cookies: [HTTPCookie]) in
                         guard canScan(), authorized(), view.url == page, discovery.webView === view,
                               ExactResourceURL(raw) == ExactResourceURL(link) else { return }
-                        jobs.start(.web(link, video, original, MediaAccess(page: page, cookies: cookies)), row: row, store: store)
+                        jobs.start(.web(link, video, original, MediaAccess(page: firstParty ? page : nil, cookies: cookies)), row: row, store: store)
                     }
-                    if let page, MediaAccess.sameOrigin(page, url) {
+                    if firstParty, let page, MediaAccess.sameOrigin(page, url) {
                         view.configuration.websiteDataStore.httpCookieStore.getAllCookies(startVerified)
                     } else { startVerified([]) }
                 }

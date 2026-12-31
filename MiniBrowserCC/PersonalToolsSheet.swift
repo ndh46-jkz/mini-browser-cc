@@ -42,6 +42,7 @@ private struct PersonalToolsSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                NavigationLink("Ảnh riêng") { AlbumView(parent: nil) }
                 Section {
                     NavigationLink {
                         CCCLBWorkspaceView(workspace: workspace, presentation: presentation, currentSource: currentSource,

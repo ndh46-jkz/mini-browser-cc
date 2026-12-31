@@ -111,17 +111,19 @@ final class WebController: ObservableObject {
         }
     }
 
-    func confirmDownload(_ link: String, completion: @escaping (URL?) -> Void) {
+    func confirmDownload(_ link: String, completion: @escaping (URL?, Bool) -> Void) {
         let key = ExactResourceURL(link)
         guard let id = mediaRequestID, let view = mediaRequestView, let hit = evidence[key] else {
-            completion(nil); return
+            completion(nil, false); return
         }
         MediaDiscovery.read(in: view, mode: "download", frame: hit.frame,
                             token: id.uuidString, selection: hit.index) { [weak self] result in
             guard self?.mediaRequestID == id, case .success(let raw) = result,
                   let answer = raw as? [String: Any], let exact = answer["url"] as? String,
-                  ExactResourceURL(exact) == key else { completion(nil); return }
-            completion(URL(string: exact))
+                  ExactResourceURL(exact) == key else { completion(nil, false); return }
+            let document = (answer["documentURL"] as? String).flatMap { URL(string: $0) }
+            let firstParty = document.flatMap { doc in view.url.map { MediaAccess.sameOrigin(doc, $0) } } ?? false
+            completion(URL(string: exact), firstParty)
         }
     }
 

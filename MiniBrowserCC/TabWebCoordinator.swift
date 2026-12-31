@@ -6,6 +6,12 @@ import WebKit
 final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     var tab: BrowserTab
     var initialChildNavigation: WKNavigation?
+    // Prefer WebKit's native back/forward cache (including form state).
+    // Keep only an offset for the immediately preceding document. Never
+    // collect form values or replay state by URL across navigation entries.
+    private weak var backItem: WKBackForwardListItem?
+    private var backOffset: CGFloat = 0
+    private var returning = false
     private var initialChildHistory = InitialChildHistory<WKBackForwardListItem>()
 
     func isAtInitialChildItem(_ view: WKWebView) -> Bool {
@@ -296,6 +302,12 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
               let store = bridge?.store else {
             decisionHandler(.allow)
             return
+        }
+        returning = action.navigationType == .backForward
+        if !returning, action.navigationType != .reload, !webView.isLoading,
+           let item = webView.backForwardList.currentItem, item.url != url {
+            backItem = item
+            backOffset = webView.scrollView.contentOffset.y
         }
         proposedPromotion = nil
         let isRestore = restoredTarget == url && action.navigationType == .other
@@ -606,6 +618,21 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
             initialChildHistory.recordInitial(webView.backForwardList.currentItem)
             initialChildNavigation = nil
         }
+        if returning, let item = backItem, webView.backForwardList.currentItem === item, backOffset > 0 {
+            let epoch = pageEpoch.value
+            let y = backOffset
+            DispatchQueue.main.async { [weak self, weak webView] in
+                guard let self, self.pageEpoch.value == epoch, let webView,
+                      self.selectedController(for: webView) != nil,
+                      webView.backForwardList.currentItem === item else { return }
+                let scroll = webView.scrollView
+                if !scroll.isDragging && !scroll.isDecelerating && scroll.contentOffset.y <= 0 &&
+                    scroll.contentSize.height - scroll.bounds.height >= y {
+                    scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: y), animated: false)
+                }
+            }
+        }
+        returning = false
         if let ctrl = selectedController(for: webView) {
             ctrl.cancelStallTimer()
             if let code = ctrl.lastHTTPStatus, code >= 400 {

@@ -1088,6 +1088,8 @@ final class BrowserStore: ObservableObject {
     private(set) var missingVaultFiles = Set<UUID>()
     private var vaultBusy = false
     private var producing = Set<ResourceID>()
+    private var captureOwner: ResourceID?
+    private var captureEpoch = [ExactResourceURL: UUID]()
 
     func beginProduction(_ owner: ResourceID) -> Bool {
         guard !vaultBusy, !dataRestartRequired, dataOperation == nil else { return false }
@@ -1156,6 +1158,7 @@ final class BrowserStore: ObservableObject {
     private func releaseTemporaryMetadata(at url: ExactResourceURL) {
         guard let count = metadataLeases[url] else { return }
         metadataLeases[url] = count > 1 ? count - 1 : nil
+        if metadataLeases[url] == nil { captureEpoch[url] = nil }
         pruneSessionMetadata(at: url)
     }
 
@@ -1736,6 +1739,15 @@ final class BrowserStore: ObservableObject {
     private var preparedRestore: DataBackup.Prepared?
     private var validatingRestoreCommit = false
     private var ccclbDataLease = false
+    private var videoEncoding = false
+
+    func beginVideoEncoding() -> Bool {
+        guard !ccclbDataLease, !videoEncoding else { return false }
+        videoEncoding = true
+        return true
+    }
+
+    func endVideoEncoding() { videoEncoding = false }
     // Only accessed during startup/recovery and on the serial save queue.
     private var lastValidData: Data?
     private var lastValidMetadataVersion: Int?
@@ -2600,6 +2612,15 @@ final class BrowserStore: ObservableObject {
         publishUndoFeedback()
         scheduleUndoExpiry(at: now)
         return restored
+    }
+
+    @discardableResult
+    func toggleChecked(_ id: TabID, expected: ExactResourceURL, previous: UUID?) -> Bool {
+        guard let tab = tab(withID: id), !tab.isHome, !pendingDeletedIDs.contains(id),
+              tab.exactResourceURL == expected, checkedEntry(for: expected.rawValue)?.id == previous else { return false }
+        if let previous { deleteCheckedEntry(previous) }
+        else { showCheckedToast(for: upsertCheckedEntry(for: tab, note: nil)) }
+        return true
     }
 
     func deleteCheckedEntry(_ id: UUID) {
@@ -5269,12 +5290,14 @@ extension BrowserStore {
         let id: UUID
         let source: ExactResourceURL
         fileprivate weak var owner: BrowserStore?
+        fileprivate let epoch: UUID?
         fileprivate var completed = false
         fileprivate var requested = false
 
         fileprivate init(id: UUID, source: ExactResourceURL, owner: BrowserStore) {
             self.id = id
             self.source = source
+            self.epoch = owner.captureEpoch[source]
             self.owner = owner
         }
 
@@ -5319,8 +5342,16 @@ extension BrowserStore {
         precondition(Thread.isMainThread)
         guard !isLoadingState, !recoveryRequired, !pendingDeletedIDs.contains(tab),
               let current = self.tab(withID: tab), !current.isHome, current.exactResourceURL == source else { return nil }
+        if ccclbDataLease { captureOwner = savedResources[source]?.id }
         retainTemporaryMetadata(at: source)
         return VaultIntent(id: job, source: source, owner: self)
+    }
+
+    func renewVaultIntent(_ old: VaultIntent, job: UUID) -> VaultIntent? {
+        guard old.owner === self, old.epoch == captureEpoch[old.source], !dataRestartRequired else { return nil }
+        if ccclbDataLease { captureOwner = savedResources[old.source]?.id }
+        retainTemporaryMetadata(at: old.source)
+        return VaultIntent(id: job, source: old.source, owner: self)
     }
 
     func vaultRows() -> [VaultRow] {
@@ -5367,7 +5398,7 @@ extension BrowserStore {
                    completion: @escaping (Result<Void, VaultError>) -> Void) {
         precondition(Thread.isMainThread)
         diagnostics.count(.vaultSaveRequested)
-        guard intent.owner === self, capture.id == intent.id, capture.source == intent.source,
+        guard intent.owner === self, intent.epoch == captureEpoch[intent.source], capture.id == intent.id, capture.source == intent.source,
               capture.isValid else { completion(.failure(.stale)); return }
         if intent.completed { completion(.success(())); return }
         if let existing = vaultAssets[capture.id] {
@@ -5672,6 +5703,11 @@ extension BrowserStore {
             switch pending.mutation {
             case .edit(let change):
                 usesMediaSchema = true
+                for url in change.affectedURLs where metadataLeases[url] != nil {
+                    if let previous = savedResources[url], previous.id != change.resources[url]?.id {
+                        captureEpoch[url] = UUID()
+                    }
+                }
                 savedResources = change.resources
                 for key in resourceMetadata.keys.filter({ change.resources[$0] != nil }) { resourceMetadata[key] = nil }
                 vaultSnapshotCache = change.grids
@@ -5761,12 +5797,12 @@ extension BrowserStore {
     }
 
     func acquireCCCLBDataLease() -> Bool {
-        guard !ccclbDataLease, dataOperation == nil, !dataRestartRequired else { return false }
+        guard !ccclbDataLease, !videoEncoding, dataOperation == nil, !dataRestartRequired else { return false }
         ccclbDataLease = true
         return true
     }
 
-    func releaseCCCLBDataLease() { ccclbDataLease = false }
+    func releaseCCCLBDataLease() { ccclbDataLease = false; captureOwner = nil }
 
     private static func backupCatalog(_ data: Data) throws -> DataBackup.Catalog {
         let snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
@@ -5810,7 +5846,7 @@ extension BrowserStore {
             guard restoring, !vaultRootPresent(),
                   !recoveryRequired || backupTabCount != nil else { throw DataManagementError.storage }
         }
-        guard dataOperation == nil, !vaultBusy, !ccclbDataLease else { throw DataManagementError.busy }
+        guard dataOperation == nil, !vaultBusy, !ccclbDataLease, !restoring || producing.isEmpty else { throw DataManagementError.busy }
         guard inspecting || vaultReservations.isEmpty else { throw DataManagementError.pending }
         if requireDurable, !recoveryRequired { try requireQuiescentDataset() }
         let token = DataOperationCancellation()
@@ -6298,7 +6334,7 @@ extension BrowserStore {
         guard let record = resources[row.url], record.id == row.id, record.metadata == row.metadata else {
             throw VaultError.stale
         }
-        if producing.contains(row.id) {
+        if producing.contains(row.id) || captureOwner == row.id {
             switch action {
             case .erase, .merge: throw VaultError.busy
             default: break
@@ -6542,6 +6578,21 @@ extension BrowserStore {
         }
     }
 
+    func bindDraft(_ receipt: PendingMedia, to id: ResourceID, in folder: URL) throws -> PendingMedia {
+        guard receipt.draft, let row = shelves().first(where: { $0.id == id && $0.url == receipt.source })
+        else { throw VaultError.stale }
+        let outputs = try receipt.outputs(in: folder).map { item, file -> (VaultMedia, URL) in
+            var assigned = item
+            assigned.resourceID = id
+            return (assigned, file)
+        }
+        // Persist confirmed ownership *before* installing any links. A crash
+        // after the catalog write must reconcile against the confirmed ID.
+        let bound = PendingMedia(row: row, outputs: outputs, replacing: nil, skipped: receipt.skipped)
+        try bound.persist(in: folder)
+        return bound
+    }
+
     func commitPending(_ receipt: PendingMedia, folder: URL, confirmedDraftOwner: ResourceID? = nil,
                        cancellation: DataOperationCancellation?, completion: @escaping (Result<Void, VaultError>) -> Void) {
         do {
@@ -6572,5 +6623,79 @@ extension BrowserStore.Shelf {
         let names = (metadata.tagIDs ?? []).compactMap { tags[$0] }
         let terms = [url.rawValue, metadata.note ?? ""] + metadata.alternateNotes + names
         return Self.fold(terms.joined(separator: "\n"))
+    }
+}
+
+// One already-resolved graph in, a normal sealed-restore input out. This
+// receiver has no access to live state and never chooses a duplicate winner.
+extension BrowserStore {
+    struct CleanGraph: Codable {
+        struct Page: Codable {
+            var id: UUID
+            var url: String
+            var title: String
+            var parent: UUID?
+            var group: String?
+        }
+        var pages: [Page]
+        var folders: [BookmarkFolder]
+        var links: [BookmarkItem]
+    }
+
+    static func makeCleanBackup(_ graph: CleanGraph, at destination: URL) throws {
+        guard !graph.pages.isEmpty, graph.pages.count <= 100_000,
+              graph.folders.count + graph.links.count <= 100_000 else { throw DataManagementError.invalid }
+        let ids = graph.pages.map(\.id) + graph.folders.map(\.id) + graph.links.map(\.id)
+        guard Set(ids).count == ids.count else { throw DataManagementError.invalid }
+        let map = Dictionary(uniqueKeysWithValues: ids.map { ($0, UUID()) })
+        func valid(_ raw: String) -> Bool {
+            guard let url = URLComponents(string: raw), ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+                  url.host?.isEmpty == false, url.user == nil, url.password == nil, url.url != nil else { return false }
+            return true
+        }
+        let roots = Set(graph.pages.filter { $0.parent == nil }.map(\.id))
+        var seen = Set<ExactResourceURL>()
+        let tabs = try graph.pages.map { page -> BrowserTab in
+            guard valid(page.url), seen.insert(ExactResourceURL(page.url)).inserted,
+                  page.parent.map(roots.contains) ?? true else { throw DataManagementError.invalid }
+            return BrowserTab(id: map[page.id]!, urlString: page.url, title: page.title,
+                              groupRootID: page.parent.flatMap { map[$0] }, groupTag: page.group)
+        }
+        let parents = Dictionary(uniqueKeysWithValues: graph.folders.map { ($0.id, $0.parentID) })
+        // Validate before remapping so a missing parent never becomes a root.
+        func checkParent(_ id: UUID?) throws {
+            var cursor = id
+            var path = Set<UUID>()
+            while let next = cursor {
+                guard let parent = parents[next], path.insert(next).inserted, path.count <= 128 else {
+                    throw DataManagementError.invalid
+                }
+                cursor = parent
+            }
+        }
+        let folders = try graph.folders.map { value -> BookmarkFolder in
+            try checkParent(value.id)
+            return BookmarkFolder(id: map[value.id]!, name: value.name,
+                                  parentID: value.parentID.flatMap { map[$0] }, sortOrder: value.sortOrder)
+        }
+        var linksByFolder = [UUID?: Set<ExactResourceURL>]()
+        let items = try graph.links.map { value -> BookmarkItem in
+            try checkParent(value.folderID)
+            guard valid(value.urlString), linksByFolder[value.folderID, default: []].insert(ExactResourceURL(value.urlString)).inserted else { throw DataManagementError.invalid }
+            return BookmarkItem(id: map[value.id]!, title: value.title, urlString: value.urlString,
+                                folderID: value.folderID.flatMap { map[$0] }, sortOrder: value.sortOrder)
+        }
+        let snapshot = Snapshot(tabs: tabs, activeTabID: tabs.first?.id, checkedEntries: [], adBlockMode: .medium,
+                                bookmarks: items, bookmarkFolders: folders, tagCatalog: [], tabMetadataVersion: 1,
+                                visitedHashes: [:])
+        let state = try JSONEncoder().encode(snapshot)
+        let catalog = try backupCatalog(state)
+        let directory = destination.deletingLastPathComponent()
+        let partial = directory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: partial) }
+        _ = try DataBackup.create(at: partial, state: state, catalog: catalog, source: VaultStorage(documents: directory),
+                                  version: "2.0.0.3", build: "2000003", cancellation: DataOperationCancellation(),
+                                  decode: backupCatalog)
+        try FileManager.default.moveItem(at: partial, to: destination)
     }
 }

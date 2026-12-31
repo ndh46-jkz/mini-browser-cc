@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct CCCLBWorkspaceView: View {
     @StateObject private var controller: CCCLBController
     @State private var preset: CCCLBPreset = .sixteen
+    @State private var displayURL: (Int, String)?
     @State private var candidate: Int?
     @State private var removing = false
     @State private var resetting = false
@@ -208,6 +209,17 @@ struct CCCLBWorkspaceView: View {
                         Label(candidateTitle(row), systemImage: selected == row.index ? "largecircle.fill.circle" : "circle")
                     }
                     .disabled(!row.available)
+                    if selected == row.index {
+                        Text(verbatim: displayURL?.0 == row.index ? displayURL?.1 ?? "" : "…")
+                            .font(.caption2).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            .onAppear {
+                                displayURL = nil
+                                controller.displayLocator(row) { raw in
+                                    if selected == row.index { displayURL = (row.index, raw) }
+                                }
+                            }
+                            .onDisappear { if displayURL?.0 == row.index { displayURL = nil } }
+                    }
                 }
                 if let problem { Text(problem).foregroundStyle(.orange) }
                 Button("Lấy khung") {

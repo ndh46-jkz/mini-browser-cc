@@ -443,7 +443,7 @@
 
     function compose(frames) {
         const first = state.shots.find(shot => shot.canvas);
-        const [, , w, h] = crop(first.canvas);
+        const [, , w, h] = crop(state.base || first.canvas);
         const count = frames.length;
         const cols = lab.layout === 'embedded' ? 6 : lab.layout === 'portrait' ? count / 2 : 4;
         const rows = Math.ceil(count / cols);
@@ -512,7 +512,9 @@
                 if (bytes > 3800000 || !jpeg.startsWith('data:image/jpeg;base64,')) return '';
                 tiles.push({ time, status, jpeg, sig: Array.from(shot.sig) });
             }
-            const payload = JSON.stringify({ duration, box: state.box, tiles });
+            const first = state.shots.find(shot => shot.canvas).canvas;
+            state.base ??= {width:first.width, height:first.height};
+            const payload = JSON.stringify({ duration, box: state.box, base:state.base, tiles });
             return payload.length <= 4000000 ? payload : '';
         } catch { return ''; }
     }
@@ -539,6 +541,7 @@
             if (!verified) fail('sourceChanged');
         }
         state.box = seed.box;
+        state.base = seed.base;
         for (const [i, tile] of seed.tiles.entries()) {
             if (state.stop) fail('cancel');
             if (tile.status !== 'valid') {

@@ -9,6 +9,7 @@ enum MediaIssue: String, Error {
     case source = "Nguồn bị chặn hoặc không phải HTTPS hợp lệ. Hãy dò lại."
     case container = "Tệp không phải video MP4/MOV. Kiểm tra liên kết và đăng nhập."
     case verification = "Không xác minh được video hoặc âm thanh. Kiểm tra nguồn và DRM."
+    case busy = "Đang lấy khung hình. Thử nén lại sau."
     case network = "Kết nối bị gián đoạn. Kiểm tra mạng và thử lại."
     case expired = "HTTP 401/403/410. Đăng nhập hoặc dò lại liên kết đã hết hạn."
     case http = "Máy chủ từ chối hoặc trả về một phần tệp. Dò lại nguồn."
@@ -110,6 +111,7 @@ struct VaultEngine {
     let folder: URL
     let row: BrowserStore.Shelf
     var operation: Diagnostics.Timing? = nil
+    var coordinator: BrowserStore? = nil
     var makeSession: (AVAsset, String) -> AVAssetExportSession? = {
         AVAssetExportSession(asset: $0, presetName: $1)
     }
@@ -140,7 +142,11 @@ struct VaultEngine {
         }
         try Task.checkCancellation()
         let locator = ExactResourceURL(raw)
-        if !video { return try image(file, locator: locator) }
+        if !video {
+            let output = try image(file, locator: locator)
+            try PendingMedia(row: row, outputs: [output], replacing: nil, skipped: []).persist(in: folder)
+            return output
+        }
         progress("Xác minh video đã tải", 0)
         let asset: AVURLAsset
         do { asset = try Self.video(file) }
@@ -169,7 +175,11 @@ struct VaultEngine {
                 source.0.compression = .larger
             } catch {
                 try Task.checkCancellation()
-                source.0.compression = (error as? MediaIssue) == .heat ? .hot : .failed
+                switch error as? MediaIssue {
+                case .heat: source.0.compression = .hot
+                case .busy: source.0.compression = .busy
+                default: source.0.compression = .failed
+                }
             }
         }
         progress("Giữ bản tải đã xác minh", 1)
@@ -301,8 +311,10 @@ struct VaultEngine {
             let file = try await encode(composition, high: high, passthrough: !compress)
             if group.count == 1, group[0].start == 0, group[0].end == asset.duration.seconds,
                try Self.size(file) >= item.bytes { throw MediaIssue.larger }
-            outputs.append(try record(file, format: .mp4, input: item.bytes, locator: item.locator,
-                                      duration: Self.localAsset(file).duration.seconds, parent: item))
+            var result = try record(file, format: .mp4, input: item.bytes, locator: item.locator,
+                                    duration: Self.localAsset(file).duration.seconds, parent: item)
+            if compress { result.0.compression = .compressed }
+            outputs.append(result)
         }
         return outputs
     }
@@ -314,6 +326,21 @@ struct VaultEngine {
     }
 
     private func encode(_ asset: AVAsset, high: Bool, passthrough: Bool) async throws -> URL {
+        if !passthrough, let coordinator {
+            guard await MainActor.run(body: { coordinator.beginVideoEncoding() }) else { throw MediaIssue.busy }
+            do {
+                let file = try await export(asset, high: high, passthrough: false)
+                await MainActor.run { coordinator.endVideoEncoding() }
+                return file
+            } catch {
+                await MainActor.run { coordinator.endVideoEncoding() }
+                throw error
+            }
+        }
+        return try await export(asset, high: high, passthrough: passthrough)
+    }
+
+    private func export(_ asset: AVAsset, high: Bool, passthrough: Bool) async throws -> URL {
         let timing = Diagnostics.shared.begin(in: operation)
         defer { Diagnostics.shared.end(.mediaCompress, timing) }
         let duration = asset.duration.seconds
