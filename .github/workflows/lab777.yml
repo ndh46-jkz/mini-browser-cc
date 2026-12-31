@@ -1,0 +1,45 @@
+name: MiniCC 777 independent Apple QA
+on:
+  push:
+    branches: ['lab/777-independent']
+    paths:
+      - '.github/workflows/lab777.yml'
+      - 'MiniBrowserCC/**'
+      - 'project.yml'
+      - 'Tests/**'
+      - 'Tools/qa777.sh'
+      - 'Tools/verify777.py'
+permissions:
+  contents: read
+concurrency:
+  group: lab-777-independent
+  cancel-in-progress: true
+jobs:
+  candidate:
+    if: github.repository == 'ndh46-jkz/mini-browser-cc' && github.event.repository.private == false && github.ref == 'refs/heads/lab/777-independent'
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify Apple tools
+        run: |
+          xcodebuild -version
+          command -v xcodegen || brew install xcodegen
+          command -v ffmpeg || brew install ffmpeg
+      - name: Build and test independent source
+        run: bash Tools/qa777.sh
+      - name: Retain tested unsigned IPA and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiniCC-7.7.7-7070700
+          if-no-files-found: error
+          retention-days: 5
+          path: |
+            build-777.*/*.ipa
+            build-777.*/*.json
+            build-777.*/*.txt
