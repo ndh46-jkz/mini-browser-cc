@@ -706,6 +706,7 @@ struct VaultView: View {
             kind: filterState.kind,
             domain: filterState.domain,
             tags: filterState.tags,
+            tagMatch: filterState.tagMatch,
             hasNote: filterState.hasNote,
             hasTags: filterState.hasTags,
             duration: filterState.durationRange,

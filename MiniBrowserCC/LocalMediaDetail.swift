@@ -19,36 +19,72 @@ private enum PreviewFiles {
     }
 }
 
+private final class VaultThumbCache {
+    static let shared = VaultThumbCache()
+    private let cache = NSCache<NSString, UIImage>()
+    private var memoryObserver: NSObjectProtocol?
+
+    private init() {
+        cache.countLimit = 80
+        cache.totalCostLimit = 12 * 1024 * 1024
+        memoryObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.cache.removeAllObjects()
+        }
+    }
+
+    deinit {
+        if let memoryObserver {
+            NotificationCenter.default.removeObserver(memoryObserver)
+        }
+    }
+
+    private func key(_ id: UUID, maxPixelSize: Int) -> NSString {
+        "\(id.uuidString)_\(maxPixelSize)" as NSString
+    }
+
+    func image(id: UUID, maxPixelSize: Int) -> UIImage? {
+        cache.object(forKey: key(id, maxPixelSize: maxPixelSize))
+    }
+
+    func store(_ image: UIImage, id: UUID, maxPixelSize: Int, cost: Int) {
+        cache.setObject(image, forKey: key(id, maxPixelSize: maxPixelSize), cost: max(1, cost))
+    }
+}
+
 private actor VaultThumbnails {
     static let shared = VaultThumbnails()
-    private let cache = NSCache<NSUUID, UIImage>()
 
-    func image(_ item: VaultMedia, storage: VaultStorage) throws -> UIImage {
-        if let image = cache.object(forKey: item.id as NSUUID) { return image }
+    func image(_ item: VaultMedia, storage: VaultStorage, maxPixelSize: Int = 192) throws -> UIImage {
+        let maxPixel = max(32, min(512, maxPixelSize))
+        if let cached = VaultThumbCache.shared.image(id: item.id, maxPixelSize: maxPixel) { return cached }
         try Task.checkCancellation()
         let path = try PreviewFiles.destination(item)
         try storage.previewLink(item, at: path)
         defer { try? FileManager.default.removeItem(at: path) }
+        try Task.checkCancellation()
         let frame: CGImage
         if item.video {
             try VaultEngine.requireMovieHeader(path)
             let generator = AVAssetImageGenerator(asset: VaultEngine.localAsset(path))
             generator.appliesPreferredTrackTransform = true
-            generator.maximumSize = CGSize(width: 192, height: 192)
+            generator.maximumSize = CGSize(width: maxPixel, height: maxPixel)
             frame = try generator.copyCGImage(at: .zero, actualTime: nil)
         } else {
             guard let source = CGImageSourceCreateWithURL(path as CFURL, nil),
                   let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 192
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixel
                   ] as CFDictionary) else { throw VaultError.damaged }
             frame = thumb
         }
+        try Task.checkCancellation()
         let result = UIImage(cgImage: frame)
-        cache.countLimit = 80
-        cache.totalCostLimit = 8 * 1024 * 1024
-        cache.setObject(result, forKey: item.id as NSUUID, cost: frame.bytesPerRow * frame.height)
+        VaultThumbCache.shared.store(result, id: item.id, maxPixelSize: maxPixel, cost: frame.bytesPerRow * frame.height)
         return result
     }
 }
@@ -60,6 +96,7 @@ struct MediaThumb: View {
     var fit: Bool = false
     var cornerRadius: CGFloat = 8
     var showPlayOverlay: Bool = true
+    var maxPixelSize: Int = 192
     @State private var image: UIImage?
 
     var body: some View {
@@ -93,10 +130,10 @@ struct MediaThumb: View {
         }
         .frame(width: size.width, height: size.height)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
-        .task(id: item.id) {
+        .task(id: "\(item.id.uuidString)_\(maxPixelSize)") {
             image = nil
             guard let storage = try? store.previewStorage(item) else { return }
-            let result = try? await VaultThumbnails.shared.image(item, storage: storage)
+            let result = try? await VaultThumbnails.shared.image(item, storage: storage, maxPixelSize: maxPixelSize)
             if !Task.isCancelled { image = result }
         }
     }

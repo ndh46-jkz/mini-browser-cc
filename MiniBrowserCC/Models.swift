@@ -3539,7 +3539,7 @@ final class BrowserStore: ObservableObject {
             bookmarkFolders: bookmarkFolders.isEmpty ? nil : bookmarkFolders,
             showMediaFloatingButton: showMediaFloatingButton,
             customGroups: nil,
-            tagCatalog: tagCatalog,
+            tagCatalog: edit?.tagCatalog ?? tagCatalog,
             tabMetadataVersion: modern ? 6 : vaultSchema ? Self.vaultSchemaVersion : (catalogSchema ? 3 : (extendedSession ? 2 : 1)),
             sessionResourceMetadata: records.isEmpty ? nil : records,
             savedResources: catalog,
@@ -5721,6 +5721,9 @@ extension BrowserStore {
                 let projectionChanges = change.affectedURLs.filter {
                     savedResources[$0] != change.resources[$0] && urlIndex.byExact[$0] != nil
                 }
+                if let updatedCatalog = change.tagCatalog {
+                    tagCatalog = updatedCatalog
+                }
                 savedResources = change.resources
                 for key in change.affectedURLs where change.resources[key] != nil { resourceMetadata[key] = nil }
                 vaultSnapshotCache = change.grids
@@ -6320,6 +6323,7 @@ extension BrowserStore {
         case batch([Shelf], ShelfBatch)
         case rename(ExactResourceURL), merge(Shelf), move(Set<UUID>, Shelf)
         case remove(Set<UUID>), erase, annotate(ResourceMetadata)
+        case annotateWithNewTags(ResourceMetadata, [String])
         case add([(VaultMedia, URL)], replacing: UUID?)
     }
 
@@ -6327,6 +6331,7 @@ extension BrowserStore {
         var resources: [ExactResourceURL: SavedResource]
         var grids: [VaultAsset]
         var media: [VaultMedia]
+        var tagCatalog: [TabTag]?
         var affectedURLs = Set<ExactResourceURL>()
         var renameDestination: ExactResourceURL?
         var ordered: [SavedResource] {
@@ -6402,6 +6407,31 @@ extension BrowserStore {
         case .annotate(let value):
             guard value.alternateNotes == row.metadata.alternateNotes else { throw VaultError.invalid }
             next.resources[row.url]?.metadata = value
+        case .annotateWithNewTags(let value, let rawNewTags):
+            guard value.alternateNotes == row.metadata.alternateNotes else { throw VaultError.invalid }
+            var updatedCatalog = tagCatalog
+            var orderedIDs = value.tagIDs ?? []
+            var added = false
+            for raw in rawNewTags {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                if let existing = updatedCatalog.first(where: {
+                    $0.name.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(trimmed) == .orderedSame
+                }) {
+                    if !orderedIDs.contains(existing.id) { orderedIDs.append(existing.id) }
+                } else {
+                    let tag = TabTag(id: UUID(), name: trimmed)
+                    updatedCatalog.append(tag)
+                    orderedIDs.append(tag.id)
+                    added = true
+                }
+            }
+            let validIDs = Set(updatedCatalog.map(\.id))
+            guard orderedIDs.allSatisfy(validIDs.contains) else { throw VaultError.invalid }
+            var updated = value
+            updated.tagIDs = orderedIDs.isEmpty ? nil : orderedIDs
+            next.resources[row.url]?.metadata = updated
+            if added { next.tagCatalog = updatedCatalog }
         case .rename(let url):
             guard VaultCapture.validSource(url), savedResources[url] == nil, resourceMetadata[url] == nil else {
                 throw VaultError.invalid
@@ -6764,12 +6794,60 @@ extension BrowserStore {
 // process-local, with one seed per browsing session and stable resource IDs.
 struct VaultQuery {
     enum Scope { case all, url, note, tag }
+    enum TagMatch: String, CaseIterable { case all = "Tất cả", any = "Bất kỳ" }
     enum Order: String, CaseIterable { case latest = "Mới nhất", oldest = "Cũ nhất", bytes = "Dung lượng", duration = "Thời lượng", random = "Ngẫu nhiên" }
+
+    struct BytesRangeParse: Equatable {
+        let range: ClosedRange<Int>?
+        let error: String?
+    }
+
+    static let maxFilterMB: Double = 32_000
+    private static let bytesPerMB: Double = 1_000_000
+
+    static func parseBytesRange(minMB: String, maxMB: String) -> BytesRangeParse {
+        enum Field { case empty, valid(Double), invalid(String) }
+        func parse(_ raw: String, label: String) -> Field {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return .empty }
+            let normalized = trimmed.replacingOccurrences(of: ",", with: ".")
+            guard let value = Double(normalized), value.isFinite else {
+                return .invalid("\(label) không phải số hợp lệ.")
+            }
+            guard value >= 0 else {
+                return .invalid("\(label) không được âm.")
+            }
+            guard value <= maxFilterMB else {
+                return .invalid("\(label) vượt giới hạn \(Int(maxFilterMB)) MB.")
+            }
+            return .valid(value)
+        }
+        let loField = parse(minMB, label: "Dung lượng tối thiểu")
+        let hiField = parse(maxMB, label: "Dung lượng tối đa")
+        if case .invalid(let msg) = loField { return BytesRangeParse(range: nil, error: msg) }
+        if case .invalid(let msg) = hiField { return BytesRangeParse(range: nil, error: msg) }
+        let loVal: Double? = { if case .valid(let v) = loField { return v }; return nil }()
+        let hiVal: Double? = { if case .valid(let v) = hiField { return v }; return nil }()
+        guard loVal != nil || hiVal != nil else {
+            return BytesRangeParse(range: nil, error: nil)
+        }
+        if let lo = loVal, let hi = hiVal, lo > hi {
+            return BytesRangeParse(range: nil, error: "Dung lượng tối thiểu phải nhỏ hơn hoặc bằng tối đa.")
+        }
+        let maxBytesDouble = Double(Int.max)
+        let loScaled = ((loVal ?? 0) * bytesPerMB).rounded(.down)
+        let hiScaled = ((hiVal ?? maxFilterMB) * bytesPerMB).rounded(.down)
+        let lo = Int(min(maxBytesDouble, max(0, loScaled)))
+        let hi = max(lo, Int(min(maxBytesDouble, max(0, hiScaled))))
+        return BytesRangeParse(range: lo...hi, error: nil)
+    }
+
     var text = ""
     var scope = Scope.all
     var kind = "Tất cả"
     var domain = ""
     var tags: Set<UUID> = []
+    var tagMatch = TagMatch.all
     var hasNote: Bool?
     var hasTags: Bool?
     var duration: ClosedRange<Double>?
@@ -6821,7 +6899,15 @@ struct VaultQuery {
             output.total.add(row)
             let ids = row.metadata.tagIDs ?? []
             let noted = row.metadata.note != nil || !row.metadata.alternateNotes.isEmpty
-            guard tags.isSubset(of: ids), hasTags.map({ $0 == !ids.isEmpty }) ?? true,
+            let matchesTags: Bool
+            if tags.isEmpty {
+                matchesTags = true
+            } else if tagMatch == .any {
+                matchesTags = !tags.isDisjoint(with: ids)
+            } else {
+                matchesTags = tags.isSubset(of: ids)
+            }
+            guard matchesTags, hasTags.map({ $0 == !ids.isEmpty }) ?? true,
                   hasNote.map({ $0 == noted }) ?? true, saved?.contains(row.saved) ?? true,
                   kind != "Thẻ" || !ids.isEmpty, kind != "Ghi chú" || noted else { continue }
             if !host.isEmpty {

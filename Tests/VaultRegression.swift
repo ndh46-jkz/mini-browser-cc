@@ -123,6 +123,7 @@ struct VaultRegression {
         try txnRecovery(root)
         try cacheRoundTrip(root)
         try mediaCatalog(in: root)
+        try ge011(in: fresh(root, "ge011"))
         try interruptions(in: root)
         try verifyTransient(in: fresh(root, "transient"))
         try provenanceCorruption(in: root)
@@ -1573,5 +1574,92 @@ extension VaultRegression {
             _ = try backup(reopened)
         }
         print("Exact 1.4.0.5 primary/fallback, migration SIGKILL/repeat, metadata and settings passed")
+    }
+
+    private static func ge011(in dir: URL) throws {
+        // 1. VaultQuery.parseBytesRange edge cases (Task 3)
+        precondition(VaultQuery.parseBytesRange(minMB: "", maxMB: "") == .init(range: nil, error: nil))
+        precondition(VaultQuery.parseBytesRange(minMB: "   ", maxMB: "\n") == .init(range: nil, error: nil))
+        precondition(VaultQuery.parseBytesRange(minMB: "1.5", maxMB: "100") == .init(range: 1_500_000...100_000_000, error: nil))
+        precondition(VaultQuery.parseBytesRange(minMB: "1,5", maxMB: "2,5") == .init(range: 1_500_000...2_500_000, error: nil))
+        precondition(VaultQuery.parseBytesRange(minMB: "0", maxMB: "") == .init(range: 0...32_000_000_000, error: nil))
+        precondition(VaultQuery.parseBytesRange(minMB: "", maxMB: "0") == .init(range: 0...0, error: nil))
+        precondition(VaultQuery.parseBytesRange(minMB: "0", maxMB: "0") == .init(range: 0...0, error: nil))
+        for bad in [("-1", ""), ("", "-0.5"), ("50", "10"), ("1e308", ""), ("1e400", ""), ("inf", ""), ("-inf", ""), ("nan", ""), ("abc", ""), ("", "NaN")] {
+            let parsed = VaultQuery.parseBytesRange(minMB: bad.0, maxMB: bad.1)
+            precondition(parsed.range == nil && parsed.error != nil, "Expected invalid bytes range for \(bad)")
+        }
+
+        // 2. Multi-tag AND / OR / zero tags on synthetic A+B / A / B / no-tag rows (Task 1)
+        let tagA = UUID(), tagB = UUID()
+        func fixtureResourceID() throws -> ResourceID {
+            try JSONDecoder().decode(ResourceID.self, from: JSONEncoder().encode(["rawValue": UUID()]))
+        }
+        let rowAB = BrowserStore.Shelf(id: try fixtureResourceID(), url: ExactResourceURL("https://example.com/ab"), metadata: ResourceMetadata(tagIDs: [tagA, tagB]), saved: Date(timeIntervalSince1970: 100), grids: [], media: [])
+        let rowA = BrowserStore.Shelf(id: try fixtureResourceID(), url: ExactResourceURL("https://example.com/a"), metadata: ResourceMetadata(tagIDs: [tagA]), saved: Date(timeIntervalSince1970: 200), grids: [], media: [])
+        let rowB = BrowserStore.Shelf(id: try fixtureResourceID(), url: ExactResourceURL("https://example.com/b"), metadata: ResourceMetadata(tagIDs: [tagB]), saved: Date(timeIntervalSince1970: 300), grids: [], media: [])
+        let rowNone = BrowserStore.Shelf(id: try fixtureResourceID(), url: ExactResourceURL("https://example.com/none"), metadata: ResourceMetadata(), saved: Date(timeIntervalSince1970: 400), grids: [], media: [])
+        let fixtures = [rowAB, rowA, rowB, rowNone]
+        let tagNames = [tagA: "Alpha", tagB: "Beta"]
+        let fixedSeed = UUID()
+
+        var qDefault = VaultQuery(tags: [tagA, tagB], order: .random, seed: fixedSeed)
+        precondition(qDefault.tagMatch == .all)
+        precondition(Set(qDefault.evaluate(fixtures, names: tagNames).rows.map(\.id)) == Set([rowAB.id]))
+
+        qDefault.tagMatch = .any
+        precondition(Set(qDefault.evaluate(fixtures, names: tagNames).rows.map(\.id)) == Set([rowAB.id, rowA.id, rowB.id]))
+
+        var qEmptyAll = VaultQuery(tags: [], tagMatch: .all, order: .random, seed: fixedSeed)
+        let allIDs = qEmptyAll.evaluate(fixtures, names: tagNames).rows.map(\.id)
+        precondition(Set(allIDs) == Set(fixtures.map(\.id)))
+        qEmptyAll.tagMatch = .any
+        precondition(qEmptyAll.evaluate(fixtures, names: tagNames).rows.map(\.id) == allIDs)
+
+        // 3. Staged tag commit via .annotateWithNewTags (Task 4)
+        let store = BrowserStore(documents: dir)
+        let tab1 = store.openNewTab(urlString: "https://example.com/one")
+        let tab2 = store.openChildTab(urlString: "https://example.com/two", from: tab1, activate: false, bypassDedup: true)
+        _ = try store.editOrganizer(.createTag("SharedTag"), at: store.organizerRevision)
+        let sharedID = store.tagCatalog[0].id
+        func saveFixtureResource(_ tab: BrowserTab) throws {
+            var result: Result<ResourceReference, BrowserStore.ResourceSaveError>?
+            store.saveResource(store.resourceSaveIntent(for: tab.id)!) { result = $0 }
+            spin { result != nil }
+            _ = try result!.get()
+        }
+        try saveFixtureResource(tab1)
+        try saveFixtureResource(tab2)
+        let shelf1 = store.shelves().first { $0.url == tab1.exactResourceURL }!
+        let shelf2 = store.shelves().first { $0.url == tab2.exactResourceURL }!
+        try wait { store.changeShelf(shelf2, .annotate(ResourceMetadata(tagIDs: [sharedID], note: "other")), completion: $0) }.get()
+
+        // Seed alternateNotes through an existing merge so preservation is tested cleanly.
+        let baseMeta = ResourceMetadata(tagIDs: [sharedID], note: "keep-note", alternateNotes: shelf1.metadata.alternateNotes)
+        let beforeCount = store.tagCatalog.count
+        let staleRow = BrowserStore.Shelf(id: shelf1.id, url: shelf1.url, metadata: ResourceMetadata(note: "stale"), saved: shelf1.saved, grids: [], media: [])
+        failure(.stale) {
+            try wait { store.changeShelf(staleRow, .annotateWithNewTags(ResourceMetadata(note: "stale"), ["ShouldNotExist"]), completion: $0) }.get()
+        }
+        precondition(store.tagCatalog.count == beforeCount)
+
+        // Valid commit with case-insensitive duplicates against catalog and staged list.
+        try wait {
+            store.changeShelf(shelf1, .annotateWithNewTags(baseMeta, ["sharedtag", "FreshTag", "freshtag"]), completion: $0)
+        }.get()
+        precondition(store.tagCatalog.count == beforeCount + 1)
+        let freshID = store.tagCatalog.first { $0.name == "FreshTag" }!.id
+        let updated1 = store.shelves().first { $0.url == tab1.exactResourceURL }!
+        let updated2 = store.shelves().first { $0.url == tab2.exactResourceURL }!
+        precondition(updated1.metadata.tagIDs == [sharedID, freshID])
+        precondition(updated1.metadata.note == "keep-note")
+        precondition(updated1.metadata.alternateNotes == shelf1.metadata.alternateNotes)
+        precondition(updated2.metadata.tagIDs == [sharedID] && updated2.metadata.note == "other")
+
+        store.flushSaveState()
+        let reopened = BrowserStore(documents: dir)
+        precondition(reopened.tagCatalog.count == beforeCount + 1)
+        precondition(reopened.shelves().first { $0.url == tab1.exactResourceURL }?.metadata.tagIDs == [sharedID, freshID])
+        print("GE-01.1 parseBytesRange, AND/OR tag filter, and atomic annotateWithNewTags passed")
     }
 }

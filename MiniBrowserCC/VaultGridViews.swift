@@ -418,7 +418,8 @@ struct VaultResourceCell: View {
                             size: CGSize(width: cellWidth, height: thumbHeight),
                             fit: true,
                             cornerRadius: 12,
-                            showPlayOverlay: true
+                            showPlayOverlay: true,
+                            maxPixelSize: 384
                         )
                     }
                 } else {
@@ -571,7 +572,8 @@ struct VaultResourceCell: View {
                 size: CGSize(width: 20, height: 15),
                 fit: false,
                 cornerRadius: 3.5,
-                showPlayOverlay: false
+                showPlayOverlay: false,
+                maxPixelSize: 96
             )
         }
     }
@@ -603,6 +605,7 @@ struct VaultQuickMetadataSheet: View {
 
     @State private var note = ""
     @State private var selectedTags = Set<UUID>()
+    @State private var stagedTagNames: [String] = []
     @State private var tagSearch = ""
     @State private var newTagName = ""
     @State private var saving = false
@@ -656,7 +659,7 @@ struct VaultQuickMetadataSheet: View {
                     }
                 }
 
-                Section("Thẻ (\(selectedTags.count) đang chọn)") {
+                Section("Thẻ (\(selectedTags.count + stagedTagNames.count) đang chọn)") {
                     HStack(spacing: 8) {
                         TextField("Tạo thẻ mới…", text: $newTagName)
                             .textInputAutocapitalization(.never)
@@ -668,21 +671,50 @@ struct VaultQuickMetadataSheet: View {
                             .disabled(newTagName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
 
+                    if !stagedTagNames.isEmpty {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 88), spacing: 8)], alignment: .leading, spacing: 8) {
+                            ForEach(stagedTagNames, id: \.self) { pendingName in
+                                Button {
+                                    stagedTagNames.removeAll { $0 == pendingName }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(pendingName)
+                                            .font(.caption.weight(.semibold))
+                                            .lineLimit(1)
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.caption2)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .frame(maxWidth: .infinity)
+                                    .background(Color.accentColor, in: Capsule())
+                                    .foregroundStyle(Color.white)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Bỏ thẻ mới \(pendingName)")
+                            }
+                        }
+                        .padding(.vertical, 2)
+                        Text("Thẻ mới chỉ được tạo khi bấm Lưu.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
                     if store.tagCatalog.count > 6 {
                         TextField("Tìm thẻ…", text: $tagSearch)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     }
 
-                    if store.tagCatalog.isEmpty {
+                    if store.tagCatalog.isEmpty && stagedTagNames.isEmpty {
                         Text("Chưa có thẻ nào. Tạo thẻ mới ở trên để gắn ngay.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                    } else if filteredCatalog.isEmpty {
+                    } else if !store.tagCatalog.isEmpty && filteredCatalog.isEmpty {
                         Text("Không có thẻ khớp \"\(tagSearch)\".")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                    } else {
+                    } else if !store.tagCatalog.isEmpty {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 88), spacing: 8)], alignment: .leading, spacing: 8) {
                             ForEach(filteredCatalog) { tag in
                                 let active = selectedTags.contains(tag.id)
@@ -731,14 +763,17 @@ struct VaultQuickMetadataSheet: View {
     private func createTag() {
         let trimmed = newTagName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        do {
-            let id = try store.ensureTag(trimmed)
-            selectedTags.insert(id)
-            newTagName = ""
-            errorMessage = nil
-        } catch {
-            errorMessage = error.localizedDescription
+        if let existing = store.tagCatalog.first(where: {
+            $0.name.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(trimmed) == .orderedSame
+        }) {
+            selectedTags.insert(existing.id)
+        } else if !stagedTagNames.contains(where: {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(trimmed) == .orderedSame
+        }) {
+            stagedTagNames.append(trimmed)
         }
+        newTagName = ""
+        errorMessage = nil
     }
 
     private func save() {
@@ -751,7 +786,10 @@ struct VaultQuickMetadataSheet: View {
             note: trimmedNote.isEmpty ? nil : note,
             alternateNotes: row.metadata.alternateNotes
         )
-        store.changeShelf(row, .annotate(metadata)) { result in
+        let action: BrowserStore.ShelfAction = stagedTagNames.isEmpty
+            ? .annotate(metadata)
+            : .annotateWithNewTags(metadata, stagedTagNames)
+        store.changeShelf(row, action) { result in
             saving = false
             switch result {
             case .success:
@@ -769,6 +807,7 @@ struct VaultFilterState: Equatable {
     var scope = VaultQuery.Scope.all
     var domain = ""
     var tags = Set<UUID>()
+    var tagMatch = VaultQuery.TagMatch.all
     var hasTags: Bool?
     var hasNote: Bool?
     var compressed: Bool?
@@ -803,13 +842,16 @@ struct VaultFilterState: Equatable {
         return lo...hi
     }
 
+    var bytesRangeResult: VaultQuery.BytesRangeParse {
+        VaultQuery.parseBytesRange(minMB: minMB, maxMB: maxMB)
+    }
+
     var bytesRange: ClosedRange<Int>? {
-        let minVal = Double(minMB.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespaces))
-        let maxVal = Double(maxMB.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespaces))
-        guard minVal != nil || maxVal != nil else { return nil }
-        let lo = max(0, Int((minVal ?? 0) * 1_000_000))
-        let hi = max(lo, Int((maxVal ?? 32_000) * 1_000_000))
-        return lo...hi
+        bytesRangeResult.range
+    }
+
+    var bytesRangeError: String? {
+        bytesRangeResult.error
     }
 
     var savedRange: ClosedRange<Date>? {
@@ -825,6 +867,7 @@ struct VaultFilterState: Equatable {
         scope = .all
         domain = ""
         tags.removeAll()
+        tagMatch = .all
         hasTags = nil
         hasNote = nil
         compressed = nil
@@ -908,13 +951,19 @@ struct VaultFilterSheet: View {
                     }
                 }
 
-                Section("Thẻ (AND — khớp tất cả thẻ chọn)") {
+                Section(state.tagMatch == .any ? "Thẻ (Bất kỳ — khớp ít nhất 1 thẻ)" : "Thẻ (Tất cả — khớp đủ thẻ chọn)") {
                     Picker("Trạng thái thẻ", selection: $state.hasTags) {
                         Text("Tất cả").tag(Optional<Bool>.none)
                         Text("Có thẻ").tag(Optional<Bool>.some(true))
                         Text("Chưa có thẻ").tag(Optional<Bool>.some(false))
                     }
                     if !store.tagCatalog.isEmpty {
+                        Picker("Khớp nhiều thẻ", selection: $state.tagMatch) {
+                            ForEach(VaultQuery.TagMatch.allCases, id: \.self) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
                         if store.tagCatalog.count > 6 {
                             TextField("Tìm thẻ…", text: $tagSearch)
                                 .textInputAutocapitalization(.never)
@@ -964,6 +1013,11 @@ struct VaultFilterSheet: View {
                         Text("–").foregroundStyle(.secondary)
                         TextField("Đến (MB)", text: $state.maxMB)
                             .keyboardType(.decimalPad)
+                    }
+                    if let rangeError = state.bytesRangeError {
+                        Text(rangeError)
+                            .font(.caption2)
+                            .foregroundStyle(.red)
                     }
                     HStack {
                         TextField("Từ (giây)", text: $state.minDurationSeconds)
