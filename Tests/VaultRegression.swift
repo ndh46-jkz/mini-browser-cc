@@ -1590,16 +1590,33 @@ extension VaultRegression {
             precondition(parsed.range == nil && parsed.error != nil, "Expected invalid bytes range for \(bad)")
         }
 
-        // 2. Multi-tag AND / OR / zero tags on synthetic A+B / A / B / no-tag rows (Task 1)
-        let tagA = UUID(), tagB = UUID()
-        func fixtureResourceID() throws -> ResourceID {
-            try JSONDecoder().decode(ResourceID.self, from: JSONEncoder().encode(["rawValue": UUID()]))
+        func saveFixtureResource(_ store: BrowserStore, _ tab: BrowserTab) throws {
+            var result: Result<ResourceReference, BrowserStore.ResourceSaveError>?
+            store.saveResource(store.resourceSaveIntent(for: tab.id)!) { result = $0 }
+            spin { result != nil }
+            _ = try result!.get()
         }
-        let rowAB = BrowserStore.Shelf(id: try fixtureResourceID(), url: ExactResourceURL("https://example.com/ab"), metadata: ResourceMetadata(tagIDs: [tagA, tagB]), saved: Date(timeIntervalSince1970: 100), grids: [], media: [])
-        let rowA = BrowserStore.Shelf(id: try fixtureResourceID(), url: ExactResourceURL("https://example.com/a"), metadata: ResourceMetadata(tagIDs: [tagA]), saved: Date(timeIntervalSince1970: 200), grids: [], media: [])
-        let rowB = BrowserStore.Shelf(id: try fixtureResourceID(), url: ExactResourceURL("https://example.com/b"), metadata: ResourceMetadata(tagIDs: [tagB]), saved: Date(timeIntervalSince1970: 300), grids: [], media: [])
-        let rowNone = BrowserStore.Shelf(id: try fixtureResourceID(), url: ExactResourceURL("https://example.com/none"), metadata: ResourceMetadata(), saved: Date(timeIntervalSince1970: 400), grids: [], media: [])
-        let fixtures = [rowAB, rowA, rowB, rowNone]
+
+        // 2. Multi-tag AND / OR / zero tags using real persisted Shelf rows.
+        let filterStore = BrowserStore(documents: try fresh(dir, "filter-fixtures"))
+        _ = try filterStore.editOrganizer(.createTag("Alpha"), at: filterStore.organizerRevision)
+        _ = try filterStore.editOrganizer(.createTag("Beta"), at: filterStore.organizerRevision)
+        let tagA = filterStore.tagCatalog.first { $0.name == "Alpha" }!.id
+        let tagB = filterStore.tagCatalog.first { $0.name == "Beta" }!.id
+        func fixture(_ path: String, tags: [UUID]) throws -> BrowserStore.Shelf {
+            let tab = filterStore.openNewTab(urlString: "https://example.com/" + path)
+            try saveFixtureResource(filterStore, tab)
+            let original = filterStore.shelves().first { $0.url == tab.exactResourceURL }!
+            if !tags.isEmpty {
+                try wait { filterStore.changeShelf(original, .annotate(ResourceMetadata(tagIDs: tags)), completion: $0) }.get()
+            }
+            return filterStore.shelves().first { $0.url == tab.exactResourceURL }!
+        }
+        let rowAB = try fixture("ab", tags: [tagA, tagB])
+        let rowA = try fixture("a", tags: [tagA])
+        let rowB = try fixture("b", tags: [tagB])
+        let rowNone = try fixture("none", tags: [])
+        let fixtures: [BrowserStore.Shelf] = [rowAB, rowA, rowB, rowNone]
         let tagNames = [tagA: "Alpha", tagB: "Beta"]
         let fixedSeed = UUID()
 
@@ -1622,22 +1639,17 @@ extension VaultRegression {
         let tab2 = store.openChildTab(urlString: "https://example.com/two", from: tab1, activate: false, bypassDedup: true)
         _ = try store.editOrganizer(.createTag("SharedTag"), at: store.organizerRevision)
         let sharedID = store.tagCatalog[0].id
-        func saveFixtureResource(_ tab: BrowserTab) throws {
-            var result: Result<ResourceReference, BrowserStore.ResourceSaveError>?
-            store.saveResource(store.resourceSaveIntent(for: tab.id)!) { result = $0 }
-            spin { result != nil }
-            _ = try result!.get()
-        }
-        try saveFixtureResource(tab1)
-        try saveFixtureResource(tab2)
+        try saveFixtureResource(store, tab1)
+        try saveFixtureResource(store, tab2)
+        let staleRow = store.shelves().first { $0.url == tab1.exactResourceURL }!
+        try wait { store.changeShelf(staleRow, .annotate(ResourceMetadata(note: "current")), completion: $0) }.get()
         let shelf1 = store.shelves().first { $0.url == tab1.exactResourceURL }!
         let shelf2 = store.shelves().first { $0.url == tab2.exactResourceURL }!
         try wait { store.changeShelf(shelf2, .annotate(ResourceMetadata(tagIDs: [sharedID], note: "other")), completion: $0) }.get()
 
-        // Seed alternateNotes through an existing merge so preservation is tested cleanly.
+        // Old actual snapshot must fail after annotation changes its metadata.
         let baseMeta = ResourceMetadata(tagIDs: [sharedID], note: "keep-note", alternateNotes: shelf1.metadata.alternateNotes)
         let beforeCount = store.tagCatalog.count
-        let staleRow = BrowserStore.Shelf(id: shelf1.id, url: shelf1.url, metadata: ResourceMetadata(note: "stale"), saved: shelf1.saved, grids: [], media: [])
         failure(.stale) {
             try wait { store.changeShelf(staleRow, .annotateWithNewTags(ResourceMetadata(note: "stale"), ["ShouldNotExist"]), completion: $0) }.get()
         }
