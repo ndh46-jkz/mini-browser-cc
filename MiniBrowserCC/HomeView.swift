@@ -338,7 +338,7 @@ struct HomeView: View {
                 }
 
                 Button(action: onOpenPersonalTools) {
-                    Label("Công cụ cá nhân", systemImage: "wrench.and.screwdriver")
+                    Label("Media", systemImage: "square.grid.2x2")
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         .padding(.horizontal, 12)

@@ -8,7 +8,8 @@ const sheet = read('PersonalToolsSheet');
 
 assert.match(home, /Button\(action: onOpenPersonalTools\)/);
 assert.match(content, /onOpenPersonalTools: \{ openPersonalTools\(fromHome: true\) \}/);
-assert.match(content, /longPressLabel: "Công cụ cá nhân",\s*onLongPress: \{ openPersonalTools\(fromHome: false\) \}/);
+assert.match(content, /longPressLabel: "Media",\s*onLongPress: \{ openPersonalTools\(fromHome: false\) \}/);
+assert.match(home, /Label\("Media",\s*systemImage:/);
 const open = content.split('private func openPersonalTools(')[1].split('private func currentPersonalToolsSource(')[0];
 assert.match(open, /let source = fromHome \? nil : currentPersonalToolsSource\(\)/);
 assert.match(open, /personalTools\.open\(source: source, stopSourceWatch: stopWatch\)/);
@@ -52,3 +53,15 @@ assert.match(read('VaultJobs'), /jobs.completedImport.*== presentation.*dismiss\
 assert.match(vault, /ask\(\.remove\(\[item.id\]\)/);
 assert.match(vault, /ask\(\.remove\(\[grid.id\]\)/);
 console.log('Pre-scan, import identity and scoped removal routes passed');
+
+// GE-02 Media hub native tile layout and approved interruption banner.
+assert.match(sheet, /struct InterruptionBannerView:/);
+assert.match(sheet, /CCCLB bị gián đoạn/);
+assert.match(sheet, /Ứng dụng đã chuyển vào nền khi đang lấy khung\./);
+assert.match(sheet, /Button\("Bỏ qua"/);
+assert.match(sheet, /Button\("Xem tác vụ"/);
+assert.match(sheet, /"Tải media"/);
+assert.match(sheet, /"CCCLB"/);
+assert.match(sheet, /"Ảnh riêng"/);
+assert.match(sheet, /AlbumStore\.shared/);
+console.log('GE-02 Media hub tiles and interruption banner source checks passed');

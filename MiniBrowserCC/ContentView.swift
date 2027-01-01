@@ -1243,7 +1243,7 @@ struct ContentView: View {
                 appearance: ToolbarAppearance.menu,
                 label: "Cài đặt",
                 onTap: openSettings,
-                longPressLabel: "Công cụ cá nhân",
+                longPressLabel: "Media",
                 onLongPress: { openPersonalTools(fromHome: false) }
             ) {
                 Image(systemName: "ellipsis.circle")
