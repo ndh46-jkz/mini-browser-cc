@@ -6288,15 +6288,29 @@ extension BrowserStore {
         if let shelfCache { return shelfCache }
         let timing = diagnostics.begin()
         defer { diagnostics.end(.shelfBuild, timing) }
-        let grids = Dictionary(grouping: vaultSnapshotCache, by: \.resourceID)
-        let items = Dictionary(grouping: media, by: \.resourceID)
-        let rows = savedResources.values.map { r in
-            let g = grids[r.id] ?? []
-            let m = items[r.id] ?? []
-            let date = r.savedAt ?? max(g.map(\.capture.created).max() ?? .distantPast,
-                           m.map(\.created).max() ?? .distantPast)
-            return Shelf(id: r.id, url: r.url, metadata: r.metadata, saved: date, grids: g, media: m)
-        }.sorted { $0.saved == $1.saved ? $0.url.rawValue.utf8.lexicographicallyPrecedes($1.url.rawValue.utf8) : $0.saved > $1.saved }
+        let grids: [ResourceID: [VaultAsset]] = Dictionary(grouping: vaultSnapshotCache, by: \.resourceID)
+        let items: [ResourceID: [VaultMedia]] = Dictionary(grouping: media, by: \.resourceID)
+        let unsortedRows: [Shelf] = savedResources.values.map { (r: SavedResource) -> Shelf in
+            let g: [VaultAsset] = grids[r.id] ?? []
+            let m: [VaultMedia] = items[r.id] ?? []
+            let savedDate: Date
+            if let explicitSavedAt = r.savedAt {
+                savedDate = explicitSavedAt
+            } else {
+                let gridDates: [Date] = g.map(\.capture.created)
+                let mediaDates: [Date] = m.map(\.created)
+                let latestGridDate: Date = gridDates.max() ?? Date.distantPast
+                let latestMediaDate: Date = mediaDates.max() ?? Date.distantPast
+                savedDate = max(latestGridDate, latestMediaDate)
+            }
+            return Shelf(id: r.id, url: r.url, metadata: r.metadata, saved: savedDate, grids: g, media: m)
+        }
+        let rows: [Shelf] = unsortedRows.sorted { (lhs: Shelf, rhs: Shelf) -> Bool in
+            if lhs.saved == rhs.saved {
+                return lhs.url.rawValue.utf8.lexicographicallyPrecedes(rhs.url.rawValue.utf8)
+            }
+            return lhs.saved > rhs.saved
+        }
         shelfCache = rows
         return rows
     }
