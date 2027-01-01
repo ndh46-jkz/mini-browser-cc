@@ -17,13 +17,13 @@ concurrency:
 jobs:
   candidate:
     if: github.repository == 'ndh46-jkz/mini-browser-cc' && github.event.repository.private == false && github.ref == 'refs/heads/lab/777-independent'
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 45
     env:
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
       HOMEBREW_NO_AUTO_UPDATE: 1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - name: Verify Apple tools
@@ -34,7 +34,7 @@ jobs:
       - name: Build and test independent source
         run: bash Tools/qa777.sh
       - name: Retain tested unsigned IPA and checksums
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: MiniCC-7.7.7-7070700
           if-no-files-found: error
