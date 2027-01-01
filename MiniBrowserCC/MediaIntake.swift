@@ -14,6 +14,13 @@ final class StagedAsset: Identifiable {
     private(set) var pixels: CGSize?
     private(set) var type: String?
     var video: Bool { pixels == nil }
+    var displayFormat: String {
+        guard let type else { return video ? "VIDEO" : "ẢNH" }
+        if let ut = UTType(type), let ext = ut.preferredFilenameExtension, !ext.isEmpty {
+            return ext.uppercased()
+        }
+        return type.split(separator: ".").last.map { String($0).uppercased() } ?? "ẢNH"
+    }
     init(index: Int, locator: ExactResourceURL? = nil) { self.index = index; self.locator = locator }
     deinit { try? FileManager.default.removeItem(at: file) }
 
@@ -125,6 +132,7 @@ final class IntakePreview: ObservableObject {
 struct IntakePanel: View {
     @ObservedObject var preview: IntakePreview
     let videos: Bool
+    var downloaderLayout = false
     let save: ([StagedAsset], [Int], Bool, Bool) -> Void
     @AppStorage("media.image.keep") private var original = false
     @AppStorage("media.video.keep") private var keepMovie = false
@@ -132,13 +140,52 @@ struct IntakePanel: View {
     @State private var files = false
     @State private var zoom: StagedAsset?
 
+    private var pickerItems: [StagedAsset] {
+        downloaderLayout ? preview.items.filter { $0.locator == nil } : preview.items
+    }
+
+    private var hasImages: Bool {
+        pickerItems.contains(where: { !$0.video })
+    }
+
+    private var hasVideos: Bool {
+        pickerItems.contains(where: { $0.video })
+    }
+
+    private var totalBytes: Int64 {
+        pickerItems.reduce(Int64(0)) { $0 + Int64($1.bytes) }
+    }
+
+    private var formattedTotalBytes: String {
+        ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+    }
+
     var body: some View {
+        Group {
+            if downloaderLayout {
+                downloaderBody
+            } else {
+                standardBody
+            }
+        }
+        .onChange(of: photos) { items in
+            guard !items.isEmpty else { return }
+            photos = []
+            preview.prepare(items.map(IntakeSource.photo), videos: false)
+        }
+        .sheet(isPresented: $files) {
+            FileIntake(multiple: true) { urls in
+                files = false
+                preview.prepare(urls.map(IntakeSource.file), videos: videos)
+            }
+        }
+        .fullScreenCover(item: $zoom) { item in ZoomFile(url: item.file) }
+    }
+
+    @ViewBuilder
+    private var standardBody: some View {
         Section {
             PhotosPicker("Photos", selection: $photos, matching: .images, preferredItemEncoding: .current)
-                .onChange(of: photos) { items in
-                    photos = []
-                    preview.prepare(items.map(IntakeSource.photo), videos: false)
-                }
             Button("Tệp") { files = true }
             ImportInbox { preview.prepare([.file($0)], videos: videos) }
             PasteButton(supportedContentTypes: [.image]) { providers in
@@ -148,13 +195,179 @@ struct IntakePanel: View {
             if !preview.message.isEmpty { Text(preview.message).foregroundStyle(.orange) }
             if !preview.items.isEmpty { selection }
         }
-        .sheet(isPresented: $files) {
-            FileIntake(multiple: true) { urls in
-                files = false
-                preview.prepare(urls.map(IntakeSource.file), videos: videos)
+    }
+
+    @ViewBuilder
+    private var downloaderBody: some View {
+        if !pickerItems.isEmpty {
+            downloaderSelectedSection
+        } else {
+            Section {
+                PhotosPicker(selection: $photos, matching: .images, preferredItemEncoding: .current) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.title3)
+                            .foregroundStyle(Color.indigo)
+                            .frame(width: 32)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Nhập ảnh từ Photos")
+                                .font(.headline)
+                                .foregroundStyle(.primary)
+                            Text("Chọn một hoặc nhiều ảnh")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 6)
+                }
+                .buttonStyle(.plain)
+
+                if preview.checking && preview.videoURL == nil && preview.items.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Đang kiểm tra…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if !preview.message.isEmpty && preview.items.isEmpty {
+                    Text(preview.message)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            Section {
+                DisclosureGroup("Nguồn khác (Tệp / Dán ảnh)") {
+                    Button {
+                        files = true
+                    } label: {
+                        Label("Chọn từ Tệp", systemImage: "folder")
+                    }
+                    ImportInbox { preview.prepare([.file($0)], videos: videos) }
+                    PasteButton(supportedContentTypes: [.image]) { providers in
+                        preview.prepare(providers.map(IntakeSource.paste), videos: false)
+                    }
+                }
+                .font(.subheadline)
             }
         }
-        .fullScreenCover(item: $zoom) { item in ZoomFile(url: item.file) }
+    }
+
+    @ViewBuilder
+    private var downloaderSelectedSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("Ảnh đã chọn")
+                        .font(.headline)
+                    Spacer()
+                    PhotosPicker("Chọn lại", selection: $photos, matching: .images, preferredItemEncoding: .current)
+                        .font(.subheadline.weight(.medium))
+                }
+
+                if preview.checking {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Đang đọc ảnh…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if !preview.message.isEmpty {
+                    Text(preview.message)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
+                    ForEach(pickerItems) { item in
+                        downloaderGridTile(item)
+                    }
+                }
+
+                HStack {
+                    Text(hasVideos ? "\(pickerItems.count) mục đã chọn" : "\(pickerItems.count) ảnh đã chọn")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.green)
+                    Spacer()
+                    Text(formattedTotalBytes)
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.primary)
+                }
+            }
+            .padding(.vertical, 4)
+        }
+
+        Section("Chế độ lưu") {
+            if hasImages {
+                Picker("Chế độ ảnh", selection: $original) {
+                    Text("Tự nén").tag(false)
+                    Text("Giữ gốc").tag(true)
+                }
+                .pickerStyle(.segmented)
+
+                Text(original
+                     ? "Giữ nguyên dữ liệu media nhận được."
+                     : "Sử dụng cấu hình nén ảnh chung của MiniCC.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if hasVideos {
+                Picker("Chế độ video", selection: $keepMovie) {
+                    Text("Tự nén (~35 MB)").tag(false)
+                    Text("Giữ gốc").tag(true)
+                }
+                .pickerStyle(.segmented)
+            }
+
+            Button {
+                save(pickerItems, preview.skipped, original, keepMovie)
+            } label: {
+                Label(
+                    hasVideos ? "Lưu \(pickerItems.count) mục vào Kho" : "Lưu \(pickerItems.count) ảnh vào Kho",
+                    systemImage: "archivebox.fill"
+                )
+                .font(.headline)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(preview.checking || pickerItems.isEmpty)
+
+            Button("Bỏ lựa chọn", role: .cancel) {
+                preview.clear()
+            }
+            .font(.subheadline)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private func downloaderGridTile(_ item: StagedAsset) -> some View {
+        if item.pixels != nil {
+            Button { zoom = item } label: {
+                AlbumImage(file: item.file, limit: 384)
+                    .aspectRatio(1, contentMode: .fill)
+                    .frame(minHeight: 88, maxHeight: 112)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+            .buttonStyle(.plain)
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color(UIColor.secondarySystemFill))
+                Label("Video", systemImage: "film")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(minHeight: 88, maxHeight: 112)
+        }
     }
 
     private var selection: some View {
@@ -171,16 +384,16 @@ struct IntakePanel: View {
                     } else { Label("Video", systemImage: "film") }
                 }
             }
-            Text("\(preview.items.count) mục · \(preview.items.reduce(0) { $0 + $1.bytes }) B")
-            if preview.items.contains(where: { !$0.video }) {
+            Text("\(preview.items.count) mục · \(formattedTotalBytes)")
+            if hasImages {
                 Picker("Ảnh", selection: $original) {
                     Text("Tự nén").tag(false)
                     Text("Giữ gốc").tag(true)
                 }.pickerStyle(.segmented)
             }
-            if preview.items.contains(where: { $0.video }) {
+            if hasVideos {
                 Picker("Video", selection: $keepMovie) {
-                    Text("Tự nén").tag(false)
+                    Text("Tự nén (~35 MB)").tag(false)
                     Text("Giữ gốc").tag(true)
                 }.pickerStyle(.segmented)
             }

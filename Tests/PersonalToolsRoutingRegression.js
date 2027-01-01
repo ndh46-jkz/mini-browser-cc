@@ -49,7 +49,7 @@ assert.doesNotMatch(content, /showMediaSheet, onDismiss: \{ webController.endMed
 const vault = read('VaultView');
 assert.match(vault, /sheet\(item: \$importing\)/);
 assert.doesNotMatch(vault, /showDraftImport/);
-assert.match(read('VaultJobs'), /jobs.completedImport.*== presentation.*dismiss\(\)/);
+assert.match(read('VaultJobs'), /onChange\(of: jobs\.completedImport\) \{ id in\n\s*guard id == presentation else \{ return \}\n\s*intake\.clear\(\)\n\s*detected = nil\n\s*manualRaw = ""\n\s*completedHere = true/);
 assert.match(vault, /ask\(\.remove\(\[item.id\]\)/);
 assert.match(vault, /ask\(\.remove\(\[grid.id\]\)/);
 console.log('Pre-scan, import identity and scoped removal routes passed');
@@ -122,3 +122,35 @@ assert.match(ccclbView, /return "Chưa xác định"/);
 assert.match(ccclbView, /let version = String\(raw\.dropFirst\("ccclb-hls-"\.count\)\)/);
 assert.match(ccclbView, /samples\.first\?\.event\.hasPrefix\("avFallback "\) == true/);
 assert.match(ccclbView, /guard let engineEvent = samples\.first\(where: \{ \$0\.event\.hasPrefix\("engine "\) \}\)\?\.event else \{/);
+
+// GE-05 Downloader UI/source checks (single selection, tab isolation, completion visibility,
+// evidence-based progress, and batch result accuracy).
+const vaultJobs = read('VaultJobs');
+const mediaIntake = read('MediaIntake');
+const vaultView = read('VaultView');
+// 1. Single selectedLink bound to detected; no accumulating confirmedLinks Set; honest HLS label.
+assert.doesNotMatch(vaultJobs, /confirmedLinks/);
+assert.match(vaultJobs, /selectedLink: Binding<String\?>/);
+assert.match(vaultJobs, /let isSelected = \(selectedLink == link\)/);
+assert.match(vaultJobs, /private var manualRaw = ""/);
+assert.match(vaultJobs, /let activeVideoTarget: String\? = \(sourceTab == \.detected\)/);
+assert.doesNotMatch(vaultJobs, /"HLS · VOD"/);
+// 2. Completion stays visible (no auto dismiss on completedImport); no duplicate toolbar on MediaDestination.
+assert.doesNotMatch(vaultJobs, /onChange\(of: jobs\.completedImport\) \{ if \$0 == presentation \{ dismiss\(\) \} \}/);
+assert.match(vaultJobs, /completedHere = true/);
+assert.match(vaultJobs, /Tải thêm mục khác/);
+assert.match(vaultView, /\.sheet\(isPresented: \$showImportSheet, onDismiss: reload\)/);
+assert.doesNotMatch(vaultView, /MediaDestination\(store: store, row: row, capture: false\)\n\s*\.toolbar/);
+// 3. Evidence-based progress: no localized status heuristic, no fabricated step history, guarded ETA.
+assert.doesNotMatch(vaultJobs, /isImageBatchStatus/);
+assert.doesNotMatch(vaultJobs, /stepIndicatorRow/);
+assert.match(vaultJobs, /"Đang nén media"/);
+assert.match(vaultJobs, /guard seconds\.isFinite, seconds >= 0, seconds < Double\(Int\.max \/ 2\) else \{ return nil \}/);
+assert.match(vaultJobs, /case \.downloading:\s*guard let sample = activity\.transfer, let total = sample\.total, total > 0 else \{ return nil \}/);
+// 4. Batch result accuracy: single metadata only when isSingle; per-item breakdown for batches.
+assert.match(vaultJobs, /let isSingle = receipt\.items\.count == 1/);
+assert.match(vaultJobs, /else if isSingle, let reason = receipt\.items\.first\?\.compression/);
+assert.match(vaultJobs, /"URL stream mục \\\(index \+ 1\)"/);
+// Photos/Files intake keeps separate default mode for AlbumView.
+assert.match(mediaIntake, /var downloaderLayout = false/);
+console.log('GE-05 downloader single-selection, completion, evidence-progress and batch checks passed');

@@ -552,6 +552,7 @@ struct MediaDestination: View {
     @Environment(\.mediaRoutes) private var routes
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var session: CaptureAttachment
+    @ObservedObject private var vaultJobs = VaultJobs.shared
     @State private var controller: CCCLBController?
     @State private var target: BrowserStore.Shelf?
     @State private var bound: PersonalToolsWorkspace.Source?
@@ -584,7 +585,15 @@ struct MediaDestination: View {
                         Text("Mở trang nguồn để phát hoặc đăng nhập rồi dò lại.")
                         Button("Dò lại") { resolve() }
                     }
-                }.navigationTitle(capture ? "CCCLB" : "Tải media")
+                }
+                .navigationTitle(capture ? "CCCLB" : "Tải media")
+                .toolbar {
+                    if !capture {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(vaultJobs.running ? "Thu nhỏ" : "Xong") { dismiss() }
+                        }
+                    }
+                }
             }
         }
         .sheet(isPresented: $choosing) {

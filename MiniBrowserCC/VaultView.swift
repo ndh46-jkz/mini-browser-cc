@@ -299,11 +299,11 @@ struct VaultView: View {
                     )
                 }
                 .listStyle(.insetGrouped)
-                .navigationTitle("Lưu media vào Kho")
+                .navigationTitle("Tải media")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Xong") {
+                        Button(VaultJobs.shared.running ? "Thu nhỏ" : "Xong") {
                             importing = nil
                             reload()
                         }
@@ -1503,22 +1503,21 @@ private struct ShelfDetail: View {
         .sheet(isPresented: $showCapture) {
             NavigationStack { MediaDestination(store: store, row: row, capture: true) }
         }
-        .sheet(isPresented: $showImportSheet) {
+        .sheet(isPresented: $showImportSheet, onDismiss: reload) {
             NavigationStack {
                 if routes != nil {
                     MediaDestination(store: store, row: row, capture: false)
-                        .toolbar { Button("Xong") { showImportSheet = false; reload() } }
                 } else {
                     List {
                         VaultJobStatus(store: store)
                         VaultImportView(store: store, row: row, discovery: discovery, canScan: canScan)
                     }
                     .listStyle(.insetGrouped)
-                    .navigationTitle("Thêm media")
+                    .navigationTitle("Tải media")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
-                            Button("Xong") {
+                            Button(VaultJobs.shared.running ? "Thu nhỏ" : "Xong") {
                                 showImportSheet = false
                                 reload()
                             }

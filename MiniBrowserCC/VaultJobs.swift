@@ -388,117 +388,513 @@ final class VaultJobs: ObservableObject {
 struct VaultJobStatus: View {
     let store: BrowserStore
     @ObservedObject private var activity = VaultJobs.shared.activity
-    private func transferLabel(_ sample: TransferSample) -> String {
-        var label = ByteCountFormatter.string(fromByteCount: sample.bytes, countStyle: .file)
-        if let total = sample.total { label += " / " + ByteCountFormatter.string(fromByteCount: total, countStyle: .file) }
-        if let speed = sample.speed { label += String(format: " · %.1f MB/s", speed / 1e6) }
-        if let eta = sample.eta { label += String(format: " · ~%.0f s", eta) }
-        return label
-    }
+    @ObservedObject private var jobs = VaultJobs.shared
     @State private var viewing: VaultMedia?
     @State private var confirmDiscard = false
     @State private var confirmRetry = false
     @State private var target: ResourceID?
-    @ObservedObject private var jobs = VaultJobs.shared
+    @State private var showMediaInfo = false
+
+    private var activePercent: Int? {
+        switch activity.phase {
+        case .downloading:
+            guard let sample = activity.transfer, let total = sample.total, total > 0 else { return nil }
+            let ratio = Double(min(max(sample.bytes, 0), total)) / Double(total)
+            return Int(ratio * 100)
+        case .compressing:
+            guard activity.progress > 0 else { return nil }
+            return Int(min(max(activity.progress, 0), 1) * 100)
+        default:
+            return nil
+        }
+    }
+
+    private var activeFraction: Double? {
+        switch activity.phase {
+        case .downloading:
+            guard let sample = activity.transfer, let total = sample.total, total > 0 else { return nil }
+            return Double(min(max(sample.bytes, 0), total)) / Double(total)
+        case .compressing:
+            guard activity.progress > 0 else { return nil }
+            return min(max(activity.progress, 0), 1)
+        default:
+            return nil
+        }
+    }
 
     var body: some View {
-        if !activity.status.isEmpty {
-            Section {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        if jobs.running {
-                            ProgressView()
-                        } else {
-                            Image(systemName: activity.status.hasPrefix("Đã lưu") ? "checkmark.circle.fill" : "info.circle")
-                                .foregroundStyle(activity.status.hasPrefix("Đã lưu") ? Color.green : Color.orange)
-                        }
-                        Text(activity.status)
+        Group {
+            if jobs.running {
+                runningSection
+            } else if jobs.occupied {
+                pendingSection
+            } else if let receipt = jobs.result {
+                completedSection(receipt)
+            } else if !activity.status.isEmpty {
+                statusBannerSection
+            }
+        }
+        .sheet(item: $viewing) { item in
+            NavigationStack {
+                if let owner = store.shelves().first(where: { $0.media.contains(item) }) {
+                    LocalMediaDetail(store: store, row: owner, item: item)
+                } else {
+                    Text("Kết quả đã thay đổi. Xem lại trong Kho.")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var runningSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    Image(systemName: runningIconName)
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(runningTitle)
                             .font(.subheadline.weight(.semibold))
+                        Text(activity.status.isEmpty ? "Đang xử lý…" : activity.status)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    Spacer()
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(phaseHeadline)
+                            .font(.headline)
                         Spacer()
-                        if jobs.running && activity.progress > 0 {
-                            Text("\(Int(min(max(activity.progress, 0), 1) * 100))%")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                        if let pct = activePercent {
+                            Text("\(pct)%")
+                                .font(.title2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(Color.indigo)
                         }
                     }
 
-                    .sheet(item: $viewing) { item in
-                        NavigationStack {
-                            if let owner = store.shelves().first(where: { $0.media.contains(item) }) {
-                                LocalMediaDetail(store: store, row: owner, item: item)
-                            } else { Text("Kết quả đã thay đổi. Xem lại trong Kho.") }
-                        }
+                    if let fraction = activeFraction {
+                        ProgressView(value: fraction)
+                            .tint(Color.indigo)
+                    } else {
+                        ProgressView()
+                            .tint(Color.indigo)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
+
                     if activity.phase == .downloading, let sample = activity.transfer {
-                        Text(transferLabel(sample)).font(.caption.monospacedDigit())
+                        downloadMetrics(sample)
                     }
-                    if !jobs.running, let receipt = jobs.result {
-                        if receipt.parent == nil {
-                            let input = receipt.items.reduce(0.0) { $0 + Double($1.originalBytes) }
-                            let output = receipt.items.reduce(0.0) { $0 + Double($1.bytes) }
-                            if input > 0 {
-                                Text(String(format: "%.2f → %.2f MB · %.1f%% tiết kiệm", input / 1e6, output / 1e6, (input - output) * 100 / input))
-                                    .font(.caption.monospacedDigit())
+                }
+
+                activePhaseIndicator
+
+                Text("Có thể thu nhỏ và tiếp tục duyệt web.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+
+                Button(role: .destructive) {
+                    jobs.cancel()
+                } label: {
+                    Text("Dừng tác vụ")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.red)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderless)
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private var runningIconName: String {
+        switch activity.phase {
+        case .compressing: return "slider.horizontal.3"
+        case .committing: return "archivebox"
+        case .downloading: return "arrow.down.circle"
+        default: return "arrow.triangle.2.circlepath"
+        }
+    }
+
+    private var runningTitle: String {
+        switch activity.phase {
+        case .preparing: return "Chuẩn bị tác vụ"
+        case .downloading: return "Đang tải xuống"
+        case .verifying: return "Đang xác minh media"
+        case .compressing: return "Đang nén media"
+        case .committing: return "Đang lưu vào Kho"
+        case .editing, .exporting: return "Đang xử lý video"
+        default: return "Đang xử lý"
+        }
+    }
+
+    private var phaseHeadline: String {
+        switch activity.phase {
+        case .downloading: return "Đang tải media"
+        case .compressing: return "Đang nén media"
+        case .committing: return "Đang lưu vào Kho"
+        case .verifying: return "Đang xác minh"
+        default: return "Đang chuẩn bị"
+        }
+    }
+
+    private var currentPhaseLabel: String {
+        switch activity.phase {
+        case .preparing: return "Chuẩn bị"
+        case .downloading: return "Tải"
+        case .verifying: return "Xác minh"
+        case .compressing: return "Nén"
+        case .editing, .exporting: return "Xử lý"
+        case .committing: return "Lưu Kho"
+        default: return "Đang xử lý"
+        }
+    }
+
+    @ViewBuilder
+    private func downloadMetrics(_ sample: TransferSample) -> some View {
+        let downloaded = ByteCountFormatter.string(fromByteCount: sample.bytes, countStyle: .file)
+        HStack {
+            if let total = sample.total, total > 0 {
+                let totalText = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+                Text("\(downloaded) / ~\(totalText)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("\(downloaded) · Chưa xác định tổng")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if let speed = sample.speed, speed.isFinite, speed > 0 {
+                Text(String(format: "%.1f MB/s", speed / 1e6))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        if let eta = sample.eta, let text = etaLabel(eta) {
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func etaLabel(_ seconds: Double) -> String? {
+        guard seconds.isFinite, seconds >= 0, seconds < Double(Int.max / 2) else { return nil }
+        let s = Int(seconds.rounded())
+        if s < 60 { return "Còn khoảng \(s) giây" }
+        let m = s / 60
+        let r = s % 60
+        return r == 0 ? "Còn khoảng \(m) phút" : "Còn khoảng \(m) phút \(r) giây"
+    }
+
+    @ViewBuilder
+    private var activePhaseIndicator: some View {
+        HStack(spacing: 6) {
+            ProgressView()
+                .controlSize(.mini)
+                .tint(Color.indigo)
+            Text("Giai đoạn hiện tại: \(currentPhaseLabel)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func completedSection(_ receipt: PendingMedia) -> some View {
+        let inputBytes = receipt.items.reduce(Int64(0)) { $0 + Int64($1.originalBytes) }
+        let outputBytes = receipt.items.reduce(Int64(0)) { $0 + Int64($1.bytes) }
+        let compressedCount = receipt.items.filter { $0.compression == .compressed }.count
+        let savedBytes = max(Int64(0), inputBytes - outputBytes)
+        let savedPct = inputBytes > 0 ? (Double(savedBytes) * 100.0 / Double(inputBytes)) : 0
+        let remainingRatio = inputBytes > 0 ? min(1.0, max(0.0, Double(outputBytes) / Double(inputBytes))) : 1.0
+        let isPartial = !receipt.skipped.isEmpty
+        let didCompress = receipt.parent == nil && compressedCount > 0 && savedBytes > 0
+        let isSingle = receipt.items.count == 1
+
+        Section {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(spacing: 8) {
+                    Image(systemName: isPartial ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 36))
+                        .foregroundStyle(isPartial ? Color.orange : Color.green)
+                    Text(isPartial ? "Đã lưu một phần vào Kho" : "Đã lưu vào Kho")
+                        .font(.title3.weight(.bold))
+                    Text(completedSummaryText(receipt))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+
+                if inputBytes > 0 && outputBytes > 0 {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .center) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(didCompress ? "Ban đầu" : "Dung lượng gốc")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(ByteCountFormatter.string(fromByteCount: inputBytes, countStyle: .file))
+                                    .font(.title3.weight(.semibold).monospacedDigit())
                             }
-                        }
-                        ForEach(receipt.items) { item in
-                            Button("Xem kết quả · " + ByteCountFormatter.string(fromByteCount: Int64(item.bytes), countStyle: .file)) {
-                                viewing = item
-                            }.buttonStyle(.borderless)
-                        }
-                    }
-                    if jobs.occupied && !jobs.running {
-                        if let receipt = jobs.pending {
-                            Text(verbatim: receipt.source.rawValue).font(.caption).lineLimit(3)
-                            if jobs.prepared.isEmpty {
-                                Button("Chuẩn bị xuất riêng") { jobs.prepareExports() }.buttonStyle(.bordered)
-                            } else {
-                                ForEach(jobs.prepared, id: \.self) { url in
-                                    ShareLink(item: url) {
-                                        Label("Xuất tệp \((jobs.prepared.firstIndex(of: url) ?? 0) + 1)", systemImage: "square.and.arrow.up")
-                                    }.buttonStyle(.bordered)
-                                }
-                            }
-                            Button("Ghi lại kết quả (\(receipt.items.count))") {
-                                target = receipt.draft ? store.resourceReference(for: receipt.source)?.id : nil
-                                confirmRetry = true
-                            }
-                            .buttonStyle(.bordered)
-                            .confirmationDialog("Ghi kết quả vào Kho?", isPresented: $confirmRetry, titleVisibility: .visible) {
-                                Button(receipt.draft ? (target == nil ? "Tạo trang từ bản nháp" : "Thêm vào trang đã lưu cùng URL") :
-                                        (receipt.replacing == nil ? "Thêm vào trang ban đầu" : "Thay video ban đầu")) {
-                                    jobs.retry(store: store, owner: target)
-                                }
-                            }
-                        }
-                        Button("Bỏ kết quả chờ", role: .destructive) { confirmDiscard = true }
-                            .buttonStyle(.bordered)
-                            .confirmationDialog("Xóa vĩnh viễn kết quả chờ? Giữ nguyên dữ liệu đã ghi vào Kho.",
-                                                isPresented: $confirmDiscard, titleVisibility: .visible) {
-                                Button("Xóa kết quả chờ", role: .destructive) { jobs.discard() }
-                            }
-                    }
-                    if jobs.running {
-                        ProgressView(value: min(max(activity.progress, 0), 1))
-                        HStack {
-                            Text("Giữ app mở khi xử lý. Có thể đóng Kho để duyệt web.")
-                                .font(.caption2)
+                            Spacer()
+                            Image(systemName: "arrow.right")
+                                .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Button("Hủy", role: .cancel) { jobs.cancel() }
-                                .font(.caption.weight(.semibold))
-                                .buttonStyle(.bordered)
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text(didCompress ? "Sau nén" : "Đã lưu")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(ByteCountFormatter.string(fromByteCount: outputBytes, countStyle: .file))
+                                    .font(.title3.weight(.semibold).monospacedDigit())
+                            }
+                        }
+
+                        if didCompress {
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule()
+                                        .fill(Color.secondary.opacity(0.22))
+                                    Capsule()
+                                        .fill(Color.green)
+                                        .frame(width: max(8, geo.size.width * remainingRatio))
+                                }
+                            }
+                            .frame(height: 8)
+
+                            Text(String(format: "Tiết kiệm %@ · %.1f%%",
+                                        ByteCountFormatter.string(fromByteCount: savedBytes, countStyle: .file),
+                                        savedPct))
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(Color.green)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                        } else if isSingle, let reason = receipt.items.first?.compression {
+                            Text(reason.label)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                        }
+                    }
+                    .padding(12)
+                    .background(Color(UIColor.secondarySystemFill), in: RoundedRectangle(cornerRadius: 12))
+                }
+
+                if isPartial {
+                    Text("Bỏ qua mục số: " + receipt.skipped.map(String.init).joined(separator: ", "))
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                if isSingle, let item = receipt.items.first {
+                    Button {
+                        viewing = item
+                    } label: {
+                        Label("Xem trong Kho", systemImage: "archivebox.fill")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color.green)
+                } else {
+                    ForEach(Array(receipt.items.enumerated()), id: \.element.id) { index, item in
+                        Button {
+                            viewing = item
+                        } label: {
+                            HStack {
+                                Label("Xem mục \(index + 1)", systemImage: item.video ? "film" : "photo")
+                                Spacer()
+                                Text(ByteCountFormatter.string(fromByteCount: Int64(item.bytes), countStyle: .file))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+
+                DisclosureGroup("Thông tin media", isExpanded: $showMediaInfo) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if isSingle, let first = receipt.items.first {
+                            infoRow(label: "Định dạng", value: first.format.rawValue.uppercased())
+                            if let duration = first.duration {
+                                infoRow(label: "Thời lượng", value: VaultFormat.clock(duration))
+                            }
+                            if let reason = first.compression {
+                                infoRow(label: "Trạng thái nén", value: reason.label)
+                            }
+                            if let locator = first.locator {
+                                urlCopyRow(label: "URL stream", url: locator.rawValue)
+                            }
+                        } else {
+                            infoRow(label: "Số mục đã lưu", value: "\(receipt.items.count) (đã nén \(compressedCount))")
+                            ForEach(Array(receipt.items.enumerated()), id: \.element.id) { index, item in
+                                Divider()
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text("Mục \(index + 1) · \(item.format.rawValue.uppercased())")
+                                            .font(.caption.weight(.semibold))
+                                        if let duration = item.duration {
+                                            Text("· \(VaultFormat.clock(duration))")
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Text(
+                                            ByteCountFormatter.string(fromByteCount: Int64(item.originalBytes), countStyle: .file)
+                                            + " → "
+                                            + ByteCountFormatter.string(fromByteCount: Int64(item.bytes), countStyle: .file)
+                                        )
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    }
+                                    if let reason = item.compression {
+                                        Text(reason.label)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if let locator = item.locator {
+                                        urlCopyRow(label: "URL stream mục \(index + 1)", url: locator.rawValue)
+                                    }
+                                }
+                            }
+                        }
+                        Divider()
+                        urlCopyRow(label: "URL web", url: receipt.source.rawValue)
+                    }
+                    .padding(.top, 6)
+                }
+                .font(.subheadline.weight(.medium))
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private func completedSummaryText(_ receipt: PendingMedia) -> String {
+        if receipt.items.count > 1 {
+            let compressed = receipt.items.filter { $0.compression == .compressed }.count
+            if compressed > 0 {
+                return "\(receipt.items.count) mục · Đã nén \(compressed)/\(receipt.items.count)"
+            }
+            return "\(receipt.items.count) mục"
+        }
+        guard let item = receipt.items.first else { return "" }
+        if let duration = item.duration {
+            return "Video · \(VaultFormat.clock(duration))"
+        }
+        return "Ảnh · \(item.format.rawValue.uppercased())"
+    }
+
+    @ViewBuilder
+    private func infoRow(label: String, value: String) -> some View {
+        HStack {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .font(.caption.weight(.medium).monospacedDigit())
+        }
+    }
+
+    @ViewBuilder
+    private func urlCopyRow(label: String, url: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(label)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    UIPasteboard.general.string = url
+                } label: {
+                    Label("Sao chép", systemImage: "doc.on.doc")
+                        .font(.caption2)
+                }
+                .buttonStyle(.borderless)
+            }
+            Text(verbatim: url)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+        }
+    }
+
+    @ViewBuilder
+    private var pendingSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .foregroundStyle(.orange)
+                    Text(activity.status.isEmpty ? "Còn kết quả chờ ghi." : activity.status)
+                        .font(.subheadline.weight(.semibold))
+                }
+                if let receipt = jobs.pending {
+                    Text(verbatim: receipt.source.rawValue)
+                        .font(.caption)
+                        .lineLimit(3)
+                        .foregroundStyle(.secondary)
+                    if jobs.prepared.isEmpty {
+                        Button("Chuẩn bị xuất riêng") { jobs.prepareExports() }
+                            .buttonStyle(.bordered)
+                    } else {
+                        ForEach(jobs.prepared, id: \.self) { url in
+                            ShareLink(item: url) {
+                                Label("Xuất tệp \((jobs.prepared.firstIndex(of: url) ?? 0) + 1)", systemImage: "square.and.arrow.up")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    Button("Ghi lại kết quả (\(receipt.items.count))") {
+                        target = receipt.draft ? store.resourceReference(for: receipt.source)?.id : nil
+                        confirmRetry = true
+                    }
+                    .buttonStyle(.bordered)
+                    .confirmationDialog("Ghi kết quả vào Kho?", isPresented: $confirmRetry, titleVisibility: .visible) {
+                        Button(receipt.draft ? (target == nil ? "Tạo trang từ bản nháp" : "Thêm vào trang đã lưu cùng URL") :
+                                (receipt.replacing == nil ? "Thêm vào trang ban đầu" : "Thay video ban đầu")) {
+                            jobs.retry(store: store, owner: target)
                         }
                     }
                 }
-                .padding(.vertical, 2)
+                Button("Bỏ kết quả chờ", role: .destructive) { confirmDiscard = true }
+                    .buttonStyle(.bordered)
+                    .confirmationDialog("Xóa vĩnh viễn kết quả chờ? Giữ nguyên dữ liệu đã ghi vào Kho.",
+                                        isPresented: $confirmDiscard, titleVisibility: .visible) {
+                        Button("Xóa kết quả chờ", role: .destructive) { jobs.discard() }
+                    }
             }
+            .padding(.vertical, 4)
+        }
+    }
+
+    @ViewBuilder
+    private var statusBannerSection: some View {
+        Section {
+            HStack(spacing: 8) {
+                Image(systemName: activity.status.hasPrefix("Đã lưu") ? "checkmark.circle.fill" : "info.circle")
+                    .foregroundStyle(activity.status.hasPrefix("Đã lưu") ? Color.green : Color.orange)
+                Text(activity.status)
+                    .font(.subheadline)
+            }
+            .padding(.vertical, 2)
         }
     }
 }
 
 struct VaultImportView: View {
-    @Environment(\.dismiss) private var dismiss
     @State private var presentation = UUID()
     let store: BrowserStore
     let row: BrowserStore.Shelf
@@ -509,153 +905,375 @@ struct VaultImportView: View {
     var directType: String? = nil
     private var directMovie: Bool { row.directKind != nil || (directType != nil && canScan()) }
     private var manualLink: Binding<String> {
-        Binding(get: { raw }, set: { value in
+        Binding(get: { manualRaw }, set: { value in
             detected = nil
-            raw = value
+            manualRaw = value
             intake.probe(value, videos: true, access: MediaAccess(patterns: store.blockedMediaPatterns))
         })
     }
+
+    private enum SourceTab: String, CaseIterable {
+        case detected = "Đã phát hiện"
+        case direct = "Link trực tiếp"
+    }
+
+    @State private var sourceTab: SourceTab = .detected
     @State private var detected: ExactResourceURL?
     @ObservedObject private var jobs = VaultJobs.shared
     @StateObject private var intake = IntakePreview()
-    @State private var raw = ""
+    @State private var manualRaw = ""
     @AppStorage("media.video.keep") private var original = false
-    @State private var confirmedLinks = Set<String>()
-    @State private var showManualURL = false
+    @AppStorage("media.image.keep") private var keepImage = false
+    @State private var zoomPreview: StagedAsset?
+    @State private var didInitializeTab = false
+    @State private var completedHere = false
 
-    private var selectedInfo: (host: String, tail: String, ext: String, isHLS: Bool, isHTTPS: Bool)? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return VaultFormat.hostAndTail(for: trimmed)
+    private var selectedLink: Binding<String?> {
+        Binding(
+            get: { detected?.rawValue },
+            set: { next in
+                detected = next.map { ExactResourceURL($0) }
+            }
+        )
+    }
+
+    private var directPreviewImage: StagedAsset? {
+        guard sourceTab == .direct, intake.items.count == 1,
+              let item = intake.items.first, !item.video, item.locator != nil else { return nil }
+        return item
+    }
+
+    private var hasPhotosBatch: Bool {
+        intake.items.contains(where: { $0.locator == nil })
+    }
+
+    private var canRescanPage: Bool {
+        discovery != nil && canScan()
+    }
+
+    private var directVideoTarget: String? {
+        guard sourceTab == .direct else { return nil }
+        if let probed = intake.videoURL { return probed }
+        if directMovie, let prefilled = detected, prefilled == row.url,
+           manualRaw.trimmingCharacters(in: .whitespacesAndNewlines) == row.url.rawValue {
+            return prefilled.rawValue
+        }
+        return nil
     }
 
     var body: some View {
         Group {
-            if let discovery, canScan() {
+            if completedHere {
                 Section {
-                    VaultDiscoveryPicker(
-                        controller: discovery,
-                        store: store,
-                        canScan: canScan,
-                        directType: directType,
-                        confirmedLinks: $confirmedLinks
-                    ) { link in
-                        intake.clear()
-                        detected = ExactResourceURL(link)
-                        raw = link
-                        confirmedLinks.insert(link)
-                        showManualURL = false
+                    Button {
+                        presentation = UUID()
+                        completedHere = false
+                    } label: {
+                        Label("Tải thêm mục khác", systemImage: "plus.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
                     }
-                } header: {
-                    Text("Dò video trên trang hiện tại")
-                } footer: {
-                    Text("Ưu tiên video đang phát. Hãy kiểm tra nguồn trước khi tải.")
+                    .buttonStyle(.bordered)
                 }
-            }
-
-            Section("Tải media trực tiếp (HTTPS)") {
-                if let info = selectedInfo {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text(info.ext.isEmpty ? "MEDIA" : info.ext)
-                                .font(.caption2.weight(.bold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(info.isHLS ? Color.orange.opacity(0.2) : Color.accentColor.opacity(0.16), in: Capsule())
-                                .foregroundStyle(info.isHLS ? Color.orange : Color.accentColor)
-                            Text(info.host)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            Spacer()
-                            Button("Xóa") {
-                                manualLink.wrappedValue = ""
-                            }
-                            .font(.caption)
-                            .buttonStyle(.borderless)
-                        }
-                        Text(verbatim: raw).font(.caption).textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if info.isHLS {
-                            Label("HLS VOD · fMP4 hoặc TS H.264/AAC, không mã hóa.", systemImage: "exclamationmark.triangle")
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                        }
-                    }
-                    .padding(.vertical, 2)
-
-                    DisclosureGroup("Xem hoặc sửa URL đầy đủ", isExpanded: $showManualURL) {
-                        TextField("Liên kết HTTPS trực tiếp", text: manualLink, axis: .vertical)
-                            .keyboardType(.URL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .font(.caption)
-                            .textSelection(.enabled)
-                    }
-                    .font(.caption)
-                } else {
-                    TextField("Dán liên kết HTTPS trực tiếp (MP4 / ảnh)", text: manualLink)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+            } else if !jobs.running && !jobs.occupied {
+                if !hasPhotosBatch {
+                    sourceCardSection
+                    saveActionSection
                 }
-
-                if intake.videoURL != nil || detected != nil {
-                    Picker("Chất lượng lưu", selection: $original) {
-                        Text("Tự nén (~35 MB)").tag(false)
-                        Text("Giữ gốc").tag(true)
-                    }
-                    .pickerStyle(.segmented)
-
-                    Text(original
-                         ? "Lưu nguyên bản sau khi tải và xác minh xong (tốn dung lượng hơn)."
-                         : "Tải đủ trước khi tự nén. Mục tiêu mềm khoảng 35 MB (video dài có thể cao hơn). Nếu nén không nhẹ hơn hoặc máy nóng sẽ tự giữ bản tải gốc.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                IntakePanel(preview: intake, videos: true, downloaderLayout: true) { items, failed, keep, movie in
+                    start(.staged(items, failed, keep, movie))
                 }
-
-                Button {
-                    start(.web(intake.videoURL ?? raw, true, original))
-                } label: {
-                    Text("Tải và lưu vào Kho")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(intake.videoURL == nil && detected == nil)
-
-                Text("HTTPS · ảnh tĩnh, MP4, HLS VOD. Dùng cookie phù hợp với từng máy chủ khi chọn từ trang.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            IntakePanel(preview: intake, videos: true) { items, failed, keep, movie in
-                start(.staged(items, failed, keep, movie))
             }
         }
         .onAppear {
-            if raw.isEmpty && directMovie {
+            if !didInitializeTab {
+                didInitializeTab = true
+                if directMovie || row.directImage || !canRescanPage {
+                    sourceTab = .direct
+                } else {
+                    sourceTab = .detected
+                }
+            }
+            if manualRaw.isEmpty && directMovie {
                 detected = row.url
-                raw = row.url.rawValue
-            } else if raw.isEmpty && row.directImage {
+                manualRaw = row.url.rawValue
+            } else if manualRaw.isEmpty && row.directImage {
                 manualLink.wrappedValue = row.url.rawValue
             }
         }
         .onChange(of: directType) { _ in
-            if raw.isEmpty && directMovie { detected = row.url; raw = row.url.rawValue }
+            if manualRaw.isEmpty && directMovie {
+                sourceTab = .direct
+                detected = row.url
+                manualRaw = row.url.rawValue
+            }
+        }
+        .fullScreenCover(item: $zoomPreview) { item in
+            ZoomFile(url: item.file)
         }
         .disabled(jobs.running || jobs.occupied)
-        .onChange(of: jobs.completedImport) { if $0 == presentation { dismiss() } }
+        .onChange(of: jobs.completedImport) { id in
+            guard id == presentation else { return }
+            intake.clear()
+            detected = nil
+            manualRaw = ""
+            completedHere = true
+        }
         .onChange(of: jobs.staleImport) { id in
             guard id == presentation, detected != nil, canScan() else { return }
             presentation = UUID()
+            detected = nil
             discovery?.scanMedia(blockedPatterns: store.blockedMediaPatterns, detailed: true, refresh: true)
+        }
+    }
+
+    @ViewBuilder
+    private var sourceCardSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("Nguồn media")
+                        .font(.headline)
+                    Spacer()
+                    if let discovery, canScan() {
+                        Button("Dò lại") {
+                            guard canScan() else { return }
+                            detected = nil
+                            discovery.scanMedia(
+                                directType: directType,
+                                blockedPatterns: store.blockedMediaPatterns,
+                                detailed: true,
+                                refresh: true
+                            )
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .buttonStyle(.borderless)
+                    }
+                }
+
+                Picker("Nguồn", selection: $sourceTab) {
+                    Text(SourceTab.detected.rawValue).tag(SourceTab.detected)
+                    Text(SourceTab.direct.rawValue).tag(SourceTab.direct)
+                }
+                .pickerStyle(.segmented)
+
+                if sourceTab == .detected {
+                    detectedSourceContent
+                } else {
+                    directSourceContent
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    @ViewBuilder
+    private var detectedSourceContent: some View {
+        if let discovery, canScan() {
+            VaultDiscoveryPicker(
+                controller: discovery,
+                store: store,
+                canScan: canScan,
+                directType: directType,
+                selectedLink: selectedLink
+            ) { link in
+                intake.clear()
+                detected = ExactResourceURL(link)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Trang hiện tại chưa sẵn sàng để dò video.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("Dán link trực tiếp") {
+                    sourceTab = .direct
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderless)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var directSourceContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                TextField("https://…", text: manualLink, axis: .vertical)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.subheadline)
+                    .textSelection(.enabled)
+                    .lineLimit(1...3)
+
+                if !manualRaw.isEmpty {
+                    Button {
+                        manualLink.wrappedValue = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Xóa liên kết")
+                }
+
+                Button {
+                    let board = UIPasteboard.general
+                    if let pasted = board.url?.absoluteString ?? board.string {
+                        manualLink.wrappedValue = pasted
+                    }
+                } label: {
+                    Image(systemName: "doc.on.clipboard")
+                        .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Dán liên kết từ bộ nhớ tạm")
+            }
+            .padding(10)
+            .background(Color(UIColor.secondarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+
+            if intake.checking {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Đang kiểm tra liên kết…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if !intake.message.isEmpty {
+                Text(intake.message)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            if let image = directPreviewImage {
+                directImagePreviewCard(image)
+            } else if let target = directVideoTarget {
+                let info = VaultFormat.hostAndTail(for: target)
+                HStack(spacing: 8) {
+                    Image(systemName: "film")
+                        .font(.title3)
+                        .foregroundStyle(Color.indigo)
+                        .frame(width: 36, height: 36)
+                        .background(Color(UIColor.secondarySystemFill), in: RoundedRectangle(cornerRadius: 8))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(info.isHLS ? "HLS" : (info.ext.isEmpty ? "Video trực tiếp" : info.ext))
+                            .font(.subheadline.weight(.semibold))
+                        Text(info.host)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                }
+            } else if manualRaw.isEmpty {
+                Text("HTTPS · tự nhận diện ảnh tĩnh, MP4, HLS.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func directImagePreviewCard(_ image: StagedAsset) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                zoomPreview = image
+            } label: {
+                AlbumImage(file: image.file, limit: 768)
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: 260)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+            .buttonStyle(.plain)
+
+            HStack {
+                if let size = image.pixels {
+                    Text("\(image.displayFormat) · \(Int(size.width)) × \(Int(size.height))")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.green)
+                } else {
+                    Text(image.displayFormat)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.green)
+                }
+                Spacer()
+                Text(ByteCountFormatter.string(fromByteCount: Int64(image.bytes), countStyle: .file))
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.primary)
+            }
+
+            Text("Chạm ảnh để xem toàn màn hình")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .center)
+        }
+    }
+
+    @ViewBuilder
+    private var saveActionSection: some View {
+        if let image = directPreviewImage {
+            Section("Chế độ lưu") {
+                Picker("Chất lượng lưu ảnh", selection: $keepImage) {
+                    Text("Tự nén").tag(false)
+                    Text("Giữ gốc").tag(true)
+                }
+                .pickerStyle(.segmented)
+
+                Text(keepImage
+                     ? "Giữ nguyên dữ liệu ảnh nhận được."
+                     : "Sử dụng cấu hình nén ảnh chung của MiniCC.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Button {
+                    start(.staged([image], intake.skipped, keepImage, original))
+                } label: {
+                    Label("Lưu ảnh vào Kho", systemImage: "archivebox.fill")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        } else {
+            let activeVideoTarget: String? = (sourceTab == .detected)
+                ? (canScan() ? detected?.rawValue : nil)
+                : directVideoTarget
+            Section("Chế độ lưu") {
+                Picker("Chất lượng lưu", selection: $original) {
+                    Text("Tự nén (~35 MB)").tag(false)
+                    Text("Giữ gốc").tag(true)
+                }
+                .pickerStyle(.segmented)
+
+                Text(original
+                     ? "Lưu nguyên bản sau khi tải và xác minh xong."
+                     : "Tải đầy đủ trước khi nén. Mục tiêu dung lượng mềm.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Button {
+                    guard let target = activeVideoTarget else { return }
+                    start(.web(target, true, original))
+                } label: {
+                    Label("Tải và lưu vào Kho", systemImage: "arrow.down")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(activeVideoTarget == nil)
+            }
         }
     }
 
     private func start(_ input: VaultJobs.Input) {
         guard authorized() else { jobs.status = VaultError.stale.message; return }
         if case .web(let link, let video, let original, _) = input {
+            let expectedTab = sourceTab
+            let expectedRaw = expectedTab == .direct ? manualRaw : (detected?.rawValue ?? "")
             if directMovie, ExactResourceURL(link) == row.url, detected == row.url {
                 if let view = discovery?.webView, canScan(), let page = view.url, ExactResourceURL(page.absoluteString) == row.url {
                     Task { @MainActor in
@@ -672,9 +1290,10 @@ struct VaultImportView: View {
             }
             if detected == ExactResourceURL(link), let discovery {
                 discovery.confirmDownload(link) { url, document in
-                    guard url != nil, let view = discovery.webView, canScan(), authorized(),
-                          ExactResourceURL(raw) == ExactResourceURL(link) else {
+                    let currentMatch = (expectedTab == .direct) ? (manualRaw == expectedRaw) : (detected == ExactResourceURL(link))
+                    guard url != nil, let view = discovery.webView, canScan(), authorized(), currentMatch else {
                         if canScan(), authorized() {
+                            detected = nil
                             discovery.scanMedia(blockedPatterns: store.blockedMediaPatterns, detailed: true, refresh: true)
                         }
                         jobs.status = "Nguồn đã thay đổi hoặc không hỗ trợ tải. Chọn lại video."; return
@@ -685,8 +1304,8 @@ struct VaultImportView: View {
                         if let document {
                             access = await MediaDiscovery.access(in: view, page: document, patterns: store.blockedMediaPatterns)
                         }
-                        guard canScan(), authorized(), view.url == page, discovery.webView === view,
-                              ExactResourceURL(raw) == ExactResourceURL(link) else { return }
+                        let stillMatch = (expectedTab == .direct) ? (manualRaw == expectedRaw) : (detected == ExactResourceURL(link))
+                        guard canScan(), authorized(), view.url == page, discovery.webView === view, stillMatch else { return }
                         jobs.start(.web(link, video, original, access), row: row, store: store, presentation: presentation)
                     }
                 }
@@ -702,130 +1321,167 @@ private struct VaultDiscoveryPicker: View {
     let store: BrowserStore
     let canScan: () -> Bool
     let directType: String?
-    @Binding var confirmedLinks: Set<String>
+    @Binding var selectedLink: String?
     let select: (String) -> Void
 
     @State private var active = false
+    @State private var showAll = false
     @State private var expandedURLs = Set<Int>()
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Button {
-                guard canScan() else { return }
-                active = true
-                controller.scanMedia(directType: directType, blockedPatterns: store.blockedMediaPatterns, detailed: true, refresh: true)
-            } label: {
-                Label(active ? "Dò lại video trên trang này" : "Dò video trên trang này", systemImage: "magnifyingglass")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4)
-            }
-            .buttonStyle(.bordered)
-            .onAppear {
-                guard canScan() else { return }
-                active = true
-                controller.scanMedia(directType: directType, blockedPatterns: store.blockedMediaPatterns, detailed: true)
-            }
-
-            if active && canScan() {
-                if controller.mediaStatus == .searching {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text("Đang dò ứng viên video…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                if let message = controller.mediaStatus.message {
-                    Text(message)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                if !controller.detectedMediaURLs.isEmpty {
-                    Text("Tìm thấy \(controller.detectedMediaURLs.count) ứng viên · chưa xác minh quảng cáo")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-
-                    ForEach(Array(controller.detectedMediaURLs.enumerated()), id: \.offset) { index, link in
-                        candidateCard(index: index, link: link)
-                    }
-                }
-            }
+    private var orderedCandidates: [(offset: Int, link: String)] {
+        let items = Array(controller.detectedMediaURLs.enumerated()).map { (offset: $0.offset, link: $0.element) }
+        return items.sorted { lhs, rhs in
+            let lHint = controller.hint(for: lhs.link)
+            let rHint = controller.hint(for: rhs.link)
+            let lPlaying = lHint?.playing == true
+            let rPlaying = rHint?.playing == true
+            if lPlaying != rPlaying { return lPlaying }
+            return lhs.offset < rhs.offset
         }
     }
 
-    private func candidateCard(index: Int, link: String) -> some View {
+    private var primaryCandidate: (offset: Int, link: String)? {
+        if let activeLink = selectedLink,
+           let match = orderedCandidates.first(where: { $0.link == activeLink }) {
+            return match
+        }
+        return orderedCandidates.first
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if controller.mediaStatus == .searching {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Đang dò ứng viên video…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let message = controller.mediaStatus.message {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !orderedCandidates.isEmpty {
+                if showAll || orderedCandidates.count == 1 {
+                    ForEach(orderedCandidates, id: \.offset) { item in
+                        candidateCard(index: item.offset, link: item.link)
+                    }
+                } else if let primary = primaryCandidate {
+                    candidateCard(index: primary.offset, link: primary.link, showExpandToggle: true)
+                }
+
+                Text("\(orderedCandidates.count) ứng viên · Chưa xác minh quảng cáo")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if active && controller.mediaStatus != .searching {
+                Text("Chưa phát hiện nguồn trên trang này. Nhấn Dò lại hoặc chuyển sang Link trực tiếp.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .onAppear {
+            guard canScan(), !active else { return }
+            active = true
+            controller.scanMedia(directType: directType, blockedPatterns: store.blockedMediaPatterns, detailed: true)
+        }
+    }
+
+    @ViewBuilder
+    private func candidateCard(index: Int, link: String, showExpandToggle: Bool = false) -> some View {
         let info = VaultFormat.hostAndTail(for: link)
-        let isConfirmed = confirmedLinks.contains(link)
+        let hint = controller.hint(for: link)
+        let isSelected = (selectedLink == link)
         let isExpanded = expandedURLs.contains(index)
 
-        return VStack(alignment: .leading, spacing: 6) {
-            if let hint = controller.hint(for: link) {
-                Text([hint.playing ? "Đang phát" : nil, hint.kind,
-                      hint.duration.map { String(format: "%.1f s", $0) }].compactMap { $0 }.joined(separator: " · "))
-                    .font(.caption)
-            }
-            HStack(alignment: .top, spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(Color(UIColor.tertiarySystemFill))
+                        .frame(width: 48, height: 48)
+                    Image(systemName: iconName(for: info, hint: hint))
+                        .font(.title3)
+                        .foregroundStyle(isSelected ? Color.green : badgeColor(for: info))
+                }
+
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text("#\(index + 1)")
-                            .font(.caption2.monospacedDigit().weight(.bold))
-                            .foregroundStyle(.secondary)
-
-                        Text(info.ext.isEmpty ? "KHÁC" : info.ext)
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(badgeColor(for: info).opacity(0.18), in: Capsule())
-                            .foregroundStyle(badgeColor(for: info))
-
-                        if isConfirmed {
-                            Label("Đã chọn", systemImage: "checkmark.circle.fill")
+                        Text("Video \(index + 1)")
+                            .font(.subheadline.weight(.semibold))
+                        if hint?.playing == true {
+                            Text("Đang phát")
                                 .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.green.opacity(0.18), in: Capsule())
+                                .foregroundStyle(.green)
+                        }
+                        if isSelected {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption)
                                 .foregroundStyle(.green)
                         }
                     }
 
-                    Text(verbatim: link)
-                        .font(.caption).foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Text(info.host)
+                    Text(candidateMetaLine(info: info, hint: hint))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
 
-                    Text(classificationText(for: info))
+                    Text(info.host)
                         .font(.caption2)
-                        .foregroundStyle(info.isHLS ? .orange : .secondary)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
 
                 Spacer(minLength: 4)
 
-                if !info.isHTTPS {
+                if showExpandToggle && orderedCandidates.count > 1 {
+                    Button {
+                        showAll.toggle()
+                    } label: {
+                        Image(systemName: showAll ? "chevron.up" : "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(6)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Xem danh sách ứng viên")
+                } else if !info.isHTTPS {
                     Text("Cần HTTPS")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.orange)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
-                        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
                 } else {
                     Button {
                         if canScan() { select(link) }
                     } label: {
-                        Text(isConfirmed ? "Đã chọn" : "Chọn")
+                        Text(isSelected ? "Đã chọn" : "Chọn")
                             .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(isConfirmed ? .green : .accentColor)
+                    .tint(isSelected ? .green : .indigo)
+                    .controlSize(.small)
                 }
             }
 
+            if showExpandToggle && info.isHTTPS && !isSelected {
+                Button {
+                    if canScan() { select(link) }
+                } label: {
+                    Text("Chọn ứng viên này")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
             DisclosureGroup(
-                "Sao chép URL",
+                "Xem / sao chép URL",
                 isExpanded: Binding(
                     get: { isExpanded },
                     set: { open in
@@ -834,7 +1490,7 @@ private struct VaultDiscoveryPicker: View {
                     }
                 )
             ) {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
                     Text(verbatim: link)
                         .font(.system(size: 11, design: .monospaced))
                         .textSelection(.enabled)
@@ -852,25 +1508,41 @@ private struct VaultDiscoveryPicker: View {
             .foregroundStyle(.secondary)
         }
         .padding(10)
-        .background(Color(UIColor.secondarySystemFill), in: RoundedRectangle(cornerRadius: 10))
+        .background(Color(UIColor.secondarySystemFill), in: RoundedRectangle(cornerRadius: 12))
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(isConfirmed ? Color.green.opacity(0.7) : Color.secondary.opacity(0.18), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(isSelected ? Color.green.opacity(0.75) : Color.clear, lineWidth: 1.5)
         )
+    }
+
+    private func iconName(for info: (host: String, tail: String, ext: String, isHLS: Bool, isHTTPS: Bool),
+                          hint: WebController.MediaHint?) -> String {
+        if ["JPG", "JPEG", "PNG", "HEIC", "WEBP"].contains(info.ext) { return "photo" }
+        return "film"
+    }
+
+    private func candidateMetaLine(info: (host: String, tail: String, ext: String, isHLS: Bool, isHTTPS: Bool),
+                                   hint: WebController.MediaHint?) -> String {
+        var parts = [String]()
+        if info.isHLS {
+            parts.append("HLS")
+        } else if !info.ext.isEmpty {
+            parts.append(info.ext)
+        } else if let kind = hint?.kind, !kind.isEmpty {
+            parts.append(kind)
+        } else {
+            parts.append("MEDIA")
+        }
+        if let duration = hint?.duration, duration.isFinite, duration > 0 {
+            parts.append(VaultFormat.clock(duration))
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func badgeColor(for info: (host: String, tail: String, ext: String, isHLS: Bool, isHTTPS: Bool)) -> Color {
         if info.isHLS { return .orange }
-        if info.ext == "MP4" || info.ext == "M4V" || info.ext == "MOV" { return .accentColor }
+        if info.ext == "MP4" || info.ext == "M4V" || info.ext == "MOV" { return .indigo }
         if ["JPG", "JPEG", "PNG", "HEIC", "WEBP"].contains(info.ext) { return .teal }
         return .secondary
-    }
-
-    private func classificationText(for info: (host: String, tail: String, ext: String, isHLS: Bool, isHTTPS: Bool)) -> String {
-        if info.isHLS { return "HLS · VOD" }
-        if !info.isHTTPS { return "Không phải HTTPS · không tải trực tiếp được" }
-        if ["JPG", "JPEG", "PNG", "HEIC", "WEBP"].contains(info.ext) { return "Ứng viên ảnh · kiểm tra trước khi tải" }
-        if info.ext == "MP4" || info.ext == "M4V" || info.ext == "MOV" { return "Ứng viên video trực tiếp · chưa xác minh quảng cáo" }
-        return "Ứng viên chưa xác minh · kiểm tra tên tệp và host"
     }
 }
