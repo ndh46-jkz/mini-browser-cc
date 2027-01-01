@@ -418,13 +418,30 @@ struct VaultRegression {
         let lateGrid = capture(a)
         precondition(store.acquireCCCLBDataLease())
         let lateIntent = store.vaultIntent(job: lateGrid.id, tab: tab.id, source: lateGrid.source)!
+        precondition(store.beginVideoEncoding())
         precondition(!store.beginVideoEncoding())
+        store.endVideoEncoding()
         mustFail { try apply(owner(a), .erase) }
         mustFail { try apply(owner(a), .merge(owner(b))) }
         store.releaseCCCLBDataLease()
         precondition(store.beginVideoEncoding())
-        precondition(!store.acquireCCCLBDataLease())
+        precondition(store.acquireCCCLBDataLease())
+        store.releaseCCCLBDataLease()
         store.endVideoEncoding()
+        var query = VaultQuery(order: .random)
+        let all = query.evaluate(store.shelves(), names: [:])
+        precondition(all.total.resources == 2 && all.total.photos == 1)
+        query.kind = "URL"
+        let onlyURL = query.evaluate(store.shelves(), names: [:])
+        precondition(onlyURL.rows.map(\.id) == [owner(a).id] && onlyURL.filtered.bytes == 0)
+        query.kind = "Ảnh"
+        query.duration = 1...20
+        precondition(query.evaluate(store.shelves(), names: [:]).rows.isEmpty)
+        query.duration = nil
+        query.kind = "Tất cả"
+        precondition(query.evaluate(store.shelves(), names: [:]).rows.map(\.id) == all.rows.map(\.id))
+        let plan = try store.mergePreview(owner(a), into: owner(b))
+        precondition(plan.count == 1 && plan.bytes == media.bytes && plan.metadata.alternateNotes == ["first"])
         try apply(owner(a), .merge(owner(b)))
         precondition(store.renewVaultIntent(lateIntent, job: UUID()) == nil)
         failure(.stale) { try wait { store.saveVault(lateIntent, capture: lateGrid, jpeg: jpeg, completion: $0) }.get() }

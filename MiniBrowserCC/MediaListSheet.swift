@@ -7,7 +7,6 @@ struct MediaListSheet: View {
     var onRefresh: () -> Void
     var onCopy: (String) -> Void
     var onBlockPattern: (String) -> Void
-    var onOpenBasecore: () -> Void
     @Environment(\.dismiss) private var dismiss
 
     private func hostLabel(for urlString: String) -> String {
@@ -66,7 +65,7 @@ struct MediaListSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle(urls.isEmpty ? "Get Video" : "Media (\(urls.count))")
+            .navigationTitle(urls.isEmpty ? "urlPB" : "urlPB (\(urls.count))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarLeading) {
@@ -74,13 +73,6 @@ struct MediaListSheet: View {
                         Button("Copy hết") {
                             UIPasteboard.general.string = urls.joined(separator: "\n")
                             onCopy("Đã copy \(urls.count) link")
-                        }
-                    }
-                    Button("Basecore") {
-                        dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                            Diagnostics.shared.usage(.mediaSendToBasecore, surface: .mediaSheet)
-                            onOpenBasecore()
                         }
                     }
                 }

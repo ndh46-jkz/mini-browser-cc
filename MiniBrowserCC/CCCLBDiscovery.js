@@ -169,6 +169,9 @@ function inspect(match, job) {
             if (child && child !== doc) visit(child, frame.contentWindow, depth + 1, [...chain, frame]);
         }
         if (mode === 'quick') return;
+        // Confirm the selected evidence only. Still visit the frame tree and
+        // collect protected/live nodes before accepting an entry.
+        if (match && !['html', 'timing', 'network'].includes(match.evidence)) return;
         // Fetch/XHR are reported by WebKit as resource initiators. Subscribe
         // only while this explicit scan runs, without replacing page APIs.
         const performance = win?.performance;
@@ -277,15 +280,18 @@ snapshot.document = new WeakRef(document);
 snapshot.filters = JSON.stringify(blockedPatterns);
 if (mode === 'links') snapshot.ready = new Promise(resolve => { snapshot.done = resolve; });
 const links = root.mediaLinkJob;
-if (mode === 'capture' && !(typeof activeScan !== 'undefined' && activeScan) && links && !links.borrowed && Date.now() - links.created < 30000 &&
+if (mode === 'capture' && !(typeof activeScan !== 'undefined' && activeScan) && links && (typeof allowReuse === 'undefined' || allowReuse) && Date.now() - links.created < 30000 &&
     links.document.deref() === document && links.filters === JSON.stringify(blockedPatterns) && links.identity.every((value, i) => value === identity[i])) {
     await links.ready;
     if (!current() || root[slot] !== snapshot) return null;
     const rows = links.entries.filter(entry => entry.capture && entry.doc.deref() &&
         !blockedPatterns.some(pattern => pattern && entry.url.toLowerCase().includes(pattern.toLowerCase())) &&
         (!entry.node || (entry.node.deref()?.currentSrc || '') === entry.playerSource));
-    if (rows.length && links === root.mediaLinkJob && rows.some(entry => entry.strong)) {
-        links.borrowed = true;
+    if (links === root.mediaLinkJob && links.counts && rows.length === links.entries.filter(entry => entry.capture).length) {
+        if (!rows.length) {
+            clear(snapshot);
+            return {href, counts:links.counts, activation:'off', status:document.readyState === 'loading' ? 'pending' : 'unsupported'};
+        }
         snapshot.entries = rows;
         snapshot.cancelWait = null;
         return {href, activation:'off', counts:links.counts, rows:rows.map((entry, index) => {
@@ -347,6 +353,7 @@ if (mode === 'links') {
     snapshot.counts = counts;
     snapshot.done();
     return { href, counts, urls: entries.map(entry => entry.url),
+        durations: entries.map(entry => entry.duration), kinds: entries.map(entry => entry.kind || ""),
         scores: entries.map(entry => Math.round(entry.score)), playing: entries.map(entry => +entry.playing) };
 }
 const capturable = entries.filter(entry => entry.capture);

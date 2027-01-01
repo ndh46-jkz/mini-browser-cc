@@ -1742,7 +1742,7 @@ final class BrowserStore: ObservableObject {
     private var videoEncoding = false
 
     func beginVideoEncoding() -> Bool {
-        guard !ccclbDataLease, !videoEncoding else { return false }
+        guard !videoEncoding else { return false }
         videoEncoding = true
         return true
     }
@@ -5338,6 +5338,13 @@ extension BrowserStore {
         var id: UUID { asset.id }
     }
 
+    func savedVaultIntent(job: UUID, row: Shelf) -> VaultIntent? {
+        guard !isLoadingState, !recoveryRequired, !dataRestartRequired, savedResources[row.url]?.id == row.id else { return nil }
+        if ccclbDataLease { captureOwner = row.id }
+        retainTemporaryMetadata(at: row.url)
+        return VaultIntent(id: job, source: row.url, owner: self)
+    }
+
     func vaultIntent(job: UUID, tab: TabID, source: ExactResourceURL) -> VaultIntent? {
         precondition(Thread.isMainThread)
         guard !isLoadingState, !recoveryRequired, !pendingDeletedIDs.contains(tab),
@@ -5711,20 +5718,23 @@ extension BrowserStore {
                         captureEpoch[url] = UUID()
                     }
                 }
+                let projectionChanges = change.affectedURLs.filter {
+                    savedResources[$0] != change.resources[$0] && urlIndex.byExact[$0] != nil
+                }
                 savedResources = change.resources
-                for key in resourceMetadata.keys.filter({ change.resources[$0] != nil }) { resourceMetadata[key] = nil }
+                for key in change.affectedURLs where change.resources[key] != nil { resourceMetadata[key] = nil }
                 vaultSnapshotCache = change.grids
                 vaultAssets = Dictionary(uniqueKeysWithValues: change.grids.map { ($0.id, $0) })
                 media = change.media
                 if !missingVaultFiles.isEmpty { missingVaultFiles.formIntersection(files.map(\.id)) }
                 objectWillChange.send()
-                for url in change.affectedURLs {
+                for url in projectionChanges {
                     for id in urlIndex.byExact[url] ?? [] {
                         guard let index = positions[id] else { continue }
                         tabStorage[index] = projectMetadata(tabStorage[index], for: url)
                     }
                 }
-                invalidateTabList()
+                if !projectionChanges.isEmpty { invalidateTabList() }
             case .reserve(let reservation):
                 vaultReservations[reservation.id] = reservation
             case .save(let asset, let promotion):
@@ -5800,7 +5810,7 @@ extension BrowserStore {
     }
 
     func acquireCCCLBDataLease() -> Bool {
-        guard !ccclbDataLease, !videoEncoding, dataOperation == nil, !dataRestartRequired else { return false }
+        guard !ccclbDataLease, dataOperation == nil, !dataRestartRequired else { return false }
         ccclbDataLease = true
         return true
     }
@@ -6283,7 +6293,7 @@ extension BrowserStore {
         let rows = savedResources.values.map { r in
             let g = grids[r.id] ?? []
             let m = items[r.id] ?? []
-            let date = max(r.savedAt ?? .distantPast, g.map(\.capture.created).max() ?? .distantPast,
+            let date = r.savedAt ?? max(g.map(\.capture.created).max() ?? .distantPast,
                            m.map(\.created).max() ?? .distantPast)
             return Shelf(id: r.id, url: r.url, metadata: r.metadata, saved: date, grids: g, media: m)
         }.sorted { $0.saved == $1.saved ? $0.url.rawValue.utf8.lexicographicallyPrecedes($1.url.rawValue.utf8) : $0.saved > $1.saved }
@@ -6291,7 +6301,9 @@ extension BrowserStore {
         return rows
     }
 
+    enum ShelfBatch { case erase, addTag(UUID), removeTag(UUID) }
     enum ShelfAction {
+        case batch([Shelf], ShelfBatch)
         case rename(ExactResourceURL), merge(Shelf), move(Set<UUID>, Shelf)
         case remove(Set<UUID>), erase, annotate(ResourceMetadata)
         case add([(VaultMedia, URL)], replacing: UUID?)
@@ -6348,6 +6360,31 @@ extension BrowserStore {
         next.affectedURLs.insert(row.url)
         var removed = Set<UUID>()
         switch action {
+        case .batch(let selection, let command):
+            guard selection.contains(row), Set(selection.map(\.id)).count == selection.count else { throw VaultError.invalid }
+            let current = Dictionary(uniqueKeysWithValues: shelves().map { ($0.id, $0) })
+            for item in selection {
+                guard current[item.id] == item, !item.isDraft else { throw VaultError.stale }
+                next.affectedURLs.insert(item.url)
+                var tags = item.metadata.tagIDs ?? []
+                switch command {
+                case .erase:
+                    guard !producing.contains(item.id), captureOwner != item.id else { throw VaultError.busy }
+                    next.resources[item.url] = nil
+                    removed.formUnion(item.ids)
+                    continue
+                case .addTag(let id):
+                    guard tagCatalog.contains(where: { $0.id == id }) else { throw VaultError.invalid }
+                    if !tags.contains(id) { tags.append(id) }
+                case .removeTag(let id): tags.removeAll { $0 == id }
+                }
+                next.resources[item.url]?.metadata.tagIDs = tags.isEmpty ? nil : tags
+            }
+            if !removed.isEmpty {
+                next.media.removeAll { removed.contains($0.id) }
+                next.grids.removeAll { removed.contains($0.id) }
+            }
+            return next
         case .annotate(let value):
             guard value.alternateNotes == row.metadata.alternateNotes else { throw VaultError.invalid }
             next.resources[row.url]?.metadata = value
@@ -6360,7 +6397,8 @@ extension BrowserStore {
             next.affectedURLs.insert(url)
             next.resources[url] = SavedResource(savedAt: record.savedAt, id: record.id, url: url, metadata: record.metadata)
         case .merge(let target), .move(_, let target):
-            guard target.id != row.id, var owner = savedResources[target.url], owner.id == target.id,
+            guard target.id != row.id, shelves().first(where: { $0.id == target.id }) == target,
+                  var owner = savedResources[target.url], owner.id == target.id,
                   owner.metadata == target.metadata else { throw VaultError.stale }
             next.affectedURLs.insert(target.url)
             var selected = row.ids
@@ -6376,6 +6414,9 @@ extension BrowserStore {
                     else { owner.metadata.alternateNotes.append(note) }
                 }
                 owner.metadata.alternateNotes += record.metadata.alternateNotes
+                var seen = Set<Data>()
+                if let main = owner.metadata.note { seen.insert(Data(main.utf8)) }
+                owner.metadata.alternateNotes = owner.metadata.alternateNotes.filter { seen.insert(Data($0.utf8)).inserted }
                 next.resources[target.url] = owner
                 next.resources[row.url] = nil
             }
@@ -6421,7 +6462,7 @@ extension BrowserStore {
         let retired = Set(files.map(\.id)).subtracting(proposed.grids.map(\.id) + proposed.media.map(\.id))
         let explicitDeletion: Bool
         switch action {
-        case .remove, .erase: explicitDeletion = true
+        case .remove, .erase, .batch(_, .erase): explicitDeletion = true
         default: explicitDeletion = false
         }
         let storage = vaultStorage
@@ -6699,8 +6740,160 @@ extension BrowserStore {
         let partial = directory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: partial) }
         _ = try DataBackup.create(at: partial, state: state, catalog: catalog, source: VaultStorage(documents: directory),
-                                  version: "2.4.0", build: "2040000", cancellation: DataOperationCancellation(),
+                                  version: "2.5.0", build: "2050000", cancellation: DataOperationCancellation(),
                                   decode: backupCatalog)
         try FileManager.default.moveItem(at: partial, to: destination)
+    }
+}
+
+// View-only queries operate on an immutable shelf snapshot. Random rank is
+// process-local, with one seed per browsing session and stable resource IDs.
+struct VaultQuery {
+    enum Scope { case all, url, note, tag }
+    enum Order: String, CaseIterable { case latest = "Mới nhất", oldest = "Cũ nhất", bytes = "Dung lượng", duration = "Thời lượng", random = "Ngẫu nhiên" }
+    var text = ""
+    var scope = Scope.all
+    var kind = "Tất cả"
+    var domain = ""
+    var tags: Set<UUID> = []
+    var hasNote: Bool?
+    var hasTags: Bool?
+    var duration: ClosedRange<Double>?
+    var bytes: ClosedRange<Int>?
+    var saved: ClosedRange<Date>?
+    var compressed: Bool?
+    var order = Order.latest
+    var seed = UUID()
+
+    struct Summary {
+        var resources = 0, videos = 0, photos = 0, grids = 0
+        var videoBytes = 0, photoBytes = 0, gridBytes = 0
+        var savedBytes = 0, known = 0
+        var bytes: Int { videoBytes + photoBytes + gridBytes }
+        mutating func add(_ row: BrowserStore.Shelf) {
+            resources += 1
+            grids += row.grids.count
+            for grid in row.grids { gridBytes += grid.capture.bytes }
+            for item in row.media {
+                if item.video { videos += 1; videoBytes += item.bytes }
+                else { photos += 1; photoBytes += item.bytes }
+                // An edit's input includes discarded time. It cannot be
+                // counted as compression savings, especially for split output.
+                if item.parent == nil, item.compression != nil {
+                    known += 1
+                    savedBytes += max(0, item.originalBytes - item.bytes)
+                }
+            }
+        }
+    }
+
+    struct Result {
+        var rows = [BrowserStore.Shelf]()
+        var representatives = [ResourceID: UUID]()
+        var total = Summary(), filtered = Summary()
+    }
+
+    private static func tokens(_ value: String) -> [String] {
+        BrowserStore.Shelf.fold(value).split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    }
+
+    func evaluate(_ rows: [BrowserStore.Shelf], names: [UUID: String]) -> Result {
+        let words = Self.tokens(text)
+        let host = domain.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        var output = Result()
+        var sizes = [ResourceID: Int](), durations = [ResourceID: Double](), ranks = [ResourceID: Int]()
+        for row in rows {
+            if Task.isCancelled { break }
+            output.total.add(row)
+            let ids = row.metadata.tagIDs ?? []
+            let noted = row.metadata.note != nil || !row.metadata.alternateNotes.isEmpty
+            guard tags.isSubset(of: ids), hasTags.map({ $0 == !ids.isEmpty }) ?? true,
+                  hasNote.map({ $0 == noted }) ?? true, saved?.contains(row.saved) ?? true,
+                  kind != "Thẻ" || !ids.isEmpty, kind != "Ghi chú" || noted else { continue }
+            if !host.isEmpty {
+                let actual = URL(string: row.url.rawValue)?.host?.lowercased() ?? ""
+                guard actual == host || actual.hasSuffix("." + host) else { continue }
+            }
+            if !words.isEmpty {
+                var fields = [String]()
+                if scope == .url || scope == .all { fields.append(row.url.rawValue.removingPercentEncoding ?? row.url.rawValue) }
+                if scope == .note || scope == .all { fields += [row.metadata.note ?? ""] + row.metadata.alternateNotes }
+                if scope == .tag || scope == .all { fields += ids.compactMap { names[$0] } }
+                let haystack = Self.tokens(fields.joined(separator: " ")).joined(separator: " ")
+                guard words.allSatisfy({ haystack.contains($0) }) else { continue }
+            }
+            let item = row.media.last { item in
+                guard kind != "Lưới", kind != "URL", kind != "Video" || item.video,
+                      kind != "Ảnh" || !item.video, bytes?.contains(item.bytes) ?? true else { return false }
+                if let duration {
+                    guard let time = item.duration, duration.contains(time) else { return false }
+                }
+                if let compressed {
+                    guard let status = item.compression, (status == .compressed) == compressed else { return false }
+                }
+                return true
+            }
+            let grid = row.grids.last { grid in
+                kind != "Video" && kind != "Ảnh" && kind != "URL" && compressed == nil &&
+                    (duration.map { range in grid.capture.duration.map { range.contains($0) } ?? false } ?? true) &&
+                    (bytes?.contains(grid.capture.bytes) ?? true)
+            }
+            if kind == "URL" && (!row.media.isEmpty || !row.grids.isEmpty) { continue }
+            if item == nil && grid == nil && (["Video","Ảnh","Lưới"].contains(kind) || compressed != nil || duration != nil || bytes != nil) { continue }
+            output.rows.append(row)
+            output.representatives[row.id] = item?.id ?? grid?.id
+            let previous = output.filtered.bytes
+            output.filtered.add(row)
+            sizes[row.id] = output.filtered.bytes - previous
+            durations[row.id] = item?.duration ?? grid?.capture.duration
+            if order == .random {
+                var hash = Hasher()
+                hash.combine(seed)
+                hash.combine(row.id)
+                ranks[row.id] = hash.finalize()
+            }
+        }
+        output.rows.sort { a, b in
+            switch order {
+            case .latest, .oldest:
+                if a.saved != b.saved { return order == .latest ? a.saved > b.saved : a.saved < b.saved }
+            case .bytes:
+                if sizes[a.id] != sizes[b.id] { return (sizes[a.id] ?? 0) > (sizes[b.id] ?? 0) }
+            case .duration:
+                if durations[a.id] != durations[b.id] { return (durations[a.id] ?? -1) > (durations[b.id] ?? -1) }
+            case .random:
+                if ranks[a.id] != ranks[b.id] { return (ranks[a.id] ?? 0) < (ranks[b.id] ?? 0) }
+            }
+            return a.id.rawValue.uuidString < b.id.rawValue.uuidString
+        }
+        return output
+    }
+}
+
+extension BrowserStore {
+    @discardableResult func ensureTag(_ raw: String) throws -> UUID {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        func existing() -> UUID? {
+            tagCatalog.first { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(name) == .orderedSame }?.id
+        }
+        if let id = existing() { return id }
+        _ = try editOrganizer(.createTag(name), at: organizerRevision)
+        guard let id = existing() else { throw OrganizerError.stale }
+        return id
+    }
+
+    struct MergePreview {
+        let bytes: Int
+        let count: Int
+        let metadata: ResourceMetadata
+    }
+
+    func mergePreview(_ source: Shelf, into destination: Shelf) throws -> MergePreview {
+        let change = try proposal(source, .merge(destination))
+        guard let result = change.resources[destination.url] else { throw VaultError.stale }
+        var totals = VaultQuery.Summary()
+        totals.add(source)
+        totals.add(destination)
+        return MergePreview(bytes: totals.bytes, count: totals.videos + totals.photos + totals.grids, metadata: result.metadata)
     }
 }

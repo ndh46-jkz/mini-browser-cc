@@ -35,7 +35,7 @@ const read = file => fs.readFileSync('MiniBrowserCC/' + file, 'utf8');
                 const path = denied ? 'denied.m3u8' : version ? 'fixture.m3u8' : 'flower.mp4';
                 await window.ccclbCapture.start('http://127.0.0.1:8765/' + path + '?canary=secret',
                     version ? 'HLS' : 'MP4', 16, 85000, !!version,
-                    { strict:true, relaxed:true, trace:true, progressive, loadMs:20000 });
+                    { strict:true, relaxed:true, trace:true, progressive, loadMs:10000 });
                 const end = messages.at(-1);
                 if (end.jpeg) {
                     const img = new Image();

@@ -31,7 +31,8 @@ struct CCCLBPreview {
     func makeCapture(source: ExactResourceURL) -> VaultCapture {
         VaultCapture(id: jobID, source: source, created: created, preset: preset.rawValue,
                      validFrames: report.frames.filter { $0.status == .valid }.count,
-                     width: width, height: height, bytes: jpeg.count, checksum: Data(SHA256.hash(data: jpeg)), locator: locator)
+                     width: width, height: height, bytes: jpeg.count, checksum: Data(SHA256.hash(data: jpeg)), locator: locator,
+                     duration: report.duration.isFinite && report.duration > 0 ? report.duration : nil)
     }
 }
 
@@ -110,7 +111,14 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
     }
 
     func mount(in container: UIView) {
-        guard webView == nil, event != nil, container.window != nil else { return }
+        guard event != nil, container.window != nil else { return }
+        if let webView {
+            if webView.superview !== container {
+                webView.frame = container.bounds
+                container.addSubview(webView)
+            }
+            return
+        }
         if local {
             sameOriginBase = nil
         } else if mode != .control {
@@ -126,7 +134,7 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         let library = kind == "HLS" && !mode.nativeOnly ? mode.hlsFile : "none"
         if local { observe("boot offline inset=\(inset)") }
         else { observe("boot \(mode.rawValue) context=\(context) loader=\(loader) lib=\(library) ref=\(policy) "
-            + "seekGate=\(gate) wait=\(mode.delay) load=\(mode == .control ? 15 : 35)") }
+            + "seekGate=\(gate) wait=\(mode.delay) load=10 frame=9 reload=10") }
         guard let file = Bundle.main.url(forResource: "CCCLBCapture", withExtension: "js"),
               let script = try? String(contentsOf: file, encoding: .utf8) else {
             send(.failure(.workerInit))
@@ -311,7 +319,7 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
                                                          "strict": mode != .control, "trace": detailed,
                                                          "progressive": mode.progressive,
                                                          "relaxed": mode != .control && mode != .seekGate,
-                                                         "loadMs": mode == .control ? 15000 : 35000] as [String: Any]], in: nil, in: Self.world,
+                                                         "loadMs": 10000] as [String: Any]], in: nil, in: Self.world,
                                  completionHandler: { [weak self, weak view] (result: Result<Any, Error>) in
             guard let self, let view, self.webView === view, case .failure = result else { return }
             self.send(.failure(.workerInit))
@@ -423,6 +431,8 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
     }
 
     private var nativeTask: Task<Void, Never>?
+    var operation: Diagnostics.Timing?
+    var nativeProgress: ((String) -> Void)?
     var sessionAccess: (() async -> MediaAccess)?
 
     private func recoverNative(_ reason: CCCLBStop) -> Bool {
@@ -430,16 +440,22 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
               [.canvasAccess, .mediaLoad, .mediaDecode, .unsupportedPlayer, .notSeekable,
                .seekFailed, .frameUnavailable, .noFrames, .mediaRequestTimeout, .mediaMetadataTimeout].contains(reason),
               let address = URL(string: url), address.scheme == "https",
-              let view = webView, let container = view.superview else { return false }
+              let view = webView, view.superview != nil else { return false }
         observe("avFallback \(reason)")
-        nativeTask = Task { @MainActor [weak self, weak container, weak view] in
+        nativeTask = Task { @MainActor [weak self, weak view] in
             guard let self else { return }
             do {
                 let access = await self.sessionAccess?() ?? MediaAccess()
                 try Task.checkCancellation()
-                let payload = try await NativeFrames.extract(url: address, access: access, count: self.preset.rawValue)
+                let payload = try await NativeFrames.extract(url: address, access: access, count: self.preset.rawValue,
+                                                             operation: self.operation) { [weak self] label in
+                    Task { @MainActor in
+                        guard let self, !self.local, self.event != nil else { return }
+                        self.nativeProgress?(label)
+                    }
+                }
                 try Task.checkCancellation()
-                guard let container, let view, self.webView === view, self.event != nil,
+                guard let view, let container = view.superview, self.webView === view, self.event != nil,
                       container.window != nil else { throw CCCLBStop.dismissed }
                 self.nativePrior = self.seed
                 self.seed = payload

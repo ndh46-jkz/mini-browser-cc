@@ -209,7 +209,7 @@ extension TabWebCoordinator: WKUIDelegate {
                     return UIMenu(title: linkURL.host ?? urlStr, children: [open, normal, copy])
                 }
                 var items: [UIMenuElement] = [
-                    UIAction(title: "QuickPiP · giữ trang đang đọc", image: UIImage(systemName: "pip.enter")) { _ in
+                    UIAction(title: "QuickPiP", image: UIImage(systemName: "pip.enter")) { _ in
                         guard isCurrent(), let controller = self?.controller, let store = self?.bridge?.store else { return }
                         controller.poolRef?.startQuick(urlStr, store: store, controller: controller)
                     },

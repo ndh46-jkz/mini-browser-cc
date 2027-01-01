@@ -17,7 +17,21 @@ final class CCCLBController: ObservableObject {
     @Published private(set) var traceError = false
     @Published private(set) var notice: String?
     @Published private(set) var hasTiles = false
-    @Published var layout = "landscape"
+    @Published var layout = "auto"
+    @Published var preset: CCCLBPreset = .sixteen
+    @Published private(set) var captureRun: LabRun?
+    @Published private(set) var captureReport: CCCLBReport?
+    @Published private(set) var firstImage = false
+    @Published private(set) var stage = "Đang kết nối…"
+    weak var parking: UIView?
+    var pinned: Bool { worker != nil || preview != nil || confirming || saveState == .saving }
+    var sessionPage: ExactResourceURL? { workspace.source?.pageURL ?? source.savedDirect?.url }
+    var onInterruption: (() -> Void)?
+    var backgroundAt: TimeInterval?
+    private var graceExpired: Bool {
+        guard let backgroundAt else { return false }
+        return ProcessInfo.processInfo.systemUptime - backgroundAt > 5
+    }
     @Published var cropInset = -1.0
     let session = UUID()
     private var identity = try? LabIdentity()
@@ -116,9 +130,15 @@ final class CCCLBController: ObservableObject {
     private var previousJob: UUID?
 
     private func note(_ event: String) {
-        if event.hasPrefix("boot ") { lastFailure = nil }
+        if event.hasPrefix("boot ") { firstImage = false; lastFailure = nil; stage = "Đang nạp video…" }
+        if event.hasPrefix("fallback ") || event.hasPrefix("avFallback ") { firstImage = false; stage = "Đang đổi phương án…" }
+        if event.hasPrefix("valid ") { firstImage = true }
         if event.hasPrefix("valid "), run?.firstValidMs == nil {
             Diagnostics.shared.end(.ccclbFirstValid, initializationToFrame)
+        }
+        if event.hasPrefix("engine ") || event.hasPrefix("avFallback ") {
+            let backend: UInt64 = event.hasPrefix("avFallback ") ? 3 : event.lowercased().contains("hls") ? 2 : 1
+            Diagnostics.shared.quantity(.ccclbEngine, backend, in: totalTiming)
         }
         run?.add(event)
         if event.hasPrefix("boot ") || event == "selection" || event == "capture" || event == "compose" {
@@ -220,16 +240,14 @@ final class CCCLBController: ObservableObject {
     func disappeared() {
         if visible { interaction(.labExit) }
         visible = false
-        source.previousURL = ""
-        previousDocument = nil
-        preview = nil
-        vaultIntent = nil
-        cancel(.dismissed)
-        source.releaseAuthority()
+        if !pinned {
+            cancel(.dismissed)
+            if phase != .previewReady { source.releaseAuthority() }
+        } else if let parking { worker?.mount(in: parking) }
     }
 
     func savePreview(jobID: UUID) {
-        guard visible, workspaceIsCurrent(), phase == .previewReady,
+        guard visible, phase == .previewReady,
               saveState != .saving, saveState != .saved,
               let preview, preview.jobID == jobID,
               let vaultIntent, vaultIntent.id == jobID, vaultIntent.source == preview.sourcePage else { return }
@@ -251,8 +269,8 @@ final class CCCLBController: ObservableObject {
         }
     }
 
-    func start() {
-        guard visible, workspaceIsCurrent(), saveState != .saving, lifecycle.ticket == nil, UIApplication.shared.applicationState == .active else { return }
+    func start(refresh: Bool = false) {
+        guard visible, (local || workspaceIsCurrent()), saveState != .saving, lifecycle.ticket == nil, UIApplication.shared.applicationState == .active else { return }
         guard Self.owner == nil else {
             if preview != nil { notice = CCCLBStop.busy.message } else { phase = .stopped(.busy) }
             retryPreset = nil
@@ -268,6 +286,7 @@ final class CCCLBController: ObservableObject {
             return
         }
         Self.owner = self
+        source.forceRefresh = refresh
         notice = nil
         if (repair || local), let old = draft, let run {
             backup = Draft(input: old.input, tiles: old.tiles, preview: old.preview, intent: old.intent,
@@ -275,7 +294,9 @@ final class CCCLBController: ObservableObject {
         } else { backup = nil }
         draft = nil
         hasTiles = false
-        if backup == nil { cropInset = -1; layout = "landscape" }
+        if backup == nil { cropInset = -1; captureRun = nil; captureReport = nil }
+        firstImage = false
+        stage = "Đang kết nối…"
         lastFailure = nil
         pendingTiles = ""
         pendingInput = nil
@@ -395,7 +416,7 @@ final class CCCLBController: ObservableObject {
 
     private func launch(_ input: CCCLBInput) {
         let ticket = input.ticket
-        guard UIApplication.shared.applicationState != .background else { finish(ticket, reason: .background); return }
+        guard !graceExpired else { finish(ticket, reason: .background); return }
         let selected: LabMode = local ? .nativeOpaque : (run?.mode ?? mode)
         run?.sourceIDs = identity?.identifiers(page: input.sourcePage.rawValue, document: input.playbackDocument,
                                               media: input.mediaURL, kind: input.kind)
@@ -433,9 +454,11 @@ final class CCCLBController: ObservableObject {
         guard lifecycle.load(ticket, worker: id) else { return }
         if let backup {
             vaultIntent = backup.intent.flatMap { store.renewVaultIntent($0, job: ticket.job) }
-        } else {
-            vaultIntent = input.allowsSavingPage
-                ? store.vaultIntent(job: ticket.job, tab: input.sourceTab, source: input.sourcePage) : nil
+        } else if let tab = input.sourceTab {
+            vaultIntent = input.allowsSavingPage ? store.vaultIntent(job: ticket.job, tab: tab, source: input.sourcePage) : nil
+        } else if let row = source.savedDirect, row.url == input.sourcePage {
+            vaultIntent = store.savedVaultIntent(job: ticket.job, row: row)
+            guard vaultIntent != nil else { finish(ticket, reason: .staleSource); return }
         }
         // Keep the location watch until dismissal. Every replay obtains a fresh ticket.
         let access = source.accessProvider(for: input)
@@ -456,6 +479,11 @@ final class CCCLBController: ObservableObject {
         }) { [weak self] worker, result in
             self?.receive(result, from: worker, ticket: ticket)
         }
+        worker?.operation = totalTiming
+        worker?.nativeProgress = { [weak self] label in
+            guard let self, self.lifecycle.ticket == ticket, self.stage != label else { return }
+            self.stage = label
+        }
         worker?.sessionAccess = access
         worker?.seed = backup?.tiles ?? ""
         if repair, let backup { layout = backup.layout }
@@ -464,16 +492,16 @@ final class CCCLBController: ObservableObject {
         worker?.inset = local ? cropInset : backup?.inset ?? -1
         Diagnostics.shared.quantity(.ccclbWorkers, 1, in: totalTiming)
         phase = lifecycle.phase
+        if !visible, let parking { worker?.mount(in: parking) }
     }
 
     func mountWorker(in view: UIView) {
-        guard lifecycle.phase == .loading else { return }
+        guard visible else { return }
         worker?.mount(in: view)
     }
 
     private func receive(_ event: CCCLBWorker.Event, from worker: CCCLBWorker, ticket: CCCLBLifecycle.Ticket) {
-        guard self.worker === worker, lifecycle.ticket == ticket, lifecycle.worker == worker.id, visible else { return }
-        guard UIApplication.shared.applicationState != .background else { finish(ticket, reason: .background); return }
+        guard self.worker === worker, lifecycle.ticket == ticket, lifecycle.worker == worker.id else { return }
         guard ProcessInfo.processInfo.systemUptime < deadlineTime else { finish(ticket, reason: .timeout); return }
         switch event {
         case .initialized(let sameOrigin):
@@ -500,6 +528,8 @@ final class CCCLBController: ObservableObject {
                 Diagnostics.shared.quantity(.ccclbBackend, 2, in: totalTiming)
             }
         case .runtime(let evidence):
+            if evidence.decoded { firstImage = true }
+            else if evidence.metadata { stage = "Đang chờ khung đầu…" }
             note("\(evidence.stage.rawValue) ready=\(evidence.readyState) net=\(evidence.networkState) error=\(evidence.mediaError) metadata=\(evidence.metadata) seekable=\(evidence.seekable) decoded=\(evidence.decoded) verified=\(evidence.verifiedFrame)")
             record(evidence)
         case .capture:
@@ -571,7 +601,7 @@ final class CCCLBController: ObservableObject {
     }
 
     func cancel(_ reason: CCCLBStop = .user) {
-        if reason == .background || reason == .memory || reason == .dismissed {
+        if reason == .memory || reason == .dismissed {
             if draft != nil {
                 note("releaseTiles \(reason)")
                 persist()
@@ -584,7 +614,7 @@ final class CCCLBController: ObservableObject {
             lifecycle.discardPendingPreview(reason: reason)
         }
         if let ticket = lifecycle.ticket { finish(ticket, reason: reason) }
-        if (reason == .memory || (reason == .background && saveState != .saving)), preview != nil {
+        if reason == .memory, preview != nil {
             vaultIntent = nil
             preview = nil
             phase = .stopped(reason)
@@ -592,8 +622,8 @@ final class CCCLBController: ObservableObject {
     }
 
     private func canRead(_ ticket: CCCLBLifecycle.Ticket, at phase: CCCLBLifecycle.Phase) -> Bool {
-        guard visible, lifecycle.accepts(ticket, phase: phase) else { return false }
-        guard UIApplication.shared.applicationState != .background else {
+        guard (visible || confirming), lifecycle.accepts(ticket, phase: phase) else { return false }
+        guard !graceExpired else {
             finish(ticket, reason: .background)
             return false
         }
@@ -657,6 +687,10 @@ final class CCCLBController: ObservableObject {
                 }
             }
             if case .stopped(let reason) = self.lifecycle.phase { self.run?.outcome = String(describing: reason) }
+            if let run = self.run {
+                diagnostics.quantity(.ccclbAttempts, UInt64(run.attempt), in: self.totalTiming)
+                diagnostics.quantity(.ccclbValidFrames, UInt64(run.valid), in: self.totalTiming)
+            }
             self.note("cleaned thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
             self.run?.cleanup = true
             self.persist()
@@ -665,10 +699,14 @@ final class CCCLBController: ObservableObject {
             if self.lifecycle.phase != .previewReady { self.vaultIntent = nil }
             self.store.releaseCCCLBDataLease()
             Self.owner = nil
-            if self.visible, UIApplication.shared.applicationState != .background {
+            do {
                 self.preview = self.lifecycle.phase == .previewReady ? preview : nil
                 self.phase = self.lifecycle.phase
                 if let preview = self.preview, let input = self.pendingInput, let run = self.run {
+                    if !self.local && !self.repair {
+                        self.captureRun = run
+                        self.captureReport = preview.report
+                    }
                     self.intentTiming = Diagnostics.shared.begin(in: self.jobTiming)
                     let inset = self.local ? self.cropInset : self.backup?.inset ?? -1
                     self.cropInset = inset
@@ -690,10 +728,9 @@ final class CCCLBController: ObservableObject {
                     self.saveState = old.save
                     self.phase = .previewReady
                 }
-            } else if self.lifecycle.phase == .previewReady {
-                self.phase = .stopped(.background)
-            } else {
-                self.phase = self.lifecycle.phase
+            }
+            if reason == .background || (self.graceExpired && reason != nil && reason != .user) {
+                self.onInterruption?()
             }
             self.backup = nil
             self.repair = false

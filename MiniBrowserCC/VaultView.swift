@@ -27,7 +27,12 @@ struct VaultView: View {
     @State private var rows = [BrowserStore.Shelf]()
     @State private var visibleRows = [BrowserStore.Shelf]()
     @State private var query = ""
-    @State private var index = [ResourceID: String]()
+    @State private var result = VaultQuery.Result()
+    @State private var order = VaultQuery.Order.latest
+    private var seed: UUID { jobs.librarySeed }
+    @State private var chosen = Set<ResourceID>()
+    @State private var batchDeletion = [BrowserStore.Shelf]()
+    @State private var queryTask: Task<Void, Never>?
     @State private var filter = "Tất cả"
     @State private var error: VaultError?
     @State private var draft: BrowserStore.Shelf?
@@ -43,7 +48,7 @@ struct VaultView: View {
     @State private var deleting: BrowserStore.Shelf?
     @ObservedObject private var jobs = VaultJobs.shared
 
-    private let filters = ["Tất cả", "Video", "Ảnh", "Lưới", "Thẻ", "Ghi chú"]
+    private let filters = ["Tất cả", "Video", "Ảnh", "Lưới", "URL", "Thẻ", "Ghi chú"]
 
     var body: some View {
         List {
@@ -68,12 +73,23 @@ struct VaultView: View {
                 }
             }
 
+            if !loading, let source, source.document == nil {
+                Button("Kiểm tra lại trang nguồn", action: reload)
+                    .onReceive(vaultDiscovery.objectWillChange) { _ in
+                        DispatchQueue.main.async { if page()?.document != nil { reload() } }
+                    }
+            }
             if let draft, let source {
                 currentPageSection(draft: draft, source: source)
             }
 
             if !rows.isEmpty || !loading {
                 filterBarSection
+                Picker("Sắp xếp", selection: $order) {
+                    ForEach(VaultQuery.Order.allCases, id: \.self) { Text($0.rawValue) }
+                }
+                if order == .random { Button("Xáo lại") { jobs.librarySeed = UUID(); applyFilter() } }
+                if !chosen.isEmpty { batchActions }
             }
 
             if !loading && rows.isEmpty {
@@ -112,16 +128,19 @@ struct VaultView: View {
                             shelfRowCard(row)
                         }
                         .contextMenu {
+                            Button(chosen.contains(row.id) ? "Bỏ chọn" : "Chọn") {
+                                if !chosen.insert(row.id).inserted { chosen.remove(row.id) }
+                            }
                             Button("Mở URL") { openSource(row.url) }
                             Button("Sao chép URL") { UIPasteboard.general.string = row.url.rawValue }
                             Button("Ghi chú, thẻ và quản lý") { reviewing = row }
                             Button("Xóa trang khỏi Kho", role: .destructive) { deleting = row }
-                                .disabled(jobs.running)
+                                .disabled(jobs.activeOwner == row.id)
                         }
                     }
                 } header: {
                     if !visibleRows.isEmpty {
-                        Text("\(visibleRows.count) trang · mới nhất trước")
+                        Text("\(visibleRows.count) trang · \(result.filtered.bytes) B")
                     }
                 }
             }
@@ -129,6 +148,8 @@ struct VaultView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("Kho")
         .searchable(text: $query, prompt: "Tìm URL, thẻ hoặc ghi chú")
+        .onChange(of: order) { _ in applyFilter() }
+        .onDisappear { queryTask?.cancel() }
         .onChange(of: query) { _ in applyFilter() }
         .onChange(of: filter) { _ in applyFilter() }
         .onChange(of: jobs.revision) { _ in reload() }
@@ -136,6 +157,7 @@ struct VaultView: View {
         .alert("Xóa toàn bộ trang khỏi Kho?", isPresented: Binding(
             get: { deleting != nil }, set: { if !$0 { deleting = nil } }
         ), presenting: deleting) { row in
+            Button("Vào Kho xem lại") { reviewing = row }
             Button("Xóa toàn bộ", role: .destructive) {
                 store.changeShelf(row, .erase) { result in
                     if case .failure(let failure) = result { error = failure }
@@ -165,7 +187,7 @@ struct VaultView: View {
                         row: draft,
                         authorized: { source.matches(page()) },
                         discovery: vaultDiscovery,
-                        canScan: { source.matches(page()) }
+                        canScan: { source.matches(page()) }, directType: source.directMediaType
                     )
                 }
                 .listStyle(.insetGrouped)
@@ -191,7 +213,7 @@ struct VaultView: View {
                     Image(systemName: "plus.circle.fill")
                         .foregroundStyle(Color.accentColor)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Trang hiện tại chưa lưu")
+                        Text(draft.isDraft ? "Trang hiện tại chưa lưu" : "Trang hiện tại đã lưu")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         Text(info.host)
@@ -226,6 +248,7 @@ struct VaultView: View {
                             .padding(.vertical, 8)
                     }
                     .buttonStyle(.borderedProminent)
+                    .disabled(!draft.isDraft || source.document == nil)
 
                     Button {
                         importing = DraftImport(row: draft, source: source)
@@ -363,12 +386,13 @@ struct VaultView: View {
     @ViewBuilder
     private func rowThumbnail(_ row: BrowserStore.Shelf) -> some View {
         let size = CGSize(width: 72, height: 54)
-        if filter == "Lưới", let grid = row.grids.last {
+        let picked = result.representatives[row.id]
+        if let grid = row.grids.first(where: { $0.id == picked }) {
             VaultImage(store: store, asset: grid, maxDimension: 192)
                 .frame(width: size.width, height: size.height)
                 .background(Color(UIColor.tertiarySystemFill))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
-        } else if let item = row.media.last(where: { filter == "Video" ? $0.video : filter == "Ảnh" ? !$0.video : true }) {
+        } else if let item = row.media.first(where: { $0.id == picked }) {
             MediaThumb(store: store, item: item, size: size)
         } else if let grid = row.grids.last {
             VaultImage(store: store, asset: grid, maxDimension: 192)
@@ -387,31 +411,56 @@ struct VaultView: View {
         }
     }
 
-    private func applyFilter() {
-        let needle = BrowserStore.Shelf.fold(query.trimmingCharacters(in: .whitespacesAndNewlines))
-        if !needle.isEmpty && index.isEmpty {
-            let names = Dictionary(uniqueKeysWithValues: store.tagCatalog.map { ($0.id, $0.name) })
-            index = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0.searchText(tags: names)) })
-        }
-        let lookup = index
-        visibleRows = rows.filter { r in
-            switch filter {
-            case "Ảnh": if !r.media.contains(where: { !$0.video }) { return false }
-            case "Video": if !r.media.contains(where: { $0.video }) { return false }
-            case "Lưới": if r.grids.isEmpty { return false }
-            case "Thẻ": if r.metadata.tagIDs == nil { return false }
-            case "Ghi chú": if r.metadata.note == nil && r.metadata.alternateNotes.isEmpty { return false }
-            default: break
+    private var batchActions: some View {
+        let selection = visibleRows.filter { chosen.contains($0.id) }
+        return Menu("Đã chọn \(selection.count)") {
+            ForEach(store.tagCatalog) { tag in
+                Button("Gắn " + tag.name) { applyBatch(selection, .addTag(tag.id)) }
+                Button("Bỏ " + tag.name) { applyBatch(selection, .removeTag(tag.id)) }
             }
-            return needle.isEmpty || lookup[r.id]?.contains(needle) == true
+            Button("Bỏ chọn") { chosen = [] }
+            Button("Xóa các trang…", role: .destructive) { batchDeletion = selection }
+        }
+        .confirmationDialog("Xóa vĩnh viễn \(batchDeletion.count) URL cùng media, thẻ và ghi chú? Giữ tab.",
+                            isPresented: Binding(get: { !batchDeletion.isEmpty }, set: { if !$0 { batchDeletion = [] } }),
+                            titleVisibility: .visible, presenting: batchDeletion) { rows in
+            Button("Xóa toàn bộ", role: .destructive) { applyBatch(rows, .erase) }
+            Button("Hủy", role: .cancel) {}
+        }
+    }
+
+    private func applyBatch(_ selection: [BrowserStore.Shelf], _ command: BrowserStore.ShelfBatch) {
+        guard let first = selection.first else { return }
+        store.changeShelf(first, .batch(selection, command)) { response in
+            if case .failure(let issue) = response { error = issue }
+            else { chosen = [] }
+            reload()
+        }
+    }
+
+    private func applyFilter() {
+        queryTask?.cancel()
+        let request = VaultQuery(text: query, kind: filter, order: order, seed: seed)
+        let names = Dictionary(uniqueKeysWithValues: store.tagCatalog.map { ($0.id, $0.name) })
+        let snapshot = rows
+        queryTask = Task { @MainActor in
+            if !request.text.isEmpty { try? await Task.sleep(nanoseconds: 100_000_000) }
+            guard !Task.isCancelled else { return }
+            let work = Task.detached(priority: .userInitiated) { request.evaluate(snapshot, names: names) }
+            let next = await withTaskCancellationHandler(operation: { await work.value }, onCancel: { work.cancel() })
+            guard !Task.isCancelled else { return }
+            result = next
+            visibleRows = next.rows
+            chosen.formIntersection(next.rows.map(\.id))
         }
     }
 
     private func reload() {
-        index = [:]
         rows = store.shelves()
         source = page()
-        draft = source.flatMap { store.newShelf(for: $0.tabID, url: $0.pageURL) }
+        draft = source.flatMap { page in
+            rows.first { $0.url == page.pageURL } ?? store.newShelf(for: page.tabID, url: page.pageURL)
+        }
         applyFilter()
     }
 
@@ -438,6 +487,7 @@ private struct ShelfDetail: View {
     @ObservedObject private var jobs = VaultJobs.shared
     @State private var address = ""
     @State private var note = ""
+    @State private var tagName = ""
     @State private var tags = Set<UUID>()
     @State private var selected = Set<UUID>()
     @State private var isSelecting = false
@@ -451,7 +501,9 @@ private struct ShelfDetail: View {
     @State private var showFullURL = false
     @State private var inspecting: VaultMedia?
     @State private var inspectingGrid: VaultAsset?
+    @Environment(\.mediaRoutes) private var routes
     @State private var showImportSheet = false
+    @State private var showCapture = false
     @State private var pickerMode: TargetPickerMode?
 
     private enum TargetPickerMode: Identifiable {
@@ -483,6 +535,9 @@ private struct ShelfDetail: View {
                 }
             }
 
+            if routes != nil {
+                Button("CCCLB") { showCapture = true }
+            }
             // Header / Source Card
             Section {
                 VStack(alignment: .leading, spacing: 10) {
@@ -597,10 +652,10 @@ private struct ShelfDetail: View {
                             Button("Chuyển đến trang khác…") {
                                 selected = [item.id]
                                 pickerMode = .move
-                            }.disabled(jobs.running || targets.isEmpty)
+                            }.disabled(jobs.activeOwner == row.id || targets.isEmpty)
                             Button("Xóa riêng mục này", role: .destructive) {
                                 ask(.remove([item.id]), "Xóa vĩnh viễn mục này? Giữ trang, ghi chú và các mục khác.")
-                            }.disabled(jobs.running)
+                            }.disabled(jobs.activeOwner == row.id)
                         }
                     }
 
@@ -633,10 +688,10 @@ private struct ShelfDetail: View {
                             Button("Chuyển đến trang khác…") {
                                 selected = [grid.id]
                                 pickerMode = .move
-                            }.disabled(jobs.running || targets.isEmpty)
+                            }.disabled(jobs.activeOwner == row.id || targets.isEmpty)
                             Button("Xóa riêng mục này", role: .destructive) {
                                 ask(.remove([grid.id]), "Xóa vĩnh viễn mục này? Giữ trang, ghi chú và các mục khác.")
-                            }.disabled(jobs.running)
+                            }.disabled(jobs.activeOwner == row.id)
                         }
                     }
                 }
@@ -669,7 +724,7 @@ private struct ShelfDetail: View {
                         Label("Xóa \(selected.count) mục đã chọn", systemImage: "trash")
                     }
                 }
-                .disabled(jobs.running)
+                .disabled(jobs.activeOwner == row.id)
             }
 
             // Notes & Tags
@@ -689,6 +744,13 @@ private struct ShelfDetail: View {
                     .foregroundStyle(.secondary)
                 }
 
+                HStack {
+                    TextField("Thẻ mới", text: $tagName)
+                    Button("Tạo và chọn") {
+                        do { tags.insert(try store.ensureTag(tagName)); tagName = "" }
+                        catch { problem = .invalid }
+                    }.buttonStyle(.borderless)
+                }
                 if !store.tagCatalog.isEmpty {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 90), spacing: 8)], alignment: .leading, spacing: 8) {
                         ForEach(store.tagCatalog) { tag in
@@ -756,7 +818,7 @@ private struct ShelfDetail: View {
                     Label("Xóa trang khỏi Kho", systemImage: "trash")
                 }
             }
-            .disabled(jobs.running)
+            .disabled(jobs.activeOwner == row.id)
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Trang đã lưu")
@@ -787,9 +849,15 @@ private struct ShelfDetail: View {
                     .toolbar { Button("Xong") { inspectingGrid = nil } }
             }
         }
+        .sheet(isPresented: $showCapture) {
+            NavigationStack { MediaDestination(store: store, row: row, capture: true) }
+        }
         .sheet(isPresented: $showImportSheet) {
             NavigationStack {
-                List {
+                if routes != nil {
+                    MediaDestination(store: store, row: row, capture: false)
+                        .toolbar { Button("Xong") { showImportSheet = false; reload() } }
+                } else { List {
                     VaultJobStatus(store: store)
                     VaultImportView(store: store, row: row, discovery: discovery, canScan: canScan)
                 }
@@ -803,7 +871,7 @@ private struct ShelfDetail: View {
                             reload()
                         }
                     }
-                }
+                } }
             }
         }
         .sheet(item: $pickerMode) { mode in
@@ -846,7 +914,12 @@ private struct ShelfDetail: View {
     }
 
     private func merge(_ target: BrowserStore.Shelf) {
-        ask(.merge(target), "Chuyển toàn bộ media, thẻ và ghi chú vào \(target.url.rawValue), rồi xóa mục hiện tại? Không thể hoàn tác.")
+        do {
+            let plan = try store.mergePreview(row, into: target)
+            let names = store.tagCatalog.filter { plan.metadata.tagIDs?.contains($0.id) == true }.map(\.name)
+            let notes = [plan.metadata.note ?? ""] + plan.metadata.alternateNotes
+            ask(.merge(target), "Gộp vào \(target.url.rawValue) · \(plan.count) media · \(plan.bytes) B\nThẻ \(names.joined(separator: ", "))\n\(notes.joined(separator: "\n"))\nXóa mục nguồn, giữ xuất xứ từng media. Không thể hoàn tác.")
+        } catch { problem = (error as? VaultError) ?? .invalid }
     }
 
     private func reset() {
@@ -878,7 +951,7 @@ private struct ShelfDetail: View {
     }
 }
 
-private struct TargetResourcePickerSheet: View {
+struct TargetResourcePickerSheet: View {
     @Environment(\.dismiss) private var dismiss
     let title: String
     let targets: [BrowserStore.Shelf]
@@ -989,6 +1062,7 @@ struct VaultImage: View {
     let asset: VaultAsset
     let maxDimension: Int
     let readImage: (VaultAsset) async throws -> Data
+    @State private var zoom = false
     @State private var loaded: (Key, UIImage)?
     @State private var failed: (Key, VaultError)?
 
@@ -1008,6 +1082,8 @@ struct VaultImage: View {
             if let (loadedKey, image) = loaded, loadedKey == key {
                 Image(uiImage: image).resizable().scaledToFit()
                     .accessibilityLabel("Ảnh lưới khung hình video")
+                    .onTapGesture { if maxDimension >= 4096 { zoom = true } }
+                    .fullScreenCover(isPresented: $zoom) { ZoomPhoto(image: image) }
             } else if let (failedKey, error) = failed, failedKey == key {
                 if maxDimension > 192 {
                     Label(error.message, systemImage: "exclamationmark.triangle")

@@ -20,6 +20,7 @@ struct VaultCapture: Codable, Equatable, Identifiable {
     let checksum: Data
 
     var locator: ExactResourceURL? = nil
+    var duration: Double? = nil
 
     static let maxBytes = 1_500_000
 
@@ -37,7 +38,7 @@ struct VaultCapture: Codable, Equatable, Identifiable {
     }
 
     var hasValidFields: Bool {
-        [12, 16].contains(preset) && (1...max(1, preset)).contains(validFrames) &&
+        (duration.map { $0.isFinite && $0 > 0 } ?? true) && [12, 16].contains(preset) && (1...max(1, preset)).contains(validFrames) &&
             (1...4096).contains(width) && (1...4096).contains(height) && width * height <= 3_500_000 &&
             (4...Self.maxBytes).contains(bytes) && checksum.count == 32 && created.timeIntervalSinceReferenceDate.isFinite
     }
@@ -172,7 +173,10 @@ struct VaultStorage {
         try inRoot { fd in
             let bytes = try read(filename(asset.id, .asset), limit: VaultContainer.maxSize, in: fd)
             let (capture, jpeg) = try VaultContainer.decode(bytes, id: asset.id)
-            guard capture == asset.capture else { throw VaultError.damaged }
+            // A rollback reader can re-encode the catalog without the optional duration.
+            var expected = asset.capture
+            if expected.duration == nil { expected.duration = capture.duration }
+            guard capture == expected else { throw VaultError.damaged }
             return jpeg
         }
     }
@@ -324,7 +328,7 @@ struct VaultMedia: Codable, Identifiable, Equatable {
             case .light: return "Bản tải đã nhẹ"
             case .interrupted: return "Giữ gốc sau gián đoạn"
             case .hot: return "Giữ gốc vì máy nóng"
-            case .busy: return "Giữ gốc vì đang lấy khung hình"
+            case .busy: return "Giữ gốc vì bộ nén đang bận"
             case .failed: return "Giữ gốc vì không nén được"
             case .larger: return "Giữ gốc vì bản nén không nhỏ hơn"
             case .compressed: return "Đã nén"

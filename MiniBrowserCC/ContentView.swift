@@ -272,7 +272,7 @@ struct ContentView: View {
                         scanGetVideo(detailed: true)
                         showMediaSheet = true
                     } label: {
-                        Label(webController.detectedMediaCount > 0 ? "Media (\(webController.detectedMediaCount))" : "Get Video",
+                        Label(webController.detectedMediaCount > 0 ? "urlPB (\(webController.detectedMediaCount))" : "urlPB",
                               systemImage: "film.stack")
                             .font(.caption.bold())
                             .foregroundStyle(Color(red: 32 / 255, green: 32 / 255, blue: 36 / 255))
@@ -618,8 +618,7 @@ struct ContentView: View {
                 status: webController.mediaStatus,
                 onRefresh: { scanGetVideo(detailed: true, refresh: true) },
                 onCopy: { msg in showQuickNotice(msg) },
-                onBlockPattern: blockMediaPatternFromList,
-                onOpenBasecore: { showBasecore = true }
+                onBlockPattern: blockMediaPatternFromList
             )
         }
         .sheet(isPresented: authPopupPresented, onDismiss: {
@@ -666,7 +665,7 @@ struct ContentView: View {
                 webController.go(to: entry.item)
             }
         }
-        .background {
+        .overlay(alignment: .top) {
             PersonalToolsSheetHost(presentation: personalTools,
                                    currentSource: currentPersonalToolsSource,
                                    mountedView: webPool.mountedWebView(for:),
@@ -675,7 +674,7 @@ struct ContentView: View {
                                    store: store,
                                    openVaultSource: { source in
                                        if store.openVaultSource(source) { home = nil }
-                                   })
+                                   }, watch: webPool.watchToolSource(for:), reopen: { openPersonalTools(fromHome: activeTabIsHome) })
         }
         .sheet(isPresented: Binding(
             get: { shareFileURL != nil },

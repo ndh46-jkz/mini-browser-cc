@@ -171,10 +171,10 @@ struct TabsSheet: View {
     }
 
     private func jumpToActive(in snapshot: TabListSnapshot, matching searchResults: [BrowserTab],
-                              rows: [TabListSnapshot.RowItem], chip: String, proxy: ScrollViewProxy) {
+                              rows: [TabListSnapshot.RowItem], chip: String) {
         guard let id = store.presentedTabID, let root = snapshot.rootID(for: id) else { return }
         if searchText.isEmpty ? rows.contains(where: { $0.id == id }) : searchResults.contains(where: { $0.id == id }) {
-            proxy.scrollTo(id, anchor: .center)
+            jumpTarget = id
             return
         }
         if !searchText.isEmpty { searchText = "" }
@@ -315,9 +315,16 @@ struct TabsSheet: View {
                     let ids = searchText.isEmpty ? flatRows.map(\.id) : matched.map(\.id)
                     if let id = anchor.resolve(in: ids) { proxy.scrollTo(id, anchor: .top) }
                 }
-                .onChange(of: jumpTarget) { id in
-                    guard let id else { return }
+                .task(id: jumpTarget) {
+                    // Let the new section/expanded rows reach List before resolving the target.
+                    guard let id = jumpTarget else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled, jumpTarget == id else { return }
                     proxy.scrollTo(id, anchor: .center)
+                    // A distant estimated row can shift once self-sizing cells are measured.
+                    try? await Task.sleep(nanoseconds: 160_000_000)
+                    guard !Task.isCancelled, jumpTarget == id else { return }
+                    if !viewport.visible.contains(id) { proxy.scrollTo(id, anchor: .center) }
                     jumpTarget = nil
                 }
                 .onDisappear {
@@ -399,7 +406,7 @@ struct TabsSheet: View {
                     }
                     ToolbarItemGroup(placement: .navigationBarTrailing) {
                         Button {
-                            jumpToActive(in: snapshot, matching: matched, rows: flatRows, chip: chip, proxy: proxy)
+                            jumpToActive(in: snapshot, matching: matched, rows: flatRows, chip: chip)
                         } label: {
                             Image(systemName: "scope")
                         }
@@ -610,12 +617,12 @@ private struct TabListRow: View, Equatable {
 
             Button(action: select) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(displayTitle)
+                    Text(verbatim: String(displayTitle.prefix(256)))
                         .font(isActive ? .subheadline.bold() : .subheadline)
                         .foregroundColor(isActive ? .green : .primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                    Text(url)
+                    Text(verbatim: String(url.prefix(256)))
                         .font(.caption2)
                         .foregroundColor(isSaved ? .blue : .secondary)
                         .lineLimit(1)

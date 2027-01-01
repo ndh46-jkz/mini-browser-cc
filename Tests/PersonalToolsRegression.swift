@@ -290,6 +290,12 @@ struct PersonalToolsRegression {
         #EXT-X-ENDLIST
         """
         precondition(HLSPlaylist(vod, base: origin)?.parts.count == 2)
+        let repeated = vod.replacingOccurrences(of: "#EXT-X-ENDLIST",
+            with: "#EXT-X-MAP:URI=\"start.mp4\"\n#EXTINF:2,\ntwo.m4s\n#EXT-X-ENDLIST")
+        precondition(HLSPlaylist(repeated, base: origin)?.parts.count == 3)
+        let changedInit = repeated.replacingOccurrences(of: "start.mp4", with: "new.mp4", options: .backwards,
+                                                        range: repeated.range(of: "start.mp4", options: .backwards))
+        precondition(HLSPlaylist(changedInit, base: origin) == nil)
         let odd = "\u{feff}" + vod.replacingOccurrences(of: "#EXT-X-ENDLIST", with: "# comment")
             .replacingOccurrences(of: "#EXTINF:", with: "#EXT-X-ENDLIST\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:")
         precondition(MediaAccess.playlistHeader(Data(odd.utf8)) && !MediaAccess.playlistHeader(Data("ftyp".utf8)))

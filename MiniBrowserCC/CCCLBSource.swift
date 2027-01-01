@@ -25,7 +25,7 @@ struct CCCLBSourceList {
 struct CCCLBInput {
     let ticket: CCCLBLifecycle.Ticket
     let sourcePage: ExactResourceURL
-    let sourceTab: TabID
+    let sourceTab: TabID?
     let preset: CCCLBPreset
     let mediaURL: String
     let kind: String
@@ -46,6 +46,8 @@ final class CCCLBSourceReader {
         let counts: [String: Int]?
     }
 
+    var savedDirect: BrowserStore.Shelf?
+    var forceRefresh = false
     var activeScan = false
     var previousURL = ""
     var observe: ((String) -> Void)?
@@ -78,10 +80,22 @@ final class CCCLBSourceReader {
     func accessProvider(for input: CCCLBInput) -> () async -> MediaAccess {
         let patterns = blockedPatterns()
         let page = input.playbackDocument.flatMap { URL(string: $0) }
-        return { [weak view = inspectedView] in
-            guard let view, let page else { return MediaAccess(patterns: patterns) }
-            return await MediaDiscovery.access(in: view, page: page, patterns: patterns)
+        guard let page, let view = inspectedView, let bound = inspectedSource,
+              bound.matches(currentSource()), mountedView(bound.tabID) === view else {
+            return { MediaAccess(patterns: patterns) }
         }
+        // Bind session evidence at confirmation. A later fallback never queries a new page.
+        let context = Task { @MainActor [weak view, currentSource, mountedView] in
+            guard let view, bound.matches(currentSource()), mountedView(bound.tabID) === view else {
+                return MediaAccess(patterns: patterns)
+            }
+            let value = await MediaDiscovery.access(in: view, page: page, patterns: patterns)
+            guard bound.matches(currentSource()), mountedView(bound.tabID) === view else {
+                return MediaAccess(patterns: patterns)
+            }
+            return value
+        }
+        return { await context.value }
     }
 
     func discardDiscovery(ticket: CCCLBLifecycle.Ticket) {
@@ -109,6 +123,12 @@ final class CCCLBSourceReader {
 
     func discover(ticket: CCCLBLifecycle.Ticket, authority: @escaping () -> Bool,
                   completion: @escaping (Result<CCCLBSourceList, CCCLBStop>) -> Void) {
+        if let row = savedDirect, let kind = row.directKind, authority() {
+            let candidate = CCCLBCandidate(index: 0, previous: previousURL.utf8.elementsEqual(row.url.rawValue.utf8), kind: kind,
+                                           duration: 0, width: 0, height: 0, evidence: "direct")
+            completion(.success(.init(rows: [candidate])))
+            return
+        }
         awaitReadiness(ticket: ticket, attempts: 5, authority: authority) { [weak self] result in
             guard let self else { return }
             let source: PersonalToolsWorkspace.Source
@@ -178,6 +198,7 @@ final class CCCLBSourceReader {
     // Retrieve only the selected display value. This never authorizes a
     // capture and never enters candidate telemetry or persisted reports.
     func displayLocator(_ ticket: CCCLBLifecycle.Ticket, row: CCCLBCandidate, show: @escaping (String) -> Void) {
+        if let savedDirect { show(savedDirect.url.rawValue); return }
         guard let view = inspectedView, let source = inspectedSource, let current = currentSource(),
               source.matches(current), ticket.workspace == workspace.id else { return }
         if attestedDirect { show(source.pageURL.rawValue); return }
@@ -193,6 +214,14 @@ final class CCCLBSourceReader {
     func confirm(ticket: CCCLBLifecycle.Ticket, candidate: CCCLBCandidate, preset: CCCLBPreset,
                  authority: @escaping () -> Bool,
                  completion: @escaping (Result<CCCLBInput, CCCLBStop>) -> Void) {
+        if let row = savedDirect, let kind = row.directKind, candidate.kind == kind, authority() {
+            guard MediaDiscovery.httpURL(row.url.rawValue) != nil,
+                  !blockedPatterns().contains(where: { !$0.isEmpty && row.url.rawValue.localizedCaseInsensitiveContains($0) })
+            else { completion(.failure(.unsupported)); return }
+            completion(.success(.init(ticket: ticket, sourcePage: row.url, sourceTab: nil, preset: preset,
+                                      mediaURL: row.url.rawValue, kind: kind, allowsSavingPage: true)))
+            return
+        }
         guard let inspectedSource else { completion(.failure(.staleSource)); return }
         if attestedDirect {
             guard authority() else { return }
@@ -206,21 +235,16 @@ final class CCCLBSourceReader {
             }
             completion(.success(.init(ticket: ticket, sourcePage: current.pageURL, sourceTab: current.tabID,
                                       preset: preset, mediaURL: current.pageURL.rawValue, kind: candidate.kind,
-                                      allowsSavingPage: false, playbackDocument: current.pageURL.rawValue)))
+                                      allowsSavingPage: true, playbackDocument: current.pageURL.rawValue)))
             return
         }
         read(ticket: ticket, source: inspectedSource, selection: candidate.index % 16, frame: candidate.embedded ? probedFrame : nil, authority: authority) { result in
             completion(result.flatMap { response, source in
                 guard let raw = response.url, MediaDiscovery.httpURL(raw) != nil,
                       let kind = response.kind, kind == candidate.kind else { return .failure(.staleSource) }
-                // A directly opened locator can carry an opaque signature in
-                // its path. Only a distinct source page is durable provenance.
-                let isMediaPage = source.directMediaType != nil ||
-                    (!candidate.embedded && candidate.evidence == "direct") ||
-                    ExactResourceURL(raw) == source.pageURL
                 return .success(.init(ticket: ticket, sourcePage: source.pageURL, sourceTab: source.tabID,
                                       preset: preset, mediaURL: raw, kind: kind,
-                                      allowsSavingPage: !isMediaPage, playbackDocument: response.documentURL))
+                                      allowsSavingPage: true, playbackDocument: response.documentURL))
             })
         }
     }
@@ -286,7 +310,7 @@ final class CCCLBSourceReader {
         MediaDiscovery.read(in: view, mode: selection == -1 ? "capture" : "confirm",
                             directType: frame == nil ? source.directMediaType : nil, frame: frame,
                             token: ticket.job.uuidString, selection: selection, blockedPatterns: blockedPatterns(),
-                            activeScan: activeScan, previousURL: previousURL) { [weak self, weak view] result in
+                            activeScan: activeScan, previousURL: previousURL, allowReuse: !forceRefresh) { [weak self, weak view] result in
             guard let self, authority() else { return }
             guard let view, self.mountedView(source.tabID) === view,
                   self.presentation.workspace?.id == self.workspace.id,

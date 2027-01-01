@@ -30,17 +30,21 @@ assert.match(swift('CCCLBController'), /source\.releaseAuthority\(\)/);
 assert.match(swift('CCCLBController'), /source\.discardDiscovery\(ticket: ticket\)/);
 assert.match(swift('CCCLBController'), /store\.saveVault\(vaultIntent, capture: preview\.makeCapture/);
 assert.match(swift('CCCLBController'), /input\.allowsSavingPage/);
-assert.match(swift('CCCLBSource'), /allowsSavingPage: !isMediaPage/);
+assert.match(swift('CCCLBSource'), /sourcePage: current\.pageURL[\s\S]*mediaURL: current\.pageURL\.rawValue[\s\S]*allowsSavingPage: true/);
 assert.match(swift('TabWebCoordinator'), /responseLocation\(url\) == mediaResponse\.location/);
 assert.match(swift('TabWebCoordinator'), /provisionalNavigation == nil && \(finished \|\| direct \|\| committedMediaURL\)/);
 assert.doesNotMatch(swift('ContentView'), /pendingMediaURLs\.append/);
-assert.match(swift('CCCLBWorkspaceView'), /didReceiveMemoryWarningNotification[\s\S]*cancel\(\.memory\)/);
-assert.match(swift('CCCLBWorkspaceView'), /didEnterBackgroundNotification[\s\S]*cancel\(\.background\)/);
+assert.match(swift('PersonalToolsSheet'), /didReceiveMemoryWarningNotification[\s\S]*cancel\(\.memory\)/);
+assert.match(swift('PersonalToolsSheet'), /didEnterBackgroundNotification[\s\S]*backgroundAt = ProcessInfo/);
 assert.match(swift('CCCLBSource'), /mountedView\(source\.tabID\) === view/);
 assert.match(swift('CCCLBSource'), /self\.currentSource\(\), source\.matches\(current\)/);
 assert.match(swift('WebController'), /evaluateJavaScript\(MediaDiscovery\.lightweightDOM\)/);
 assert.match(swift('CCCLBSource'), /MediaDiscovery\.read\(in: view, mode: selection == -1 \? "capture" : "confirm"/);
 
+assert.match(swift('CCCLBController'), /systemUptime - backgroundAt > 5/);
+assert.doesNotMatch(swift('CCCLBWorkspaceView'), /cancel\(\.background\)|Xuất TRACE/);
+assert.match(workerSource, /"loadMs": 10000/);
+assert.match(read('CCCLBCapture'), /capture\(target, Math.min\(deadline, now\(\) \+ 9_000\)/);
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const discovery = new AsyncFunction('mode', 'directType', 'token', 'selection', 'blockedPatterns', 'embedded', 'activeScan', 'previousURL', read('CCCLBDiscovery'));
 const ready = 'https://source.example/Page?v=%2f&z=1#Exact';
@@ -158,16 +162,22 @@ async function discoveryFixtures() {
             firstChild: { nodeType: 3, substringData: (start, length) =>
                 JSON.stringify(fromHTML.replace('&', '&amp;')).slice(start, start + length) } }]
     }), [{ name: hiddenHLS }, { name: protectedURL }]);
-    const links = (await run('links', 'links')).urls;
+    const shared = await run('links', 'links');
+    const links = shared.urls;
+    assert.equal(shared.kinds[0], 'MP4');
+    assert.equal(shared.durations[0], 2700);
     assert.equal(links[0], mp4);
     for (const url of [mp4, hls, iframe, hiddenHLS, fromHTML, audioURL, protectedURL]) assert.ok(links.includes(url), url);
     const inspectHTML = document.createTreeWalker;
     document.createTreeWalker = () => { throw new Error('duplicate full scan'); };
     result = await run('capture', 'same');
+    assert.equal((await run('capture', 'same-again')).rows[0].duration, 2700);
+    const capturable = global.mediaDiscoveryJob.entries.map(entry => entry.url);
+    assert.equal((await run('confirm', 'same-again', 0)).url, mp4);
+    assert.equal(global.mediaDiscoveryJob, null);
     document.createTreeWalker = inspectHTML;
     assert.ok(!JSON.stringify(result).includes('media.example'));
     assert.equal(result.rows[0].evidence, 'currentSrc');
-    const capturable = global.mediaDiscoveryJob.entries.map(entry => entry.url);
     assert.ok(capturable.every(url => links.includes(url)));
     for (const url of [audioURL, protectedURL, media + 'stream.webm']) assert.ok(!capturable.includes(url));
     for (const url of [hls, iframe, hiddenHLS, fromHTML]) {

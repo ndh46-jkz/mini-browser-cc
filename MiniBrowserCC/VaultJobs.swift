@@ -22,7 +22,10 @@ struct ImportedPhoto: Transferable {
 @MainActor
 final class VaultJobs: ObservableObject {
     static let shared = VaultJobs()
+    var librarySeed = UUID()
     final class Activity: ObservableObject {
+        @Published var phase = VaultEngine.Phase.preparing
+        @Published var transfer: TransferSample?
         @Published var status = ""
         @Published var progress = 0.0
     }
@@ -35,6 +38,10 @@ final class VaultJobs: ObservableObject {
         get { activity.progress }
         set { activity.progress = newValue }
     }
+    @Published private(set) var result: PendingMedia?
+    @Published private(set) var activeOwner: ResourceID?
+    @Published private(set) var interrupted = false
+    var backgroundAt: TimeInterval?
     @Published var running = false
     @Published var revision = 0
     @Published private(set) var completedImport: UUID?
@@ -49,7 +56,8 @@ final class VaultJobs: ObservableObject {
     }
 
     enum Input {
-        case files([URL]), photos([PhotosPickerItem]), web(String, Bool, Bool, MediaAccess = MediaAccess())
+        case files([URL]), web(String, Bool, Bool, MediaAccess = MediaAccess())
+        case staged([StagedAsset], [Int], Bool, Bool)
         case edit(VaultMedia, [ClipInterval], remove: Bool, split: Bool, high: Bool, compress: Bool, keep: Bool)
 
         func produce(_ engine: VaultEngine, store: BrowserStore) async throws -> ([VaultEngine.Output], UUID?, [Int]) {
@@ -75,23 +83,36 @@ final class VaultJobs: ObservableObject {
                         Diagnostics.shared.point(.mediaItemFailure, in: engine.operation)
                     }
                 }
-            case .photos(let photos):
-                for (index, photo) in photos.enumerated() {
-                    if Task.isCancelled && !outputs.isEmpty { break }
+            case .staged(let items, let prior, let keepImage, let keepMovie):
+                skipped = prior
+                for (i, item) in items.enumerated() {
+                    if Task.isCancelled && !outputs.isEmpty {
+                        skipped += items.dropFirst(i).map(\.index)
+                        break
+                    }
                     try Task.checkCancellation()
-                    engine.progress("Ảnh \(index + 1)/\(photos.count)", Double(index) / Double(photos.count))
+                    engine.progress("Đang xử lý \(i + 1)/\(items.count)", Double(i) / Double(items.count))
                     do {
-                        guard let copy = try await photo.loadTransferable(type: ImportedPhoto.self) else { throw MediaIssue.image }
-                        defer { try? FileManager.default.removeItem(at: copy.url) }
-                        outputs.append(try engine.image(copy.url))
+                        if item.video {
+                            let file = engine.path("mp4")
+                            try FileManager.default.copyItem(at: item.file, to: file)
+                            outputs.append(try await engine.processMovie(file, original: keepMovie, locator: nil, checkpoint: items.count == 1))
+                        } else {
+                            outputs.append(try engine.image(item.file, locator: item.locator, original: keepImage))
+                        }
                     } catch {
-                        if Task.isCancelled && !outputs.isEmpty { break }
+                        if Task.isCancelled && !outputs.isEmpty {
+                            skipped += items.dropFirst(i).map(\.index)
+                            break
+                        }
                         try Task.checkCancellation()
-                        skipped.append(index + 1)
+                        if items.count == 1 { throw error }
+                        skipped.append(item.index)
                         Diagnostics.shared.point(.mediaItemFailure, in: engine.operation)
                     }
                 }
             case .edit(let item, let ranges, let remove, let split, let high, let compress, let keep):
+                engine.phase(.editing)
                 let url = engine.path(item.format.rawValue)
                 let storage = try await store.previewStorage(item)
                 try storage.previewLink(item, at: url)
@@ -117,6 +138,8 @@ final class VaultJobs: ObservableObject {
         guard FileManager.default.fileExists(atPath: folder.path) else { return }
         occupied = true
         pending = try? PendingMedia.read(in: folder)
+        interrupted = pending == nil
+        activity.phase = pending == nil ? .interrupted : .pending
         status = pending == nil ? "Phiên xử lý bị gián đoạn. Không đọc được danh sách kết quả." :
             "Còn kết quả chờ ghi. Kiểm tra Kho trước khi thử lại."
     }
@@ -187,8 +210,11 @@ final class VaultJobs: ObservableObject {
 
     private func commit(_ receipt: PendingMedia, store: BrowserStore, owner: ResourceID?,
                         timing: Diagnostics.Timing?) async throws {
+        activeOwner = owner ?? receipt.owner
+        progress = 0
+        activity.phase = .committing
         status = "Đang xác minh và ghi Kho…"
-        progress = 1
+        progress = 0
         let stage = Diagnostics.shared.begin(in: timing)
         defer { Diagnostics.shared.end(.mediaCommit, stage) }
         // Retry only transient gate contention. Never repeat production,
@@ -208,13 +234,19 @@ final class VaultJobs: ObservableObject {
             try result.get()
             break
         }
+        Diagnostics.shared.point(.mediaCommitted, in: timing)
+        activity.phase = .completed
+        result = receipt
         status = "Đã lưu \(receipt.items.count) mục."
-        if let reason = receipt.items.first?.compression { status += " " + reason.label + "." }
+        if receipt.items.count > 1 {
+            let compressed = receipt.items.filter { $0.compression == .compressed }.count
+            status += " Đã nén \(compressed)/\(receipt.items.count)."
+        } else if let reason = receipt.items.first?.compression { status += " " + reason.label + "." }
         else if let item = receipt.items.first, item.video && item.bytes == item.originalBytes {
             status += " Giữ video gốc. Có thể nén sau."
         }
         if !receipt.skipped.isEmpty {
-            status += " Lỗi ảnh số " + receipt.skipped.map { String($0) }.joined(separator: ", ")
+            status += " Bỏ qua mục số " + receipt.skipped.map { String($0) }.joined(separator: ", ")
         }
         clean()
         revision += 1
@@ -259,6 +291,10 @@ final class VaultJobs: ObservableObject {
                      work: @escaping @MainActor (Diagnostics.Timing?) async throws -> Void) {
         running = true
         progress = 0
+        interrupted = false
+        activity.phase = .preparing
+        activity.transfer = nil
+        result = nil
         token = DataOperationCancellation()
         if let draft { store.beginMetadataDraft(for: draft) }
         task = Task {
@@ -267,18 +303,25 @@ final class VaultJobs: ObservableObject {
                 Diagnostics.shared.end(.mediaJob, timing)
                 if let draft { store.endMetadataDraft(for: draft) }
                 operation = nil
+                activeOwner = nil
                 token = nil
                 task = nil
                 running = false
             }
             do { try await work(timing) }
             catch {
+                if !Task.isCancelled, let backgroundAt, ProcessInfo.processInfo.systemUptime - backgroundAt > 5 {
+                    interrupted = true
+                }
+                progress = 0
+                activity.phase = interrupted ? .interrupted : (Task.isCancelled ? .cancelled : .failed)
                 Diagnostics.shared.point(Task.isCancelled ? .mediaCancel : .mediaFailure, in: timing)
                 status = Task.isCancelled ? "Đã hủy." :
                     (error as? MediaIssue)?.rawValue ?? (error as? VaultError)?.message ??
                     "Không hoàn tất. Kiểm tra quyền đọc, kết nối và dung lượng."
                 if occupied && pending == nil { pending = try? PendingMedia.read(in: folder) }
                 if pending != nil {
+                    activity.phase = .pending
                     status += " Đã giữ kết quả. Kiểm tra Kho trước khi ghi lại."
                     revision += 1
                 } else if occupied {
@@ -297,6 +340,7 @@ final class VaultJobs: ObservableObject {
         guard store.beginProduction(row.id) else { status = VaultError.busy.message; return }
         let id = UUID()
         operation = id
+        activeOwner = row.id
         status = "Đang chuẩn bị…"
         run(store: store, draft: row.url) { [self] timing in
             defer { store.finishProduction(row.id) }
@@ -304,7 +348,17 @@ final class VaultJobs: ObservableObject {
             try fm.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
             try fm.createDirectory(at: folder, withIntermediateDirectories: false)
             occupied = true
-            let engine = VaultEngine(folder: folder, row: row, operation: timing, coordinator: store) { [weak self] label, value in
+            let engine = VaultEngine(folder: folder, row: row, operation: timing, phase: { [weak self] phase in
+                Task { @MainActor in
+                    guard self?.operation == id else { return }
+                    self?.activity.phase = phase
+                }
+            }, transferUpdate: { [weak self] sample in
+                Task { @MainActor in
+                    guard self?.operation == id else { return }
+                    self?.activity.transfer = sample
+                }
+            }, coordinator: store) { [weak self] label, value in
                 Task { @MainActor in
                     guard self?.operation == id else { return }
                     if self?.status != label { self?.status = label }
@@ -334,6 +388,14 @@ final class VaultJobs: ObservableObject {
 struct VaultJobStatus: View {
     let store: BrowserStore
     @ObservedObject private var activity = VaultJobs.shared.activity
+    private func transferLabel(_ sample: TransferSample) -> String {
+        var label = ByteCountFormatter.string(fromByteCount: sample.bytes, countStyle: .file)
+        if let total = sample.total { label += " / " + ByteCountFormatter.string(fromByteCount: total, countStyle: .file) }
+        if let speed = sample.speed { label += String(format: " · %.1f MB/s", speed / 1e6) }
+        if let eta = sample.eta { label += String(format: " · ~%.0f s", eta) }
+        return label
+    }
+    @State private var viewing: VaultMedia?
     @State private var confirmDiscard = false
     @State private var confirmRetry = false
     @State private var target: ResourceID?
@@ -360,6 +422,31 @@ struct VaultJobStatus: View {
                         }
                     }
 
+                    .sheet(item: $viewing) { item in
+                        NavigationStack {
+                            if let owner = store.shelves().first(where: { $0.media.contains(item) }) {
+                                LocalMediaDetail(store: store, row: owner, item: item)
+                            } else { Text("Kết quả đã thay đổi. Xem lại trong Kho.") }
+                        }
+                    }
+                    if activity.phase == .downloading, let sample = activity.transfer {
+                        Text(transferLabel(sample)).font(.caption.monospacedDigit())
+                    }
+                    if !jobs.running, let receipt = jobs.result {
+                        if receipt.parent == nil {
+                            let input = receipt.items.reduce(0.0) { $0 + Double($1.originalBytes) }
+                            let output = receipt.items.reduce(0.0) { $0 + Double($1.bytes) }
+                            if input > 0 {
+                                Text(String(format: "%.2f → %.2f MB · %.1f%% tiết kiệm", input / 1e6, output / 1e6, (input - output) * 100 / input))
+                                    .font(.caption.monospacedDigit())
+                            }
+                        }
+                        ForEach(receipt.items) { item in
+                            Button("Xem kết quả · " + ByteCountFormatter.string(fromByteCount: Int64(item.bytes), countStyle: .file)) {
+                                viewing = item
+                            }.buttonStyle(.borderless)
+                        }
+                    }
                     if jobs.occupied && !jobs.running {
                         if let receipt = jobs.pending {
                             Text(verbatim: receipt.source.rawValue).font(.caption).lineLimit(3)
@@ -419,12 +506,20 @@ struct VaultImportView: View {
     let discovery: WebController?
     let canScan: () -> Bool
 
+    var directType: String? = nil
+    private var directMovie: Bool { row.directKind != nil || (directType != nil && canScan()) }
+    private var manualLink: Binding<String> {
+        Binding(get: { raw }, set: { value in
+            detected = nil
+            raw = value
+            intake.probe(value, videos: true, access: MediaAccess(patterns: store.blockedMediaPatterns))
+        })
+    }
     @State private var detected: ExactResourceURL?
     @ObservedObject private var jobs = VaultJobs.shared
-    @State private var photos = [PhotosPickerItem]()
+    @StateObject private var intake = IntakePreview()
     @State private var raw = ""
-    @State private var original = false
-    @State private var video = true
+    @AppStorage("media.video.keep") private var original = false
     @State private var confirmedLinks = Set<String>()
     @State private var showManualURL = false
 
@@ -436,46 +531,18 @@ struct VaultImportView: View {
 
     var body: some View {
         Group {
-            Section("Nhập ảnh") {
-                PhotosPicker(selection: $photos, matching: .images) {
-                    HStack(spacing: 12) {
-                        Image(systemName: "photo.on.rectangle.angled")
-                            .font(.title3)
-                            .foregroundStyle(Color.accentColor)
-                            .frame(width: 28)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Nhập ảnh từ Photos")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                            Text("Chọn một hoặc nhiều ảnh tĩnh từ thư viện máy.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.vertical, 3)
-                }
-                .onChange(of: photos) { items in
-                    guard !items.isEmpty else { return }
-                    photos = []
-                    start(.photos(items))
-                }
-
-                Text("Lưu ảnh từ web: dán URL ảnh trực tiếp (HTTPS) ở mục tải bên dưới, hoặc lưu ảnh về Photos rồi nhập vào Kho.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
             if let discovery, canScan() {
                 Section {
                     VaultDiscoveryPicker(
                         controller: discovery,
                         store: store,
                         canScan: canScan,
+                        directType: directType,
                         confirmedLinks: $confirmedLinks
                     ) { link in
-                        raw = link
+                        intake.clear()
                         detected = ExactResourceURL(link)
-                        video = true
+                        raw = link
                         confirmedLinks.insert(link)
                         showManualURL = false
                     }
@@ -502,8 +569,7 @@ struct VaultImportView: View {
                                 .lineLimit(1)
                             Spacer()
                             Button("Xóa") {
-                                raw = ""
-                                detected = nil
+                                manualLink.wrappedValue = ""
                             }
                             .font(.caption)
                             .buttonStyle(.borderless)
@@ -519,7 +585,7 @@ struct VaultImportView: View {
                     .padding(.vertical, 2)
 
                     DisclosureGroup("Xem hoặc sửa URL đầy đủ", isExpanded: $showManualURL) {
-                        TextField("Liên kết HTTPS trực tiếp", text: $raw, axis: .vertical)
+                        TextField("Liên kết HTTPS trực tiếp", text: manualLink, axis: .vertical)
                             .keyboardType(.URL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -528,19 +594,13 @@ struct VaultImportView: View {
                     }
                     .font(.caption)
                 } else {
-                    TextField("Dán liên kết HTTPS trực tiếp (MP4 / ảnh)", text: $raw)
+                    TextField("Dán liên kết HTTPS trực tiếp (MP4 / ảnh)", text: manualLink)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
 
-                Picker("Loại tệp", selection: $video) {
-                    Text("Video").tag(true)
-                    Text("Ảnh").tag(false)
-                }
-                .pickerStyle(.segmented)
-
-                if video {
+                if intake.videoURL != nil || detected != nil {
                     Picker("Chất lượng lưu", selection: $original) {
                         Text("Tự nén (~35 MB)").tag(false)
                         Text("Giữ gốc").tag(true)
@@ -555,7 +615,7 @@ struct VaultImportView: View {
                 }
 
                 Button {
-                    start(.web(raw, video, original))
+                    start(.web(intake.videoURL ?? raw, true, original))
                 } label: {
                     Text("Tải và lưu vào Kho")
                         .font(.headline)
@@ -563,12 +623,26 @@ struct VaultImportView: View {
                         .padding(.vertical, 6)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(intake.videoURL == nil && detected == nil)
 
                 Text("HTTPS · ảnh tĩnh, MP4, HLS VOD. Dùng cookie phù hợp với từng máy chủ khi chọn từ trang.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+            IntakePanel(preview: intake, videos: true) { items, failed, keep, movie in
+                start(.staged(items, failed, keep, movie))
+            }
+        }
+        .onAppear {
+            if raw.isEmpty && directMovie {
+                detected = row.url
+                raw = row.url.rawValue
+            } else if raw.isEmpty && row.directImage {
+                manualLink.wrappedValue = row.url.rawValue
+            }
+        }
+        .onChange(of: directType) { _ in
+            if raw.isEmpty && directMovie { detected = row.url; raw = row.url.rawValue }
         }
         .disabled(jobs.running || jobs.occupied)
         .onChange(of: jobs.completedImport) { if $0 == presentation { dismiss() } }
@@ -582,8 +656,17 @@ struct VaultImportView: View {
     private func start(_ input: VaultJobs.Input) {
         guard authorized() else { jobs.status = VaultError.stale.message; return }
         if case .web(let link, let video, let original, _) = input {
-            guard !row.isDraft || ExactResourceURL(link) != row.url,
-                  detected != ExactResourceURL(link) || canScan() else {
+            if directMovie, ExactResourceURL(link) == row.url, detected == row.url {
+                if let view = discovery?.webView, canScan(), let page = view.url, ExactResourceURL(page.absoluteString) == row.url {
+                    Task { @MainActor in
+                        let access = await MediaDiscovery.access(in: view, page: page, patterns: store.blockedMediaPatterns)
+                        guard canScan(), authorized(), view.url == page, discovery?.webView === view, detected == row.url else { return }
+                        jobs.start(.web(link, true, original, access), row: row, store: store, presentation: presentation)
+                    }
+                } else { jobs.start(input, row: row, store: store, presentation: presentation) }
+                return
+            }
+            guard detected != ExactResourceURL(link) || canScan() else {
                 jobs.status = "Trang đã đổi hoặc liên kết trùng với URL trang. Hãy dò lại."
                 return
             }
@@ -618,6 +701,7 @@ private struct VaultDiscoveryPicker: View {
     @ObservedObject var controller: WebController
     let store: BrowserStore
     let canScan: () -> Bool
+    let directType: String?
     @Binding var confirmedLinks: Set<String>
     let select: (String) -> Void
 
@@ -629,7 +713,7 @@ private struct VaultDiscoveryPicker: View {
             Button {
                 guard canScan() else { return }
                 active = true
-                controller.scanMedia(blockedPatterns: store.blockedMediaPatterns, detailed: true, refresh: true)
+                controller.scanMedia(directType: directType, blockedPatterns: store.blockedMediaPatterns, detailed: true, refresh: true)
             } label: {
                 Label(active ? "Dò lại video trên trang này" : "Dò video trên trang này", systemImage: "magnifyingglass")
                     .font(.subheadline.weight(.semibold))
@@ -640,7 +724,7 @@ private struct VaultDiscoveryPicker: View {
             .onAppear {
                 guard canScan() else { return }
                 active = true
-                controller.scanMedia(blockedPatterns: store.blockedMediaPatterns, detailed: true)
+                controller.scanMedia(directType: directType, blockedPatterns: store.blockedMediaPatterns, detailed: true)
             }
 
             if active && canScan() {
@@ -677,6 +761,11 @@ private struct VaultDiscoveryPicker: View {
         let isExpanded = expandedURLs.contains(index)
 
         return VStack(alignment: .leading, spacing: 6) {
+            if let hint = controller.hint(for: link) {
+                Text([hint.playing ? "Đang phát" : nil, hint.kind,
+                      hint.duration.map { String(format: "%.1f s", $0) }].compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption)
+            }
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {

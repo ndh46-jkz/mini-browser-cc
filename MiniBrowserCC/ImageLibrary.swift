@@ -6,12 +6,17 @@ struct ImageLibrary: Codable {
     struct Folder: Codable, Identifiable, Equatable {
         let id: UUID
         var parent: UUID?
-        let name: String
+        var name: String
+        var cover: UUID? = nil
     }
     struct Picture: Codable, Identifiable, Equatable {
         let id: UUID
         var parent: UUID?
         let bytes: Int
+        // Old readers still open the inode named by id. logicalID survives replacement.
+        var logicalID: UUID? = nil
+        var compressed: Bool? = nil
+        var mediaID: UUID { logicalID ?? id }
     }
     var folders = [Folder]()
     var pictures = [Picture]()
@@ -21,7 +26,7 @@ struct ImageLibrary: Codable {
 
     func validate() throws {
         let ids = folders.map(\.id) + pictures.map(\.id)
-        guard Set(ids).count == ids.count, Set(ids).isDisjoint(with: retired ?? []) else { throw Issue.invalid }
+        guard Set(pictures.map(\.mediaID)).count == pictures.count, Set(ids).count == ids.count, Set(ids).isDisjoint(with: retired ?? []) else { throw Issue.invalid }
         let parents = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.parent) })
         for folder in folders {
             var seen = Set<UUID>()
@@ -36,8 +41,62 @@ struct ImageLibrary: Codable {
         }
     }
 
+    struct FolderSummary {
+        var count = 0
+        var bytes = 0
+        var covers = [Picture]()
+    }
+
+    // Run once per catalog revision. Input is newest first. No disk reads.
+    func summaries() -> [UUID: FolderSummary] {
+        let parents = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.parent) })
+        var result = [UUID: FolderSummary]()
+        var picturesByID = [UUID: Picture]()
+        for picture in pictures {
+            picturesByID[picture.mediaID] = picture
+            var parent = picture.parent
+            while let id = parent {
+                result[id, default: FolderSummary()].count += 1
+                result[id, default: FolderSummary()].bytes += picture.bytes
+                if (result[id]?.covers.count ?? 0) < 4 { result[id]?.covers.append(picture) }
+                parent = parents[id] ?? nil
+            }
+        }
+        for folder in folders {
+            if let id = folder.cover, let cover = picturesByID[id], cover.parent == folder.id {
+                result[folder.id]?.covers = [cover]
+            }
+        }
+        return result
+    }
+
+    mutating func normalizeCovers() {
+        let owners = Dictionary(uniqueKeysWithValues: pictures.map { ($0.mediaID, $0.parent) })
+        for i in folders.indices {
+            if let cover = folders[i].cover, (owners[cover] ?? nil) != folders[i].id { folders[i].cover = nil }
+        }
+    }
+
+    func query(parent: UUID?, recursive: Bool, uncompressed: Bool, sort: String, seed: UUID) -> [Picture] {
+        let children = Dictionary(grouping: folders, by: \.parent)
+        var scope: Set<UUID?> = [parent]
+        var stack: [UUID?] = [parent]
+        if recursive {
+            while let next = stack.popLast() {
+                for child in children[next] ?? [] where scope.insert(child.id).inserted { stack.append(child.id) }
+            }
+        }
+        let items = pictures.filter { scope.contains($0.parent) && (!uncompressed || $0.compressed == false) }
+        switch sort {
+        case "Dung lượng": return items.sorted { $0.bytes > $1.bytes }
+        case "Ngẫu nhiên": return items.sorted { sessionRank($0.mediaID, seed) < sessionRank($1.mediaID, seed) }
+        default: return items
+        }
+    }
+
     mutating func removeFolder(_ folder: Folder, dissolve: Bool) throws {
         guard folders.contains(folder) else { throw Issue.missing }
+        defer { normalizeCovers() }
         if dissolve {
             for i in pictures.indices where pictures[i].parent == folder.id { pictures[i].parent = folder.parent }
             for i in folders.indices where folders[i].parent == folder.id { folders[i].parent = folder.parent }
@@ -71,6 +130,13 @@ struct ImageLibrary: Codable {
     }
 }
 
+private func sessionRank(_ id: UUID, _ seed: UUID) -> Int {
+    var h = Hasher()
+    h.combine(seed)
+    h.combine(id)
+    return h.finalize()
+}
+
 #if canImport(UIKit)
 import SwiftUI
 import PhotosUI
@@ -91,6 +157,38 @@ enum AlbumCodec {
                 kCGImageSourceShouldCacheImmediately: true, kCGImageSourceThumbnailMaxPixelSize: limit
               ] as CFDictionary) else { throw MediaIssue.image }
         return frame
+    }
+
+    static func format(_ file: URL) -> VaultMedia.Format? {
+        guard let input = CGImageSourceCreateWithURL(file as CFURL, nil),
+              let type = CGImageSourceGetType(input) as String? else { return nil }
+        return [UTType.jpeg.identifier: VaultMedia.Format.jpg, UTType.heic.identifier: .heic, UTType.png.identifier: .png][type]
+    }
+
+    static func write(_ file: URL, to dest: URL, original: Bool, vault: Bool) throws -> VaultMedia.Compression {
+        _ = try decode(file, limit: 256)
+        let size = try VaultEngine.size(file)
+        let canKeep = !vault || format(file) != nil
+        var reason: VaultMedia.Compression = .requested
+        if !original {
+            do {
+                let data = try compress(file)
+                if data.count < size || !canKeep {
+                    try data.write(to: dest, options: .withoutOverwriting)
+                    do {
+                        _ = try decode(dest, limit: 1920)
+                        return .compressed
+                    } catch {
+                        try FileManager.default.removeItem(at: dest)
+                        throw error
+                    }
+                }
+                reason = .larger
+            } catch { reason = .failed }
+        }
+        guard canKeep else { throw original ? MediaIssue.imageOriginal : MediaIssue.image }
+        try FileManager.default.copyItem(at: file, to: dest)
+        return reason
     }
 
     static func compress(_ file: URL) throws -> Data {
@@ -142,7 +240,13 @@ final class AlbumStore: ObservableObject {
     static let shared = AlbumStore()
     let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("MiniCC-Pictures", isDirectory: true)
-    @Published private(set) var library = ImageLibrary()
+    @Published private(set) var library = ImageLibrary() {
+        didSet { summary = library.summaries() }
+    }
+    private(set) var summary = [UUID: ImageLibrary.FolderSummary]()
+    @Published var seed = UUID()
+    @Published private(set) var processed = 0
+    @Published private(set) var total = 0
     @Published var message = ""
     @Published private(set) var busy = false
     private var ready = false
@@ -154,6 +258,7 @@ final class AlbumStore: ObservableObject {
             if !FileManager.default.fileExists(atPath: root.appendingPathComponent("album.json").path) {
                 try library.save(root)
             }
+            summary = library.summaries()
             ready = true
             finishRetirements()
         } catch { message = "Không đọc được danh sách ảnh. Đã khóa ghi để bảo toàn dữ liệu." }
@@ -173,6 +278,7 @@ final class AlbumStore: ObservableObject {
     private func commit(_ next: ImageLibrary) throws {
         let removed = Set(library.pictures.map(\.id)).subtracting(next.pictures.map(\.id))
         var updated = next
+        updated.normalizeCovers()
         updated.retired = (library.retired ?? []).union(removed)
         try updated.save(root)
         library = updated
@@ -193,146 +299,82 @@ final class AlbumStore: ObservableObject {
         try? library.save(root)
     }
 
-    enum Source { case paste(NSItemProvider), photo(PhotosPickerItem), file(URL), web(URL) }
+    func move(_ ids: Set<UUID>, to target: UUID?) {
+        change { next in
+            for i in next.pictures.indices where ids.contains(next.pictures[i].mediaID) {
+                next.pictures[i].parent = target
+            }
+        }
+    }
 
-    func add(_ sources: [Source], to folder: UUID?) {
-        guard ready, !busy, !sources.isEmpty else { return }
+    func add(_ items: [StagedAsset], skipped: Int, to folder: UUID?, original: Bool) {
+        process(items.map { ($0.file, nil) }, skipped: skipped, folder: folder, original: original, leases: items)
+    }
+
+    func compress(_ ids: Set<UUID>) {
+        let selected = library.pictures.filter { ids.contains($0.mediaID) }
+        process(selected.map { (file($0.id), $0) }, skipped: 0, folder: nil, original: false, leases: [])
+    }
+
+    private func process(_ items: [(URL, ImageLibrary.Picture?)], skipped: Int, folder: UUID?,
+                         original: Bool, leases: [StagedAsset]) {
+        guard ready, !busy, !items.isEmpty else { return }
         busy = true
+        processed = 0
+        total = items.count + skipped
         Task {
-            defer { busy = false }
-            var failed = 0
-            for (i, source) in sources.enumerated() {
-                message = "Đang nhập \(i + 1)/\(sources.count)"
+            defer { withExtendedLifetime(leases) {}; busy = false }
+            var failed = skipped, kept = 0
+            for (i, input) in items.enumerated() {
+                message = "Đang xử lý \(i + 1)/\(items.count)"
                 let id = UUID(), dest = file(id)
                 do {
-                    let bytes = try await Self.process(source, dest)
+                    let (reason, bytes) = try await Task.detached(priority: .utility) {
+                        let reason = try AlbumCodec.write(input.0, to: dest, original: original, vault: false)
+                        return (reason, try VaultEngine.size(dest))
+                    }.value
                     var next = library
-                    next.pictures.insert(.init(id: id, parent: folder, bytes: bytes), at: 0)
+                    if let prior = input.1 {
+                        guard let index = next.pictures.firstIndex(of: prior) else { throw ImageLibrary.Issue.missing }
+                        if reason != .compressed {
+                            try FileManager.default.removeItem(at: dest)
+                            if reason == .failed { failed += 1 } else { kept += 1 }
+                            processed = i + 1
+                            continue
+                        }
+                        next.pictures[index] = .init(id: id, parent: prior.parent, bytes: bytes, logicalID: prior.mediaID, compressed: true)
+                    } else {
+                        next.pictures.insert(.init(id: id, parent: folder, bytes: bytes, compressed: reason == .compressed), at: 0)
+                        if reason != .compressed && !original { kept += 1 }
+                    }
                     try commit(next)
                 } catch {
                     try? FileManager.default.removeItem(at: dest)
                     failed += 1
                 }
+                processed = i + 1
             }
-            message = "Đã nhập \(sources.count - failed) ảnh. Lỗi \(failed)."
-        }
-    }
-
-    nonisolated static func process(_ source: Source, _ dest: URL) async throws -> Int {
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        let output: Data
-        switch source {
-        case .paste(let provider):
-            try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
-                let identifier = provider.registeredTypeIdentifiers.first { UTType($0)?.conforms(to: .image) == true }
-                provider.loadFileRepresentation(forTypeIdentifier: identifier ?? UTType.image.identifier) { source, _ in
-                    do {
-                        guard let source, try VaultEngine.size(source) <= 100_000_000 else { throw MediaIssue.image }
-                        try FileManager.default.copyItem(at: source, to: tmp)
-                        done.resume()
-                    } catch { done.resume(throwing: error) }
-                }
-            }
-            output = try AlbumCodec.compress(tmp)
-        case .photo(let item):
-            guard let copy = try await item.loadTransferable(type: ImportedPhoto.self) else { throw MediaIssue.image }
-            defer { try? FileManager.default.removeItem(at: copy.url) }
-            output = try AlbumCodec.compress(copy.url)
-        case .file(let url):
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            output = try DataBackup.coordinatedRead(url) { try AlbumCodec.compress($0) }
-        case .web(let url):
-            try await DirectDownload(progress: { _,_ in }).fetch(url, to: tmp, byteLimit: 100_000_000)
-            output = try AlbumCodec.compress(tmp)
-        }
-        try output.write(to: dest, options: .withoutOverwriting)
-        _ = try AlbumCodec.decode(dest, limit: 1920)
-        return output.count
-    }
-}
-
-struct AlbumView: View {
-    let parent: UUID?
-    @ObservedObject private var store = AlbumStore.shared
-    @State private var photos = [PhotosPickerItem]()
-    @State private var files = false
-    @State private var name = ""
-    @State private var deleting: ImageLibrary.Folder?
-    @State private var removing: ImageLibrary.Picture?
-    @State private var viewing: ImageLibrary.Picture?
-
-    var body: some View {
-        List {
-            Section {
-                Button("Dán ảnh") {
-                    let board = UIPasteboard.general
-                    if let image = board.itemProviders.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }) {
-                        store.add([.paste(image)], to: parent)
-                    } else if let url = board.url ?? board.string.flatMap({ URL(string: $0) }), url.scheme?.lowercased() == "https" {
-                        store.add([.web(url)], to: parent)
-                    } else { store.message = "Hãy sao chép ảnh hoặc URL ảnh HTTPS trực tiếp." }
-                }
-                PhotosPicker("Photos", selection: $photos, maxSelectionCount: 50, matching: .images)
-                    .onChange(of: photos) { items in
-                        photos = []
-                        store.add(items.map(AlbumStore.Source.photo), to: parent)
-                    }
-                Button("Tệp") { files = true }
-                HStack {
-                    TextField("Thư mục mới", text: $name)
-                    Button("Tạo") {
-                        store.change { $0.folders.append(.init(id: UUID(), parent: parent, name: name)) }
-                        name = ""
-                    }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-                if !store.message.isEmpty { Text(store.message) }
-            } footer: { Text("Ảnh riêng trên máy, ngoài bản sao lưu trình duyệt và Kho.") }
-            ForEach(store.library.folders.filter { $0.parent == parent }) { folder in
-                NavigationLink { AlbumView(parent: folder.id) } label: { Label(folder.name, systemImage: "folder") }
-                    .swipeActions { Button("Xóa", role: .destructive) { deleting = folder } }
-            }
-            ForEach(store.library.pictures.filter { $0.parent == parent }) { pic in
-                HStack {
-                    Button { viewing = pic } label: {
-                        AlbumImage(file: store.file(pic.id), limit: 192).frame(width: 88, height: 80)
-                        Text(ByteCountFormatter.string(fromByteCount: Int64(pic.bytes), countStyle: .file))
-                    }.buttonStyle(.borderless)
-                    Spacer()
-                    Menu("Chuyển") {
-                        Button("Gốc") { move(pic, nil) }
-                        ForEach(store.library.folders) { folder in Button(folder.name) { move(pic, folder.id) } }
-                    }
-                }.swipeActions { Button("Xóa", role: .destructive) { removing = pic } }
-            }
-        }
-        .disabled(store.busy)
-        .navigationTitle(store.library.folders.first { $0.id == parent }?.name ?? "Ảnh riêng")
-        .fileImporter(isPresented: $files, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result { store.add(urls.map(AlbumStore.Source.file), to: parent) }
-        }
-        .sheet(item: $viewing) { pic in AlbumImage(file: store.file(pic.id), limit: 1920) }
-        .alert("Xóa vĩnh viễn ảnh?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { pic in
-            Button("Xóa", role: .destructive) { store.change { $0.pictures.removeAll { $0 == pic } } }
-            Button("Hủy", role: .cancel) {}
-        }
-        .confirmationDialog("Xóa thư mục?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible, presenting: deleting) { folder in
-            Button("Xóa cả nội dung", role: .destructive) { store.change { try $0.removeFolder(folder, dissolve: false) } }
-            Button("Giải tán, giữ nội dung") { store.change { try $0.removeFolder(folder, dissolve: true) } }
-            Button("Hủy", role: .cancel) {}
-        }
-    }
-
-    private func move(_ pic: ImageLibrary.Picture, _ target: UUID?) {
-        store.change { library in
-            guard let index = library.pictures.firstIndex(of: pic) else { throw ImageLibrary.Issue.missing }
-            library.pictures[index].parent = target
+            message = "Hoàn tất \(total - failed)/\(total) · Giữ gốc \(kept) · Lỗi \(failed)"
         }
     }
 }
 
-private struct AlbumImage: View {
+private actor AlbumThumbnails {
+    static let shared = AlbumThumbnails()
+    private let cache = NSCache<NSString, UIImage>()
+    init() { cache.totalCostLimit = 16 * 1024 * 1024; cache.countLimit = 192 }
+    func read(_ url: URL, limit: Int) throws -> UIImage {
+        let key = (url.lastPathComponent + "-" + String(limit)) as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        try Task.checkCancellation()
+        let frame = try AlbumCodec.decode(url, limit: limit)
+        let value = UIImage(cgImage: frame)
+        cache.setObject(value, forKey: key, cost: frame.bytesPerRow * frame.height)
+        return value
+    }
+}
+
+struct AlbumImage: View {
     let file: URL
     let limit: Int
     @State private var image: UIImage?
@@ -341,9 +383,9 @@ private struct AlbumImage: View {
             if let image { Image(uiImage: image).resizable().scaledToFit() }
             else { Image(systemName: "photo") }
         }.task(id: file) {
-            let source = file, size = limit
-            let frame = await Task.detached { try? AlbumCodec.decode(source, limit: size) }.value
-            if !Task.isCancelled, let frame { image = UIImage(cgImage: frame) }
+            image = nil
+            let value = try? await AlbumThumbnails.shared.read(file, limit: limit)
+            if !Task.isCancelled { image = value }
         }
     }
 }

@@ -83,24 +83,37 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
         return mediaResponse.type
     }
 
+    private var toolWatchers = Set<UUID>()
+    private var toolObservation: NSKeyValueObservation?
+    private weak var watchedToolView: WKWebView?
+
     func watchToolSource(in view: WKWebView) -> (() -> Void)? {
         guard observes(view) else { return nil }
-        let id = UUID()
-        toolSourceWatch = (id, ToolSourceLocation(view.url))
-        // Observe byte-distinct events before the browser's coalesced model sync.
-        // Only the selected source is watched, while it can still be read.
-        let observer = view.observe(\.url, options: [.new]) { [weak self] view, change in
-            guard let self, self.observes(view), self.toolSourceWatch?.id == id else { return }
-            self.toolSourceWatch?.location.observe(change.newValue ?? nil)
+        // A sheet, nested tool and detached job may overlap on one live document.
+        if watchedToolView !== view || toolSourceWatch == nil {
+            toolObservation?.invalidate()
+            toolWatchers.removeAll()
+            watchedToolView = view
+            let id = UUID()
+            toolSourceWatch = (id, ToolSourceLocation(view.url))
+            toolObservation = view.observe(\.url, options: [.new]) { [weak self] view, change in
+                guard let self, self.observes(view), self.toolSourceWatch?.id == id else { return }
+                self.toolSourceWatch?.location.observe(change.newValue ?? nil)
+            }
         }
+        let lease = UUID()
+        toolWatchers.insert(lease)
         return { [weak self] in
-            observer.invalidate()
-            if self?.toolSourceWatch?.id == id { self?.toolSourceWatch = nil }
+            guard let self, self.toolWatchers.remove(lease) != nil, self.toolWatchers.isEmpty else { return }
+            self.toolObservation?.invalidate()
+            self.toolObservation = nil
+            self.toolSourceWatch = nil
+            self.watchedToolView = nil
         }
     }
 
     func toolDocument(in view: WKWebView) -> (epoch: UUID, location: UUID, ready: Bool, mediaType: String?)? {
-        guard observes(view), let toolSourceWatch else { return nil }
+        guard observes(view), watchedToolView === view, let toolSourceWatch else { return nil }
         let finished = finishedPageEpoch == pageEpoch.value && currentNavigation == nil &&
             !view.isLoading && view.backForwardList.currentItem != nil
         let mediaType = directMediaType(in: view)
@@ -450,6 +463,11 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         guard observedView === webView, let navigation, currentNavigation === navigation else { return }
+        let failure = error as NSError
+        let category = [NSURLErrorDomain, "WebKitErrorDomain", "WKErrorDomain", NSCocoaErrorDomain].firstIndex(of: failure.domain)
+        Diagnostics.shared.quantity(.navigationErrorDomain, UInt64(category.map { $0 + 1 } ?? 0), in: navigationTiming)
+        Diagnostics.shared.quantity(.navigationNegativeCode, failure.code < 0 ? 1 : 0, in: navigationTiming)
+        Diagnostics.shared.quantity(.navigationProvisionalCode, UInt64(failure.code.magnitude), in: navigationTiming)
         let handoff = retainMediaHandoff(error)
         if !handoff {
             mediaResponse = nil
@@ -476,6 +494,11 @@ final class TabWebCoordinator: NSObject, WKNavigationDelegate, WKScriptMessageHa
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         guard observedView === webView, let navigation, currentNavigation === navigation else { return }
+        let failure = error as NSError
+        let category = [NSURLErrorDomain, "WebKitErrorDomain", "WKErrorDomain", NSCocoaErrorDomain].firstIndex(of: failure.domain)
+        Diagnostics.shared.quantity(.navigationErrorDomain, UInt64(category.map { $0 + 1 } ?? 0), in: navigationTiming)
+        Diagnostics.shared.quantity(.navigationNegativeCode, failure.code < 0 ? 1 : 0, in: navigationTiming)
+        Diagnostics.shared.quantity(.navigationCommittedCode, UInt64(failure.code.magnitude), in: navigationTiming)
         let handoff = retainMediaHandoff(error)
         if !handoff {
             mediaResponse = nil

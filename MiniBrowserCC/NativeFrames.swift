@@ -4,17 +4,19 @@ import UIKit
 // Only the JPEG tiles cross into the offline composer. The movie never
 // enters the Vault and is deleted on success, failure or cancellation.
 enum NativeFrames {
-    static func extract(url: URL, access: MediaAccess, count: Int) async throws -> String {
+    static func extract(url: URL, access: MediaAccess, count: Int, operation: Diagnostics.Timing? = nil,
+                        progress: @escaping (String) -> Void = { _ in }) async throws -> String {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: dir) }
         let file = dir.appendingPathComponent("capture.mp4")
-        try await DirectDownload(access: access) { _, _ in }.fetch(url, to: file, allowPlaylist: true)
+        let downloader = DirectDownload(access: access, operation: operation) { label, _ in progress(label) }
+        _ = try await downloader.fetch(url, to: file, allowPlaylist: true)
         try Task.checkCancellation()
-        return try await sample(file, count: count)
+        return try await sample(file, count: count, progress: progress)
     }
 
-    static func sample(_ file: URL, count: Int) async throws -> String {
+    static func sample(_ file: URL, count: Int, progress: (String) -> Void = { _ in }) async throws -> String {
         let asset = VaultEngine.localAsset(file)
         guard try await asset.load(.hasProtectedContent) == false else { throw CCCLBStop.protectedMedia }
         let duration = try await asset.load(.duration).seconds
@@ -46,6 +48,7 @@ enum NativeFrames {
                 break
             }
             tiles.append(tile)
+            progress("AVFoundation · Đã xử lý \(i + 1)/\(count) khung")
         }
         try Task.checkCancellation()
         guard valid > 0 else { throw CCCLBStop.noFrames }

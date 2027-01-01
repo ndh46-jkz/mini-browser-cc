@@ -90,12 +90,33 @@ struct LabHistoryRegression {
         journal.recent { result in
             let pending = try! result.get()
             precondition(pending.runs.first?.id == pendingID && pending.runs.first?.interrupted == nil)
+            let deepDir = root.appendingPathComponent("Diagnostics")
+            let deep = LabHistory(root: deepDir, limit: 70, singleFile: true)
+            var last = run
+            for _ in 0..<71 {
+                last.id = UUID()
+                deep.record(last) { fatalError("deep write failed") }
+            }
+            let lastID = last.id
+            deep.recent { result in
+                let archive = try! result.get()
+                precondition(archive.runs.count == 70 && archive.runs[0].id == lastID && archive.rotated == 1)
+                let files = try! fm.contentsOfDirectory(atPath: deepDir.path)
+                precondition(files == ["deep-ccclb.json"])
+                let reopened = try! LabHistory(root: deepDir, limit: 70, singleFile: true).snapshot()
+                precondition(reopened.runs.allSatisfy { $0.interrupted == true })
+                let json = try! String(contentsOf: deepDir.appendingPathComponent(files[0]), encoding: .utf8)
+                precondition(!json.contains("canary") && !json.contains("never-export"))
+                finish()
+            }
+            func finish() {
             journal.clear { ok in
                 precondition(ok && fm.fileExists(atPath: keyFile.path))
                 precondition(fm.fileExists(atPath: root.appendingPathComponent("MiniCC-Trace.txt").path))
                 try! fm.removeItem(at: root)
                 print("LAB identity, filtering, retention, restart, migration, privacy, UI correlation PASS")
                 exit(0)
+            }
             }
         }
         dispatchMain()

@@ -401,7 +401,7 @@
                 recovered('seekNudge');
                 video.currentTime = seek;
             }
-            if (jumps < 2 && elapsed >= (jumps === 0 ? 6000 : 10000)) {
+            if (jumps === 0 && elapsed >= 6000) {
                 const jump = bufJumpTarget(seek);
                 if (jump >= 0) {
                     jumps++;
@@ -450,7 +450,7 @@
         const [x0, y0, x1, y1] = state.box;
         if (lab.layout === 'embedded' || lab.inset >= 0) {
             const w = lab.layout === 'embedded' ? Math.min(canvas.width, canvas.height * 9 / 16) : canvas.width;
-            const ratio = lab.inset === 0.15 ? 0.7 : 1;
+            const ratio = lab.layout === 'embedded' && lab.inset === 0.15 ? 0.7 : 1;
             const width = w * ratio, height = canvas.height * ratio;
             return [(canvas.width - width) / 2, (canvas.height - height) / 2, width, height];
         }
@@ -467,7 +467,7 @@
         const first = state.shots.find(shot => shot.canvas);
         const [, , w, h] = crop(state.base || first.canvas);
         const count = frames.length;
-        const cols = lab.layout === 'embedded' ? 6 : lab.layout === 'portrait' ? count / 2 : 4;
+        const cols = lab.layout === 'embedded' ? 6 : (lab.layout === 'portrait' || (lab.layout === 'auto' && h > w)) ? count / 2 : 4;
         const rows = Math.ceil(count / cols);
         const gap = 6, label = 18;
         const scale = Math.min(1, 320 / w, 470 / h, Math.sqrt(2_850_000 / (cols * rows * w * h)));
@@ -645,7 +645,7 @@
         if (kind === 'HLS' && !lab.local) emit('hlsCapability', { bundled: !!Hls, supported: supportedHLS,
             mse: typeof window.MediaSource === 'function', mms });
         try {
-            const loadEnd = () => Math.min(deadline, now() + (lab.loadMs || 15_000));
+            const loadEnd = () => Math.min(deadline, now() + (lab.loadMs || 10_000));
             const seed = lab.seed ? JSON.parse(lab.seed) : null;
             if (lab.local) {
                 if (!seed) fail('invalidResult');
@@ -709,7 +709,7 @@
                     playerReloaded = true;
                     recovered("reload");
                     try {
-                        await openPlayer(url, kind, Math.min(deadline, now() + 15_000));
+                        await openPlayer(url, kind, Math.min(deadline, now() + 10_000));
                     } catch (exception) {
                         if (state.stop || protectedMedia || video.mediaKeys || exception.name === 'SecurityError' ||
                             exception.message === 'protectedMedia' || !state.shots.some(s => s?.canvas)) throw exception;
@@ -721,7 +721,7 @@
                 }
                 try {
                     mark('seek', i + 1, target * 1000);
-                    state.shots[i] = await capture(target, Math.min(deadline, now() + 12_000), duration, recovered);
+                    state.shots[i] = await capture(target, Math.min(deadline, now() + 9_000), duration, recovered);
                     failures = 0;
                 } catch (exception) {
                     if (state.stop || protectedMedia || video.mediaKeys || exception.name === 'SecurityError' ||

@@ -110,6 +110,10 @@ struct LabRun: Codable, Identifiable {
             valid += 1
             if firstValidMs == nil { firstValidMs = ms }
         }
+        if event.hasPrefix("avFallback ") {
+            attempt += 1
+            effective.append("A\(attempt) AVFoundation")
+        }
         if event.hasPrefix("boot ") {
             if workerAtMs == nil { workerAtMs = ms }
             attempt += 1
@@ -128,6 +132,30 @@ struct LabRun: Codable, Identifiable {
             return
         }
         events.append(.init(ms: ms, attempt: attempt, event: event))
+    }
+
+    struct Attempt: Identifiable {
+        let id: Int
+        let engine: String
+        let milliseconds: Int?
+        let outcome: String?
+    }
+
+    var attempts: [Attempt] {
+        let groups = Dictionary(grouping: events, by: \.attempt)
+        return (0..<attempt).map { offset in
+            let n = offset + 1
+            let samples = groups[n] ?? []
+            let engine = samples.first(where: { $0.event.hasPrefix("engine ") })?.event.dropFirst(7)
+            let boot = samples.first(where: { $0.event.hasPrefix("boot ") })?.event.dropFirst(5)
+            let native = samples.first?.event.hasPrefix("avFallback ") == true
+            let label = native ? "AVFoundation" : String((engine ?? boot ?? "—").prefix { $0 != " " })
+            let end = groups[n + 1]?.first?.ms ?? (cleanup && n == attempt ? elapsedMs : nil)
+            let duration = samples.first.flatMap { start in end.map { max(0, $0 - start.ms) } }
+            let failure = samples.last(where: { $0.event.hasPrefix("fallback ") || $0.event.hasPrefix("avFailed ") })?.event
+            return Attempt(id: n, engine: label, milliseconds: duration,
+                           outcome: failure ?? (n < attempt ? "chuyển" : outcome))
+        }
     }
 
     var summary: String {

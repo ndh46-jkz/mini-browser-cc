@@ -10,6 +10,9 @@ struct VaultEngine {
     let folder: URL
     let row: BrowserStore.Shelf
     var operation: Diagnostics.Timing? = nil
+    enum Phase { case preparing, downloading, verifying, editing, exporting, compressing, committing, completed, pending, cancelled, failed, interrupted }
+    var phase: (Phase) -> Void = { _ in }
+    var transferUpdate: ((TransferSample) -> Void)? = nil
     var coordinator: BrowserStore? = nil
     var makeSession: (AVAsset, String) -> AVAssetExportSession? = {
         AVAssetExportSession(asset: $0, presetName: $1)
@@ -31,13 +34,14 @@ struct VaultEngine {
               !patterns.contains(where: { !$0.isEmpty && raw.localizedCaseInsensitiveContains($0) }) else {
             throw MediaIssue.source
         }
+        phase(.downloading)
         let file = path(video ? "mp4" : "img")
         let timing = Diagnostics.shared.begin(in: operation)
         do {
             defer { Diagnostics.shared.end(.mediaDownload, timing) }
             var access = context ?? MediaAccess()
             access.patterns = patterns
-            try await DirectDownload(access: access, progress: progress).fetch(url, to: file, allowPlaylist: video && context != nil,
+            try await DirectDownload(access: access, operation: operation, sample: transferUpdate, progress: progress).fetch(url, to: file, allowPlaylist: video && context != nil,
                 byteLimit: video ? 32 * 1024 * 1024 * 1024 : 100_000_000)
         }
         try Task.checkCancellation()
@@ -47,7 +51,12 @@ struct VaultEngine {
             try PendingMedia(row: row, outputs: [output], replacing: nil, skipped: []).persist(in: folder)
             return output
         }
-        progress("Xác minh video đã tải", 0)
+        return try await processMovie(file, original: original, locator: locator, checkpoint: true)
+    }
+
+    func processMovie(_ file: URL, original: Bool, locator: ExactResourceURL?, checkpoint: Bool) async throws -> Output {
+        phase(.verifying)
+        progress("Xác minh video", 0)
         let asset: AVURLAsset
         do { asset = try Self.video(file) }
         catch MediaIssue.container { throw MediaIssue.container }
@@ -58,7 +67,7 @@ struct VaultEngine {
         source.0.compression = .interrupted
         // Reuse the atomic receipt protocol. During encode only the verified
         // original is eligible for explicit recovery, never the writer's file.
-        try PendingMedia(row: row, outputs: [source], replacing: nil, skipped: []).persist(in: folder)
+        if checkpoint { try PendingMedia(row: row, outputs: [source], replacing: nil, skipped: []).persist(in: folder) }
         if original { source.0.compression = .requested }
         else if Double(bytes) <= Self.budget(duration) { source.0.compression = .light }
         else if ProcessInfo.processInfo.thermalState.rawValue >= 2 { source.0.compression = .hot }
@@ -69,7 +78,7 @@ struct VaultEngine {
                     var result = try record(output, format: .mp4, input: bytes, locator: locator,
                                             duration: Self.localAsset(output).duration.seconds)
                     result.0.compression = .compressed
-                    try PendingMedia(row: row, outputs: [result], replacing: nil, skipped: []).persist(in: folder)
+                    if checkpoint { try PendingMedia(row: row, outputs: [result], replacing: nil, skipped: []).persist(in: folder) }
                     return result
                 }
                 source.0.compression = .larger
@@ -86,42 +95,23 @@ struct VaultEngine {
         return source
     }
 
-    func image(_ file: URL, locator: ExactResourceURL? = nil) throws -> Output {
+    func image(_ file: URL, locator: ExactResourceURL? = nil, original: Bool = false) throws -> Output {
         try Task.checkCancellation()
         let input = try Self.size(file)
-        guard let src = CGImageSourceCreateWithURL(file as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-              CGImageSourceGetCount(src) == 1, CGImageSourceGetStatus(src) == .statusComplete,
-              let properties = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else { throw MediaIssue.image }
-        let sourceType = CGImageSourceGetType(src) as String?
-        let formats: [String: VaultMedia.Format] = [UTType.png.identifier: .png, UTType.jpeg.identifier: .jpg, UTType.heic.identifier: .heic]
-        let alpha = properties[kCGImagePropertyHasAlpha] as? Bool == true
-        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
-                                       kCGImageSourceCreateThumbnailWithTransform: true,
-                                       kCGImageSourceThumbnailMaxPixelSize: alpha ? 1600 : 1920]
-        guard let frame = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary) else { throw MediaIssue.image }
-        if let old = formats[sourceType ?? ""], max(frame.width, frame.height) <= 192,
-           (properties[kCGImagePropertyPixelWidth] as? Int ?? Int.max) <= 192,
-           (properties[kCGImagePropertyPixelHeight] as? Int ?? Int.max) <= 192 {
-            let copy = path(old.rawValue)
-            try FileManager.default.copyItem(at: file, to: copy)
-            return try record(copy, format: old, input: input, locator: locator)
-        }
-        let transparent = alpha || [.first, .last, .premultipliedFirst, .premultipliedLast, .alphaOnly].contains(frame.alphaInfo)
-        let type: UTType = transparent ? .png : .heic
-        let format: VaultMedia.Format = transparent ? .png : .heic
-        let output = path(format.rawValue)
-        guard let writer = CGImageDestinationCreateWithURL(output as CFURL, type.identifier as CFString, 1, nil) else {
-            throw MediaIssue.image
-        }
-        CGImageDestinationAddImage(writer, frame, [kCGImageDestinationLossyCompressionQuality: 0.36] as CFDictionary)
-        guard CGImageDestinationFinalize(writer), let check = CGImageSourceCreateWithURL(output as CFURL, nil),
-              CGImageSourceCreateImageAtIndex(check, 0, nil) != nil else { throw MediaIssue.image }
-        if let old = formats[sourceType ?? ""], try Self.size(output) >= input {
-            let copy = path(old.rawValue)
-            try FileManager.default.copyItem(at: file, to: copy)
-            return try record(copy, format: old, input: input, locator: locator)
-        }
-        return try record(output, format: format, input: input, locator: locator)
+        let staging = path("img")
+        defer { try? FileManager.default.removeItem(at: staging) }
+        let timing = original ? nil : Diagnostics.shared.begin(in: operation)
+        phase(original ? .verifying : .compressing)
+        let reason = try {
+            defer { if !original { Diagnostics.shared.end(.mediaCompress, timing) } }
+            return try AlbumCodec.write(file, to: staging, original: original, vault: true)
+        }()
+        guard let type = AlbumCodec.format(staging) else { throw MediaIssue.image }
+        let copy = path(type.rawValue)
+        try FileManager.default.moveItem(at: staging, to: copy)
+        var result = try record(copy, format: type, input: input, locator: locator)
+        result.0.compression = reason
+        return result
     }
 
     private func record(_ file: URL, format: VaultMedia.Format, input: Int, locator: ExactResourceURL?,
@@ -193,6 +183,9 @@ struct VaultEngine {
               high: Bool, compress: Bool) async throws -> [Output] {
         let asset = try Self.video(url)
         let parts = try ClipInterval.timeline(ranges, duration: asset.duration.seconds, removing: remove)
+        let editTiming = Diagnostics.shared.begin(in: operation)
+        let kind: Diagnostics.Event = split ? .mediaSplit : parts.count > 1 ? .mediaMerge : .mediaTrim
+        defer { Diagnostics.shared.end(kind, editTiming) }
         var outputs: [Output] = []
         let groups = split ? parts.map { [$0] } : [parts]
         for group in groups {
@@ -243,8 +236,10 @@ struct VaultEngine {
     }
 
     private func export(_ asset: AVAsset, high: Bool, passthrough: Bool) async throws -> URL {
+        phase(passthrough ? .exporting : .compressing)
         let timing = Diagnostics.shared.begin(in: operation)
-        defer { Diagnostics.shared.end(.mediaCompress, timing) }
+        let kind: Diagnostics.Event = passthrough ? .mediaPassthrough : asset is AVComposition ? .mediaReencode : .mediaCompress
+        defer { Diagnostics.shared.end(kind, timing) }
         let duration = asset.duration.seconds
         guard duration.isFinite, duration > 0, Self.budget(duration) < Double(Int64.max) else { throw MediaIssue.edit }
         let quality = high ? AVAssetExportPresetHEVCHighestQuality : AVAssetExportPresetHEVC1920x1080
@@ -265,7 +260,7 @@ struct VaultEngine {
             }
             let monitor = Task {
                 while !Task.isCancelled {
-                    progress("Đang xuất video", Double(session.progress))
+                    progress(passthrough ? "Đang xuất video" : "Đang nén video", Double(session.progress))
                     try await Task.sleep(nanoseconds: 250_000_000)
                 }
             }

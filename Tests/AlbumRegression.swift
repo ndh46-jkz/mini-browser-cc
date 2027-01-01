@@ -11,6 +11,24 @@ import Foundation
             .init(id: UUID(), parent: b.id, bytes: 8), .init(id: UUID(), parent: a.id, bytes: 20)])
         try library.save(dir)
         library = try ImageLibrary.load(dir)
+        var flat = library
+        let child = library.pictures[0].mediaID
+        let seed = UUID()
+        func selection(_ value: ImageLibrary, recursive: Bool = true, uncompressed: Bool = false) -> [UUID] {
+            value.query(parent: a.id, recursive: recursive, uncompressed: uncompressed, sort: "Ngẫu nhiên", seed: seed).map(\.mediaID)
+        }
+        let order = selection(flat)
+        precondition(order.count == 2 && selection(flat, recursive: false) == [library.pictures[1].id])
+        precondition(flat.summaries()[a.id]?.bytes == 28 && flat.summaries()[a.id]?.covers.count == 2)
+        flat.folders[1].cover = child
+        flat.pictures[0] = .init(id: UUID(), parent: b.id, bytes: 5, logicalID: child, compressed: true)
+        flat.pictures[1].compressed = false
+        try flat.validate()
+        precondition(selection(flat) == order && selection(flat, uncompressed: true) == order.filter { $0 != child })
+        precondition(flat.summaries()[b.id]?.covers.first?.mediaID == child)
+        flat.pictures[0].parent = a.id
+        flat.normalizeCovers()
+        precondition(flat.folders[1].cover == nil && flat.summaries()[b.id] == nil)
         var invalid = library
         invalid.folders[0].parent = b.id
         do { try invalid.save(dir); fatalError("cycle") } catch ImageLibrary.Issue.invalid {}

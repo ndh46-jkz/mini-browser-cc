@@ -35,7 +35,7 @@ struct BasecoreView: View {
                             .foregroundColor(.secondary)
                         Text("Basecore (Chỉ đọc)")
                             .font(.headline)
-                        Text("Vào Cài đặt → Liên kết thư mục Basecore để trỏ thẳng vào vault-secure của Scriptable (không cần chép tay), hoặc chép bản backup vào Documents/Basecore.")
+                        Text("Không tìm thấy index.html trong thư mục đã liên kết hoặc Documents/Basecore.")
                             .font(.footnote)
                             .multilineTextAlignment(.center)
                             .foregroundColor(.secondary)

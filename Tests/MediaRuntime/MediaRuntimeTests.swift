@@ -108,6 +108,16 @@ final class MediaRuntimeTests: XCTestCase {
         let controller = harness.controller
         try await openReadyWorkspace(harness, path: "/page")
 
+        let initial = try XCTUnwrap(harness.current())
+        let second = try XCTUnwrap(harness.coordinator.watchToolSource(in: view))
+        XCTAssertTrue(initial.matches(harness.current()))
+        second()
+        second()
+        XCTAssertTrue(initial.matches(harness.current()))
+        let context = await MediaDiscovery.access(in: view, page: try XCTUnwrap(view.url), patterns: [])
+        let actual = try await view.evaluateJavaScript("navigator.userAgent") as? String
+        XCTAssertFalse(actual?.isEmpty ?? true)
+        XCTAssertEqual(context.request(URL(string: "https://fixture.invalid/")!)?.value(forHTTPHeaderField: "User-Agent"), actual)
         controller.scanMedia(detailed: true)
         try await waitFor("Get Video completion") { controller.mediaStatus != .searching }
         XCTAssertTrue(controller.detectedMediaURLs.contains { $0.contains("flower.mp4?") })
@@ -175,7 +185,8 @@ final class MediaRuntimeTests: XCTestCase {
                 }
             }
             XCTAssertEqual(input.mediaURL, currentURL)
-            XCTAssertFalse(input.allowsSavingPage)
+            XCTAssertTrue(input.allowsSavingPage)
+            XCTAssertEqual(input.sourcePage.rawValue, input.mediaURL)
             let state = harness.store.dataSummary()
             XCTAssertEqual(state.resources + state.assets + state.reservations, 0)
             if !query.isEmpty {
@@ -272,8 +283,16 @@ final class MediaRuntimeTests: XCTestCase {
         try await waitFor("worker container mounted") { player.window === harness.window }
         controller.mountWorker(in: player)
         XCTAssertFalse(player.subviews.isEmpty, "Loading phase must mount the worker")
+        let parked = UIView(frame: player.frame)
+        host.addSubview(parked)
+        controller.parking = parked
+        controller.disappeared()
+        XCTAssertTrue(player.subviews.isEmpty)
+        XCTAssertFalse(parked.subviews.isEmpty)
         try await waitForPhase(.previewReady, from: controller, stage: "worker capture and cleanup to preview", seconds: 45)
         XCTAssertNotNil(controller.preview)
+        XCTAssertTrue(parked.subviews.isEmpty)
+        controller.appear()
         XCTAssertTrue(player.subviews.isEmpty)
         let previousID = try XCTUnwrap(controller.run?.id)
         controller.mode = .control

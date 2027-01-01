@@ -95,7 +95,17 @@ final class WebController: ObservableObject {
     @Published private(set) var detectedMediaCount = 0
     @Published private(set) var detectedMediaURLs: [String] = []
     @Published private(set) var mediaStatus = GetVideoStatus.idle
+    struct MediaHint {
+        let kind: String
+        let duration: Double?
+        let playing: Bool
+        let embedded: Bool
+    }
+
+    func hint(for link: String) -> MediaHint? { evidence[ExactResourceURL(link)]?.hint }
+
     private struct Evidence {
+        let hint: MediaHint?
         let index: Int
         let score: Int
         let frame: WKFrameInfo?
@@ -107,7 +117,15 @@ final class WebController: ObservableObject {
         for (index, url) in urls.enumerated() {
             let key = ExactResourceURL(url)
             if let old = evidence[key], old.score >= scores[index] { continue }
-            evidence[key] = Evidence(index: index, score: scores[index], frame: frame)
+            var hint: MediaHint?
+            if let kinds = response["kinds"] as? [String], kinds.indices.contains(index),
+               let durations = response["durations"] as? [Double], durations.indices.contains(index),
+               let playing = response["playing"] as? [Int], playing.indices.contains(index) {
+                let seconds = durations[index]
+                hint = MediaHint(kind: kinds[index], duration: seconds.isFinite && seconds > 0 ? seconds : nil,
+                                 playing: playing[index] == 1, embedded: frame != nil)
+            }
+            evidence[key] = Evidence(hint: hint, index: index, score: scores[index], frame: frame)
         }
     }
 
@@ -127,6 +145,7 @@ final class WebController: ObservableObject {
     }
 
     private var mediaPatterns = [String]()
+    private var mediaEpoch: (UUID, UUID, ExactResourceURL)?
     private var mediaStarted: TimeInterval = 0
     private var mediaResults = GetVideoResults()
     private var mediaRequestFrame: WKFrameInfo?
@@ -305,8 +324,9 @@ final class WebController: ObservableObject {
             return
         }
         let now = ProcessInfo.processInfo.systemUptime
-        if detailed, !refresh, mediaRequestView === webView, mediaPatterns == blockedPatterns,
-           now - mediaStarted < 30, mediaStatus == .searching || !detectedMediaURLs.isEmpty { return }
+        if detailed, !refresh, let stamp = mediaEpoch, stamp.0 == selection.value, stamp.1 == navigation.value,
+           stamp.2 == url, mediaRequestView === webView, mediaPatterns == blockedPatterns,
+           now - mediaStarted < 30, [.searching, .found, .empty, .filtered, .partial, .partialTimeout].contains(mediaStatus) { return }
         let epoch = selection.value
         let page = navigation.value
         let timing = Diagnostics.shared.begin()
@@ -331,6 +351,7 @@ final class WebController: ObservableObject {
 
         endMediaDiscovery()
         let request = UUID()
+        mediaEpoch = (epoch, page, url)
         mediaStarted = now
         mediaPatterns = blockedPatterns
         mediaRequestID = request

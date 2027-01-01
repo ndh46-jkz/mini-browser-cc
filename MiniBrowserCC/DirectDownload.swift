@@ -1,10 +1,12 @@
 import Foundation
+import ImageIO
 
 enum MediaIssue: String, Error {
     case source = "Nguồn bị chặn hoặc không phải HTTPS hợp lệ. Hãy dò lại."
     case container = "Tệp không phải video MP4/MOV. Kiểm tra liên kết và đăng nhập."
     case verification = "Không xác minh được video hoặc âm thanh. Kiểm tra nguồn và DRM."
-    case busy = "Đang lấy khung hình. Thử nén lại sau."
+    case busy = "Bộ nén đang bận. Thử nén lại sau."
+    case imageOriginal = "Kho giữ nguyên bản JPEG, HEIC và PNG. Thử chọn tự nén cho ảnh khác."
     case network = "Kết nối bị gián đoạn. Kiểm tra mạng và thử lại."
     case unauthorized = "HTTP 401 · Cần đăng nhập lại."
     case forbidden = "HTTP 403 · Máy chủ từ chối truy cập."
@@ -41,12 +43,26 @@ private final class MediaTransfer: NSObject, URLSessionTaskDelegate, @unchecked 
     }
 }
 
+struct TransferSample {
+    let bytes: Int64
+    let total: Int64?
+    let speed: Double?
+    var eta: Double? {
+        guard let total, let speed, speed > 0 else { return nil }
+        return Double(max(0, total - bytes)) / speed
+    }
+}
+
 struct DirectDownload {
+    private let operation: Diagnostics.Timing?
+    private let sample: ((TransferSample) -> Void)?
     let progress: (String, Double) -> Void
     let access: MediaAccess
-    init(access: MediaAccess = MediaAccess(), progress: @escaping (String, Double) -> Void) {
+    init(access: MediaAccess = MediaAccess(), operation: Diagnostics.Timing? = nil, sample: ((TransferSample) -> Void)? = nil, progress: @escaping (String, Double) -> Void) {
         self.access = access
         self.progress = progress
+        self.operation = operation
+        self.sample = sample
     }
 
     @discardableResult
@@ -106,6 +122,8 @@ struct DirectDownload {
     }
 
     private func playlist(_ file: URL, base: URL) throws -> HLSPlaylist {
+        let timing = Diagnostics.shared.begin(in: operation)
+        defer { Diagnostics.shared.end(.mediaPlaylist, timing) }
         guard try VaultEngine.size(file) <= 8_388_608,
               let text = try? String(contentsOf: file, encoding: .utf8),
               let list = HLSPlaylist(text, base: base) else { throw MediaIssue.playlist }
@@ -123,6 +141,8 @@ struct DirectDownload {
         let output = try DataBackup.exclusiveFile(file)
         defer { try? output.close() }
         let mux: HLSTransmux? = list.fragmented ? nil : try HLSTransmux()
+        var received: Int64 = 0
+        let started = ProcessInfo.processInfo.systemUptime
         var remaining = limit
         for (i, segment) in list.parts.enumerated() {
             try Task.checkCancellation()
@@ -130,7 +150,15 @@ struct DirectDownload {
             let free = try? file.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
             let cap = min(remaining, Int64(free ?? Int.max) / 2)
             guard cap > 0 else { throw MediaIssue.incomplete }
-            _ = try await transfer(segment.url, to: part, session: session, limit: cap, range: segment.bytes, child: true)
+            let fetch = Diagnostics.shared.begin(in: operation)
+            do {
+                defer { Diagnostics.shared.end(.mediaSegment, fetch) }
+                _ = try await transfer(segment.url, to: part, session: session, limit: cap, range: segment.bytes, child: true)
+            }
+            let packing = Diagnostics.shared.begin(in: operation)
+            defer { Diagnostics.shared.end(.mediaPackaging, packing) }
+            received += Int64(try VaultEngine.size(part))
+            measure(received, nil, since: started)
             if let mux {
                 let data = try autoreleasepool { try mux.convert(part) }
                 remaining -= Int64(data.count)
@@ -150,6 +178,11 @@ struct DirectDownload {
         try output.synchronize()
     }
 
+    private func measure(_ bytes: Int64, _ total: Int64?, since start: TimeInterval) {
+        let seconds = ProcessInfo.processInfo.systemUptime - start
+        sample?(TransferSample(bytes: bytes, total: total, speed: bytes > 0 && seconds > 0.2 ? Double(bytes) / seconds : nil))
+    }
+
     private func transfer(_ url: URL, to file: URL, session: URLSession, limit: Int64,
                           range: Range<Int64>? = nil, child: Bool = false) async throws -> URL {
         guard var request = access.request(url) else { throw MediaIssue.source }
@@ -158,6 +191,7 @@ struct DirectDownload {
         }
         // Download completion APIs need not deliver progress delegate calls.
         // Cancel oversize transfers early and check the actual file again below.
+        let started = ProcessInfo.processInfo.systemUptime
         let monitor = Task {
             while !Task.isCancelled {
                 for task in await session.allTasks {
@@ -167,6 +201,7 @@ struct DirectDownload {
                     if max(total, count) > limit {
                         task.cancel()
                     } else if !child {
+                        measure(count, total > 0 ? total : nil, since: started)
                         progress("Đang tải · \(count / 1_000_000) MB", total > 0 ? Double(count) / Double(total) : 0)
                     }
                 }
@@ -186,7 +221,7 @@ struct DirectDownload {
         }
         guard let http = response as? HTTPURLResponse else { throw MediaIssue.http }
         if http.statusCode >= 300 {
-            Diagnostics.shared.quantity(.mediaHTTPStatus, UInt64(http.statusCode))
+            Diagnostics.shared.quantity(.mediaHTTPStatus, UInt64(http.statusCode), in: operation)
             switch http.statusCode {
             case 401: throw MediaIssue.unauthorized
             case 403: throw MediaIssue.forbidden
@@ -205,5 +240,58 @@ struct DirectDownload {
         }
         try FileManager.default.moveItem(at: temp, to: file)
         return final
+    }
+}
+
+extension DirectDownload {
+    // Read only a prefix for movies. A still continues on this same response
+    // into staging, with the same redirect and credential policy as fetch().
+    static func preview(_ raw: String, access: MediaAccess) async throws -> StagedAsset? {
+        guard let url = MediaDiscovery.httpURL(raw)?.url, let request = access.request(url) else { throw MediaIssue.source }
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        let session = URLSession(configuration: config, delegate: MediaTransfer(access), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let (bytes, response) = try await session.bytes(for: request)
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse, let final = response.url, access.request(final) != nil else { throw MediaIssue.http }
+        switch http.statusCode {
+        case 200: break
+        case 401: throw MediaIssue.unauthorized
+        case 403: throw MediaIssue.forbidden
+        case 410: throw MediaIssue.expired
+        default: throw MediaIssue.http
+        }
+        var stream = bytes.makeAsyncIterator()
+        var prefix = Data()
+        while prefix.count < 512, let byte = try await stream.next() { prefix.append(byte) }
+        guard !prefix.isEmpty else { throw MediaIssue.incomplete }
+        let head = String(decoding: prefix.prefix(128), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if MediaAccess.playlistHeader(prefix) { return nil }
+        let image = CGImageSourceCreateWithData(prefix as CFData, nil).flatMap { CGImageSourceGetType($0) as String? }
+        if image == nil && (head.hasPrefix("<!doctype html") || head.hasPrefix("<html")) { throw MediaIssue.container }
+        let movie = prefix.dropFirst(4).starts(with: "ftyp".utf8) && !["heic","heix","avif","mif1","hevc"].contains(String(decoding: prefix.dropFirst(8).prefix(4), as: UTF8.self))
+        if image == nil && (movie || response.mimeType?.hasPrefix("image/") != true) { return nil }
+        guard response.expectedContentLength <= 100_000_000 else { throw MediaIssue.image }
+        let item = StagedAsset(index: 1, locator: ExactResourceURL(raw))
+        let handle = try DataBackup.exclusiveFile(item.file)
+        defer { try? handle.close() }
+        var count = prefix.count
+        while let byte = try await stream.next() {
+            count += 1
+            guard count <= 100_000_000 else { throw MediaIssue.image }
+            prefix.append(byte)
+            if prefix.count >= 65536 {
+                try Task.checkCancellation()
+                try handle.write(contentsOf: prefix)
+                prefix.removeAll(keepingCapacity: true)
+            }
+        }
+        try handle.write(contentsOf: prefix)
+        guard response.expectedContentLength < 0 || count == response.expectedContentLength else { throw MediaIssue.incomplete }
+        try item.inspect(allowVideo: false)
+        return item
     }
 }

@@ -6,8 +6,8 @@ enum LabScope: String, CaseIterable {
 
 // Serial-queue confined. Updates replace only the affected run, never the whole history.
 final class LabHistory {
-    static let shared = LabHistory(root: FileManager.default.urls(for: .applicationSupportDirectory,
-        in: .userDomainMask)[0].appendingPathComponent("TRACE-ASTRA-200"))
+    static let shared = LabHistory(root: FileManager.default.urls(for: .documentDirectory,
+        in: .userDomainMask)[0].appendingPathComponent("Diagnostics"), limit: 70, singleFile: true)
     private let queue = DispatchQueue(label: "MiniCC.Lab.History", qos: .utility)
     private let root: URL
     private let limit: Int
@@ -26,12 +26,19 @@ final class LabHistory {
     private var stats = Stats()
     private var index = [UUID: Entry]()
     private var loaded = false
+    private var recoveredInterruption = false
     private var unreadable = 0
     private var info: URL { root.appendingPathComponent("stats.json") }
     private var legacy: URL { root.appendingPathComponent("runs.json") }
     private func file(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString + ".json") }
 
-    init(root: URL, limit: Int = 1200, budget: Int = 24 * 1024 * 1024) {
+    private let singleFile: Bool
+    private var archive = LabArchive()
+    private var deepURL: URL { root.appendingPathComponent("deep-ccclb.json") }
+    private var lastCheckpoint: (UUID, TimeInterval)?
+
+    init(root: URL, limit: Int = 1200, budget: Int = 24 * 1024 * 1024, singleFile: Bool = false) {
+        self.singleFile = singleFile
         self.root = root
         self.limit = limit
         self.budget = budget
@@ -40,6 +47,24 @@ final class LabHistory {
     private func prepare() throws {
         guard !loaded else { return }
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        if singleFile {
+            if fm.fileExists(atPath: deepURL.path) {
+                archive = try JSONDecoder().decode(LabArchive.self, from: Data(contentsOf: deepURL))
+                var changed = false
+                for i in archive.runs.indices where archive.runs[i].launch != LabRun.launchID {
+                    if !archive.runs[i].cleanup && archive.runs[i].interrupted != true {
+                        recoveredInterruption = true
+                        archive.runs[i].interrupted = true
+                        archive.runs[i].outcome = "interrupted"
+                        changed = true
+                    }
+                    if archive.runs[i].save == "saving" { archive.runs[i].save = "unknown"; changed = true }
+                }
+                if changed { try flushArchive() }
+            }
+            loaded = true
+            return
+        }
         if fm.fileExists(atPath: info.path) {
             stats = try JSONDecoder().decode(Stats.self, from: Data(contentsOf: info))
         }
@@ -76,7 +101,14 @@ final class LabHistory {
         try JSONDecoder().decode(LabRun.self, from: Data(contentsOf: file(id)))
     }
 
+    private func flushArchive() throws {
+        archive.checkpointsSkipped = stats.skipped
+        archive.writeFailures = stats.failures
+        try JSONEncoder().encode(archive).write(to: deepURL, options: .atomic)
+    }
+
     private func saveStats() throws {
+        guard !singleFile else { return }
         try JSONEncoder().encode(stats).write(to: info, options: .atomic)
     }
 
@@ -109,6 +141,22 @@ final class LabHistory {
             defer { if checkpoint { self.slots.signal() } }
             do {
                 try self.prepare()
+                if self.singleFile {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if checkpoint, let last = self.lastCheckpoint, last.0 == run.id, now - last.1 < 2 { return }
+                    if let i = self.archive.runs.firstIndex(where: { $0.id == run.id }) {
+                        self.archive.runs[i] = run
+                    } else {
+                        self.archive.runs.insert(run, at: 0)
+                        if self.archive.runs.count > self.limit {
+                            self.archive.runs.removeLast()
+                            self.archive.rotated += 1
+                        }
+                    }
+                    try self.flushArchive()
+                    self.lastCheckpoint = (run.id, now)
+                    return
+                }
                 let fresh = self.index[run.id] == nil
                 try self.put(run)
                 if fresh || !checkpoint { try self.rotate() }
@@ -124,6 +172,7 @@ final class LabHistory {
     // Call only on the writer queue, or from an isolated regression harness.
     func snapshot(scope: LabScope = .all, session: UUID? = nil, test: Int = 0, recent: Bool = false) throws -> LabArchive {
         try prepare()
+        if singleFile { return self.archive }
         try rotate()
         var archive = LabArchive()
         archive.rotated = stats.rotated
@@ -145,6 +194,15 @@ final class LabHistory {
         return archive
     }
 
+    func recoverInterrupted(_ completion: @escaping (Bool) -> Void) {
+        queue.async {
+            try? self.prepare()
+            let interrupted = self.recoveredInterruption
+            self.recoveredInterruption = false
+            DispatchQueue.main.async { completion(interrupted) }
+        }
+    }
+
     func recent(_ completion: @escaping (Result<LabArchive, Error>) -> Void) {
         queue.async {
             let result = Result { try self.snapshot(recent: true) }
@@ -162,7 +220,10 @@ final class LabHistory {
     func clear(_ completion: @escaping (Bool) -> Void) {
         queue.async {
             do {
-                if self.fm.fileExists(atPath: self.root.path) { try self.fm.removeItem(at: self.root) }
+                let target = self.singleFile ? self.deepURL : self.root
+                if self.fm.fileExists(atPath: target.path) { try self.fm.removeItem(at: target) }
+                self.archive = LabArchive()
+                self.lastCheckpoint = nil
                 self.loaded = false
                 self.index.removeAll()
                 self.stats = Stats()

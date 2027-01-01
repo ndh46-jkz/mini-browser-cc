@@ -1,0 +1,54 @@
+# MiniCC 2.5.0 · 2050000 · Bàn giao source cho GE
+
+Nhánh `codex/minicc-2.4.0-qa` giữ bundle `local.minibrowser.cc.astra2` và iOS 16. Baseline 2.4.0 / 2040000 ở `2f3a4e071f9dbbe0ef4a3ab9e38bc30da5fba417`. Mốc nhiệm vụ là bản chốt 01/01/2027 23:55 ICT, A và B1–B8. SHA candidate là commit chứa tài liệu này, ghi đầy đủ ở CURRENT_STATE. Chưa có bằng chứng build Apple cho candidate. Giữ 240 làm mốc quay lại.
+
+## Cách nối giao diện
+
+Tên file dưới đây nằm trong `MiniBrowserCC/`. Dùng lại các model khi thay view. Trạng thái chờ, giá trị chưa biết và kết quả một phần cần hiển thị riêng.
+
+| Màn | Dữ liệu và action | Ownership và lưu |
+|---|---|---|
+| GE-01 Kho | `BrowserStore.shelves()` lấy snapshot. `VaultQuery.evaluate(_:names:)` nhận tên thẻ theo UUID, text/scope, domain, tags AND, hasTags/hasNote, saved, kind, bytes, duration, compressed, order, seed. `Result.rows/representatives/total/filtered` phục vụ list và summary. Gọi trên snapshot ngoài main như `VaultView.applyFilter`. | Chọn theo ResourceID. Random dùng `VaultJobs.shared.librarySeed`, chỉ đổi khi Xáo lại. Bytes và duration cùng khớp trên một media. Summary đếm toàn bộ tài sản thuộc các Resource khớp. Savings chỉ cộng phần có bằng chứng, loại video cắt. Ngày cũ thiếu savedAt dùng mốc media gần nhất hoặc xếp cuối. |
+| GE-02 Media | `PersonalToolsSheetHost` sống cùng browser. Giữ `CaptureAttachment`, `WorkerParking`, `mediaRoutes` và đường mở sheet khi thay layout. `MediaDestination(store:row:capture:)` nhận nil cho trang hiện tại hoặc Shelf đã chọn. `WebController.mediaStatus/detectedMediaURLs/hint(for:)` là dữ liệu chung. `scanMedia(...refresh:true)` chỉ khi chủ động dò lại. | Snapshot gắn với view, tab, document, revision URL và danh sách chặn. Một quan sát có nhiều người dùng. JS mượn snapshot tối đa 30 giây và kiểm tra lại đúng phần tử/frame khi xác nhận. Dò không ghi Kho. Banner đọc `interruptions`, xem đúng tác vụ hoặc bỏ qua. |
+| GE-03 Chi tiết | `ShelfDetail`, `ShelfShortcutPresenter`, `LocalMediaDetail`, `CCCLBGridDetail`, `VaultImage`, `MediaThumb`, `ZoomPhoto`. Dùng `ensureTag`, `mergePreview`, `changeShelf` với annotate, move, merge, remove, erase, batch. | Gộp A vào B giữ B và hợp thẻ, ghi chú còn lại ở alternateNotes. Move giữ hai URL. MediaID, source, locator và bytes không đổi khi chuyển chủ. Hiện source gốc và locator riêng, chỉ cho copy nếu có. Xóa URL cần xác nhận, giữ tab. Preview và commit dùng cùng proposal, kiểm tra lại chủ và phiên bản. |
+| GE-04 CCCLB | `CCCLBController` có phase, candidates, confirming, stage, firstImage, progress, run, captureRun, captureReport, preview, hasTiles, saveState. Nối confirm, cancel, retry, edit(recompose:), savePreview(jobID:), discard. `LabRun.attempts` ghi nhận các lượt thực, thời gian lượt đang chạy có thể nil. | Chỉ thu nhỏ sau khi xác nhận. Worker đổi nơi gắn, preview và VaultIntent giữ nguyên. Lưu tường minh sau khi kiểm tra ID và epoch. Sửa ô thiếu xác minh lại nguồn. Ghép offline dùng tiles, không ghi đè số liệu capture gốc. Không tự lưu ảnh khi quay lại. |
+| GE-05 Tải media | `VaultImportView` và `IntakePanel` dùng `IntakePreview` cho Photos, Files, dán và URL. `StagedAsset` giữ tệp khi còn preview hoặc job. `VaultJobs.shared` cung cấp running, activeOwner, activity.phase/status/progress/transfer, result, pending, interrupted, cancel, retry, prepareExports, discard. | Chọn từ trang phải qua confirmDownload hoặc MIME trực tiếp. Link dán dùng phiên không cookie. Ảnh đã kiểm tra dùng lại cùng bytes. Bản nhận từ Photos có thể đã chuyển đổi. Kho giữ nguyên JPEG/HEIC/PNG, định dạng tĩnh khác cần chuyển đổi. Tỷ lệ chưa có mẫu thì hiện chờ. Kết quả chờ cần xác minh trước khi ghi lại. Chỉ báo thành công sau commit và ACK. |
+| GE-06 Viewer và editor | Dùng cùng AVPlayer trong `LocalMediaDetail` và fullscreen, `VaultTimelineEditor` giữ ranges, remove, split, keep, compress, high. Giữ thanh kéo, zoom giữ tay, ±1 giây và preview nối theo đồng hồ phát. `ClipInterval.timeline` tính phần giữ. | Số byte từng đoạn là ước lượng theo thời lượng. `VaultJobs.Input.edit` chọn passthrough hoặc re-encode, xác minh track và output trước thay. Giữ parent/source/locator. Không tính phần bỏ đi thành tiết kiệm nén. |
+| GE-07 Ảnh riêng | `AlbumStore.shared` có library, summary, seed, processed, total, busy, message, add/compress/move/change. `ImageLibrary.query` lấy scope hiện tại hoặc cả cây. `AlbumPager` dùng đúng tập đang xem. `AlbumImage` downsample và cache có giới hạn. | Chọn theo Picture.mediaID. id là tệp vật lý có thể thay khi nén. Chỉ retire bản trước sau khi lưu catalog mới. Bìa chọn theo mediaID còn đúng chủ hoặc tối đa bốn ảnh mới. Rã đưa nội dung lên cha. Share dùng bản sao. Giữ Application Support/MiniCC-Pictures độc lập với Kho và backup trình duyệt. |
+
+Ưu tiên tích hợp các control hiện có. Một số bộ lọc nâng cao của VaultQuery chưa đặt lên màn tạm. Luồng trang web từ Kho gọi openVaultSource, tái sử dụng tab đúng URL hoặc mở trang để người dùng phát/đăng nhập nếu cần. Trang redirect sang URL khác cần chọn lại. Không suy đoán credential. URL trực tiếp đã lưu có thể dùng không cần WebView. Lúc chưa có trang có thể chọn nguồn trong Kho. Khi có preview CCCLB, xem/lưu hoặc bỏ ảnh đó trước khi chuyển nguồn.
+
+## Kết quả theo vấn đề
+
+| Mã | Đã làm và giới hạn |
+|---|---|
+| OBS01 QZO | Tách HTTP, playlist, segment và packaging. HLSPlaylist nhận lại cùng init map không range, vẫn từ chối đổi init không hỗ trợ, discontinuity, mã hóa và live. Giữ TS H.264/AAC, fMP4, alternate audio, byte range và fallback hiện có. Chưa có playlist thật để xác định tag hay codec gây lỗi. |
+| OBS01b QMEN | HTTP 403 là từ chối truy cập. Sửa cách lấy UA của đúng WKWebView ở đường media sau 240, giữ quy tắc request từng hop. Không đổi UA trình duyệt. Chưa có bằng chứng UA gây 403. Không thử vượt quyền nguồn. |
+| OBS02/03/07 | Giảm chi phí dựng chuỗi trong hàng tab, định vị sau khi List cập nhật và thử lại nếu đích chưa xuất hiện. Chỉ chiếu lại metadata cho URL thay đổi có tab, giữ flush và ACK. Chưa có số đo khựng trước/sau trên iPhone. |
+| OBS04 | mediaJob bao tác vụ, tách download, compress, trim, merge, split, passthrough, reencode, commit. Đối chiếu operation và launch với deep. Không cộng các khoảng lồng nhau. Không sửa logchart. |
+| OBS05 | Nạp 10 s, mỗi frame 9 s, reload 10 s, recovery sớm 2,5/4/6 s. Failsafe strict 480 s, control 240 s. Giữ các engine và AVFoundation. segmentLimit32 là giới hạn ghi mẫu, chưa chứng minh là giới hạn tải. |
+| OBS06 | Chưa đủ bằng chứng phân loại hai lượt khởi chạy. Không kết luận crash hay OOM. |
+| OBS08/09 | Nối nguồn trực tiếp và URL đã lưu/chưa lưu, hỗ trợ tạo thẻ tại chỗ. Giữ provenance khi move/merge. |
+| OBS10 | HOLD không chặn. Chưa tái hiện login X. Popup X/Twitter đã dùng configuration do WebKit cấp và kế thừa UA. Không có TRACE để quy lỗi cho popup hay redirect. Ghi domain theo nhóm (1 URL, 2 WebKit, 3 WK, 4 Cocoa, 0 khác), dấu và độ lớn code, tách provisional/committed. Không đổi policy toàn app. Phân biệt WebKit handoff 204 với HTTP 204. |
+| OBS11 | Thay đường picker nhập bằng UIDocumentPickerViewController public.data asCopy. Tách presented, picked, cancelled, read failure. Scope + coordinated read, staging, kiểm tra nội dung. Documents/MiniCC-Import chỉ đọc khi chọn thủ công, không tự xóa/restore. Backup vẫn chuẩn bị và xác nhận trước đổi generation. Chưa chứng minh Open hoạt động trên LiveContainer. |
+| OBS12 | QuickPiP, urlPB giữ vị trí và toggle. Bỏ Basecore ở urlPB và Settings. Giữ lối Home riêng. Bỏ nút nhập JS. Loader đọc UTF-8 Documents/Extensions/xamvn/xamvn_bundle.js khi khởi động, vẫn yêu cầu manifest và trust. Nhóm lại Settings, ô URL cao 112 pt, chọn TXT để kiểm tra trước nhập. |
+
+Diagnostics ghi `Documents/Diagnostics/deep-ccclb.json` nguyên tử trên queue riêng, giữ 70 lượt mới, cập nhật cùng ID, đánh dấu lượt chưa cleanup khi relaunch. OFF vẫn ghi deep. Không đưa URL, token hoặc nội dung trang vào log. Không dùng màn xuất TRACE cũ để đánh giá sự tồn tại của file.
+
+## Bằng chứng và việc cần chạy
+
+- **PASS** 6 script `Tests/*.js` bằng Node, bao gồm snapshot mượn lặp, confirm sau thay nguồn, UI routing dạng source, partial, timeout và cancel. `Tests/HostedGateRegression.sh` PASS trên các tình huống giả lập cổng CI.
+- **PASS** fixture tổng hợp testsrc2 có âm thanh, server `Tests/MediaRuntime/serve.py`, ffmpeg và Chromium. `MediaCompatibility.cjs` chuyển TS sang MP4, kiểm duration và ghép offline 16 ô. `LabBrowser.cjs` MP4 cùng HLS 1.5.20 và 1.7.5 cả thường và progressive đạt 16/16 ở năm ca tốt. Các ca CORS, 403 và HTML trả 200 thất bại đúng dự kiến. `LabRecovery.cjs` giữ 10 ô, crop offline, sửa 11–16 và từ chối nguồn đổi duration.
+- **PASS** git diff --check và so lỗi cú pháp tree-sitter Swift với 240. Đây là kiểm tra tĩnh, không có type-check hay link Apple.
+- **NOT_RUN** Swift native, Simulator, Apple QA, IPA, đo hiệu năng 700–2.000+ tab. Linux thiếu Swift, Xcode và SDK iOS. Tuất pin đúng SHA/tree, kiểm tra build Release, bộ hồi quy Swift gồm Vault, Album, LabHistory, PersonalTools và hosted MediaRuntimeTests, XCResult, bundle, build và SHA-256 IPA. Nếu lỗi, sửa và chạy lại đúng SHA. Không dùng kết quả 240 để chứng nhận 250.
+- **DEVICE_PENDING** các mục dưới. Chưa phát hành. Không thay main, Latest, LAB hay dữ liệu owner.
+
+### Checklist iPhone 11 / LiveContainer
+
+1. Dùng bản sao thử nghiệm. Đọc catalog 240, kiểm số URL/thẻ/note/media và backup. Thử mất ACK, hết dung lượng, kill trước/sau commit và relaunch. Kiểm lại output chờ, chủ và bản gốc. Quay lại 240 trên bản sao để kiểm đọc.
+2. TXT local, iCloud, ảnh tốt/xấu lẫn nhau, video, backup hợp lệ/sai và Cancel. Tách không chọn được, Open không callback, đọc lỗi, decode lỗi và lỗi commit. Đối chứng cùng tệp qua inbox. Chỉ chép tệp đầu vào vào inbox, tuyệt đối không đè catalog/database.
+3. Chạm ngắn và giữ •••, kiểm số lượt dò, iframe, đổi URL A→B→A, chọn nguồn trong Kho, trực tiếp có/không đuôi, ảnh dán đổi nhanh, Photos nhiều mục. Thoát trước lưu không sinh Resource. Kiểm tag mới, merge/move khi đang tải và xóa từng phạm vi.
+4. Tách QZO và QMEN. Ghi build, giờ, engine, bước HTTP/playlist/segment/decode và kết quả, không thu cookie hay URL ký. Kiểm 12/16, partial, repair, crop, thu nhỏ khi fallback, preview chưa lưu, hủy, lưu, deep ở OFF và lượt 71.
+5. Chạy đồng thời duyệt, chuyển tab, PiP, tải/nén và CCCLB. So 240 cùng dữ liệu ở 700 và 2.000+ tab, cuộn sâu rồi định vị sau search/filter, đo main stall, RAM và nhiệt quanh commit. Thử Control Center, background ngắn/dài và kill. Chỉ cảnh báo khi có gián đoạn.
+6. Video 1,5× vào/ra fullscreen từ viewer và editor, kiểm âm thanh đơn, AirPlay, tua, ±1 s, nối 3 s, split, VBR, thay thế lỗi. Ảnh riêng kiểm 0–4+ bìa, chuyển/xóa, cây con, random qua lọc, dán liên tiếp, batch lỗi một phần, vuốt và zoom.
+7. urlPB đếm/copy/chặn/dò và nhớ toggle, QuickPiP, Settings, TXT dài cùng bàn phím, extension tin cậy sau restart. X login chỉ thử khi được phép, đối chiếu stage/domain/code với Safari và Cốc Cốc.

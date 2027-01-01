@@ -10,6 +10,8 @@ struct SettingsSheet: View {
     @State private var confirmClearVisited = false
     var onTriggerPiP: (() -> Void)? = nil
     @Environment(\.dismiss) var dismiss
+    @State private var pickingText = false
+    @State private var readingText = false
     @State private var importText = ""
     @State private var importPreview: ImportPreview?
     @State private var statusMsg = ""
@@ -21,20 +23,33 @@ struct SettingsSheet: View {
     @State private var aiStudioKey = ""
     @State private var aiStatusMsg = ""
 
-    @State private var extStatusMsg = ""
     @State private var installedExtInfo = BridgeManager.installedXamvnInfo() ?? "Chưa cài"
 
-    enum ActivePicker: Identifiable {
-        case extJS
-        case basecoreFolder
-        var id: Int { self == .extJS ? 1 : 2 }
-    }
-    @State private var activePicker: ActivePicker?
-    @State private var basecoreStatusMsg = ""
     @State private var showClearAllConfirm = false
     @State private var showClearWebDataConfirm = false
-    @State private var showUnlinkBasecoreConfirm = false
     @State private var showClearKeysConfirm = false
+
+    private func readList(_ url: URL) {
+        guard !readingText else { return }
+        readingText = true
+        Task {
+            defer { readingText = false }
+            do {
+                let value = try await Task.detached(priority: .utility) {
+                    let dest = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                    defer { try? FileManager.default.removeItem(at: dest) }
+                    try FileIntake.copy(url, to: dest)
+                    let data = try Data(contentsOf: dest, options: .mappedIfSafe)
+                    guard let text = String(data: data, encoding: .utf8), !text.contains("\0") else {
+                        throw CocoaError(.fileReadInapplicableStringEncoding)
+                    }
+                    return text
+                }.value
+                importText += (importText.isEmpty ? "" : "\n") + value
+                statusMsg = "Đã đọc TXT. Kiểm tra danh sách trước khi nhập."
+            } catch { statusMsg = "Không đọc được danh sách. Chọn tệp TXT UTF-8." }
+        }
+    }
 
     var body: some View {
         NavigationView {
@@ -45,132 +60,6 @@ struct SettingsSheet: View {
                         Diagnostics.shared.usage(.organizerOpen, surface: .settings)
                         showOrganizer = true
                     }
-                }
-
-                Section("Tìm kiếm") {
-                    Picker("Tìm kiếm chữ", selection: $store.searchEngine) {
-                        ForEach(SearchEngine.allCases) { engine in
-                            Text(engine.rawValue).tag(engine)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    Text("Mặc định Google. Tìm hình ảnh (Yandex Images / Bing Visual) nằm ở nút Camera cạnh thanh search trang chủ.")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                }
-
-                Section("Chẩn đoán hiệu năng") {
-                    #if MMS_DEVICE_DIAGNOSTIC
-                    NavigationLink {
-                        MMSDiagnosticPanel(selectedMode: store.diagnosticsMode)
-                    } label: {
-                        Text("Chạy MMS DEVICE DIAGNOSTIC")
-                    }
-                    #endif
-                    Picker("Chế độ", selection: Binding(get: { store.diagnosticsMode },
-                                                        set: { store.setDiagnosticsMode($0) })) {
-                        ForEach(DiagnosticsMode.allCases, id: \.self) { mode in
-                            Text(mode.rawValue).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    Text("OFF tắt ghi log. LIGHT ghi thống kê tổng hợp. TRACE ghi chi tiết. Lựa chọn được nhớ sau khi khởi động lại ứng dụng. Các tệp TXT chỉ lưu trong Documents/Diagnostics trên thiết bị.")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                }
-
-                Section("Chặn quảng cáo") {
-                    Picker("Chế độ", selection: $store.adBlockMode) {
-                        ForEach(AdBlockMode.allCases) { mode in
-                            Text(mode.rawValue).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
-                    Toggle("Hiện nút chặn tên miền khi nhấn giữ", isOn: $store.showBlockDomainMenu)
-
-                    NavigationLink {
-                        BlacklistSettingsView(store: store)
-                    } label: {
-                        HStack {
-                            Text("Danh sách chặn riêng")
-                            Spacer()
-                            Text("\(store.blockedAdDomains.count + store.blockedMediaPatterns.count)")
-                                .font(.subheadline)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                }
-
-                Section("Extension (XenForo)") {
-                    HStack {
-                        Text("Trạng thái")
-                        Spacer()
-                        Text(installedExtInfo)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    Button("Nhập xenforo.js") {
-                        activePicker = .extJS
-                    }
-                    if !extStatusMsg.isEmpty {
-                        Text(extStatusMsg).font(.caption).foregroundColor(.green)
-                    }
-                }
-
-                Section("Basecore / Scriptable (Chỉ đọc)") {
-                    HStack {
-                        Text("Thư mục liên kết")
-                        Spacer()
-                        Text(store.basecoreBookmarkName ?? "Chưa liên kết")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    Button("Liên kết thư mục Basecore (chỉ đọc)") {
-                        activePicker = .basecoreFolder
-                    }
-                    if store.basecoreBookmarkName != nil {
-                        Button("Hủy liên kết thư mục", role: .destructive) {
-                            showUnlinkBasecoreConfirm = true
-                        }
-                    }
-                    Toggle("Hiện nút nổi Media (cho v0.3)", isOn: $store.showMediaFloatingButton)
-                    if !basecoreStatusMsg.isEmpty {
-                        Text(basecoreStatusMsg).font(.caption).foregroundColor(.green)
-                    }
-                }
-
-                Section("AI cho Extension (lưu iOS Keychain)") {
-                    SecureField("OpenRouter API Key (sk-or-...)", text: $openRouterKey)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                    SecureField("Google AI Studio Key (AIza...)", text: $aiStudioKey)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                    Button("Lưu API key") {
-                        let bothEmpty = openRouterKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-                                        aiStudioKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        if bothEmpty {
-                            showClearKeysConfirm = true
-                        } else {
-                            let edits: [(AIProvider, String)] = [
-                                (.openrouter, openRouterKey), (.googleAIStudio, aiStudioKey)
-                            ]
-                            aiStatusMsg = edits.compactMap { provider, value in
-                                guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-                                let status = KeychainStore.shared.saveKey(value, for: provider)
-                                return status == errSecSuccess
-                                    ? "\(provider.displayName): đã lưu."
-                                    : "\(provider.displayName): lỗi lưu (\(status))."
-                            }.joined(separator: " ")
-                        }
-                    }
-                    if !aiStatusMsg.isEmpty {
-                        Text(aiStatusMsg).font(.caption).foregroundColor(.secondary)
-                    }
-                    Text("Ô để trống giữ nguyên key khi lưu key còn lại. API key chỉ giữ trong Keychain trên máy, không bao giờ truyền sang JS và không đưa lên GitHub.")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
                 }
 
                 Section("Hành vi tab & Video") {
@@ -207,9 +96,97 @@ struct SettingsSheet: View {
 
                 contentStatusSection
 
+                Section("Tìm kiếm") {
+                    Picker("Tìm kiếm chữ", selection: $store.searchEngine) {
+                        ForEach(SearchEngine.allCases) { engine in
+                            Text(engine.rawValue).tag(engine)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text("Mặc định Google. Tìm hình ảnh (Yandex Images / Bing Visual) nằm ở nút Camera cạnh thanh search trang chủ.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+
+                Section("Chặn quảng cáo") {
+                    Picker("Chế độ", selection: $store.adBlockMode) {
+                        ForEach(AdBlockMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Toggle("Hiện nút nổi urlPB", isOn: $store.showMediaFloatingButton)
+                    Toggle("Hiện nút chặn tên miền khi nhấn giữ", isOn: $store.showBlockDomainMenu)
+
+                    NavigationLink {
+                        BlacklistSettingsView(store: store)
+                    } label: {
+                        HStack {
+                            Text("Danh sách chặn riêng")
+                            Spacer()
+                            Text("\(store.blockedAdDomains.count + store.blockedMediaPatterns.count)")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+
+                Section("Extension (XenForo)") {
+                    HStack {
+                        Text("Trạng thái")
+                        Spacer()
+                        Text(installedExtInfo)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                Section("AI cho Extension (lưu iOS Keychain)") {
+                    SecureField("OpenRouter API Key (sk-or-...)", text: $openRouterKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                    SecureField("Google AI Studio Key (AIza...)", text: $aiStudioKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                    Button("Lưu API key") {
+                        let bothEmpty = openRouterKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                                        aiStudioKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        if bothEmpty {
+                            showClearKeysConfirm = true
+                        } else {
+                            let edits: [(AIProvider, String)] = [
+                                (.openrouter, openRouterKey), (.googleAIStudio, aiStudioKey)
+                            ]
+                            aiStatusMsg = edits.compactMap { provider, value in
+                                guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                                let status = KeychainStore.shared.saveKey(value, for: provider)
+                                return status == errSecSuccess
+                                    ? "\(provider.displayName): đã lưu."
+                                    : "\(provider.displayName): lỗi lưu (\(status))."
+                            }.joined(separator: " ")
+                        }
+                    }
+                    if !aiStatusMsg.isEmpty {
+                        Text(aiStatusMsg).font(.caption).foregroundColor(.secondary)
+                    }
+                    Text("Ô để trống giữ nguyên key khi lưu key còn lại. API key chỉ giữ trong Keychain trên máy, không bao giờ truyền sang JS và không đưa lên GitHub.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+
                 Section("Nhập / Xuất danh sách URL (.txt)") {
-                    TextField("Dán danh sách link vào đây…", text: $importText, axis: .vertical)
-                        .lineLimit(3...6)
+                    TextEditor(text: $importText)
+                        .frame(height: 112)
+                        .accessibilityLabel("Dán danh sách link")
+                    Button("Chọn tệp TXT") { pickingText = true }.disabled(readingText)
+                        .sheet(isPresented: $pickingText) {
+                            FileIntake { urls in
+                                pickingText = false
+                                if let url = urls.first { readList(url) }
+                            }
+                        }
+                    ImportInbox(select: readList).disabled(readingText)
                     Button("Kiểm tra & nhập danh sách URL") {
                         importPreview = ImportPreview(text: importText)
                     }
@@ -227,6 +204,26 @@ struct SettingsSheet: View {
                     if !statusMsg.isEmpty {
                         Text(statusMsg).font(.caption).foregroundColor(.green)
                     }
+                }
+
+                Section("Chẩn đoán hiệu năng") {
+                    #if MMS_DEVICE_DIAGNOSTIC
+                    NavigationLink {
+                        MMSDiagnosticPanel(selectedMode: store.diagnosticsMode)
+                    } label: {
+                        Text("Chạy MMS DEVICE DIAGNOSTIC")
+                    }
+                    #endif
+                    Picker("Chế độ", selection: Binding(get: { store.diagnosticsMode },
+                                                        set: { store.setDiagnosticsMode($0) })) {
+                        ForEach(DiagnosticsMode.allCases, id: \.self) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text("OFF tắt log thông thường. CCCLB luôn giữ tối đa 70 ca ẩn danh trong Diagnostics. LIGHT ghi thống kê tổng hợp. TRACE ghi chi tiết. Lựa chọn được nhớ sau khi khởi động lại ứng dụng. Các tệp TXT chỉ lưu trong Documents/Diagnostics trên thiết bị.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
                 }
 
                 Section {
@@ -275,34 +272,6 @@ struct SettingsSheet: View {
                 aiStudioKey = KeychainStore.shared.getKey(for: .googleAIStudio) ?? ""
                 installedExtInfo = BridgeManager.installedXamvnInfo() ?? "Chưa cài"
             }
-            .sheet(item: $activePicker) { picker in
-                DocumentPickerSheet(
-                    contentTypes: picker == .extJS ? [.javaScript, .sourceCode, .plainText] : [.folder]
-                ) { url in
-                    switch picker {
-                    case .extJS:
-                        Diagnostics.shared.usage(.extensionImport, surface: .settings)
-                        switch BridgeManager.importXamvnBundle(from: url) {
-                        case .success(let msg):
-                            extStatusMsg = msg
-                            installedExtInfo = BridgeManager.installedXamvnInfo() ?? "Đã cài"
-                        case .failure(let err):
-                            extStatusMsg = "Lỗi nhập file: \(err.localizedDescription)"
-                        }
-                    case .basecoreFolder:
-                        let accessing = url.startAccessingSecurityScopedResource()
-                        let hasIndex = FileManager.default.fileExists(atPath: url.appendingPathComponent("index.html").path)
-                        if accessing { url.stopAccessingSecurityScopedResource() }
-                        if store.saveBasecoreFolderBookmark(url: url) {
-                            basecoreStatusMsg = hasIndex
-                                ? "Đã liên kết chỉ đọc: \(url.lastPathComponent) (có index.html)."
-                                : "Đã liên kết: \(url.lastPathComponent) (chưa thấy index.html bên trong)."
-                        } else {
-                            basecoreStatusMsg = "Không lưu được quyền truy cập thư mục."
-                        }
-                    }
-                }
-            }
             .confirmationDialog("Xóa sạch cache & dữ liệu web?", isPresented: $showClearWebDataConfirm, titleVisibility: .visible) {
                 Button("Xóa toàn bộ dữ liệu web", role: .destructive) {
                     let types = WKWebsiteDataStore.allWebsiteDataTypes()
@@ -323,13 +292,6 @@ struct SettingsSheet: View {
                 Button("Hủy", role: .cancel) {}
             } message: {
                 Text("MiniCC giữ một bản dự phòng cục bộ trước khi xóa hết tab và danh sách Đã kiểm tra. Lần xóa tiếp theo sẽ thay bản này.")
-            }
-            .confirmationDialog("Hủy liên kết thư mục Basecore?", isPresented: $showUnlinkBasecoreConfirm, titleVisibility: .visible) {
-                Button("Hủy liên kết", role: .destructive) {
-                    store.clearBasecoreFolderBookmark()
-                    basecoreStatusMsg = "Đã hủy liên kết (sẽ quay về Documents/Basecore nếu có)."
-                }
-                Button("Giữ lại", role: .cancel) {}
             }
             .overlay(alignment: .bottom) {
                 UndoFeedback(store: store, state: store.contentFeedback, surface: .settings(feedbackID))
@@ -541,42 +503,6 @@ extension View {
             self.listSectionSpacing(6)
         } else {
             self
-        }
-    }
-}
-
-/// UIKit document picker wrapper (tránh lỗi SwiftUI bỏ qua .fileImporter thứ 2 trên cùng Form).
-private struct DocumentPickerSheet: UIViewControllerRepresentable {
-    var contentTypes: [UTType]
-    var onPick: (URL) -> Void
-    @Environment(\.dismiss) private var dismiss
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(self)
-    }
-
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: false)
-        picker.allowsMultipleSelection = false
-        picker.delegate = context.coordinator
-        return picker
-    }
-
-    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
-
-    final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let parent: DocumentPickerSheet
-        init(_ parent: DocumentPickerSheet) {
-            self.parent = parent
-        }
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            if let url = urls.first {
-                parent.onPick(url)
-            }
-            parent.dismiss()
-        }
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            parent.dismiss()
         }
     }
 }

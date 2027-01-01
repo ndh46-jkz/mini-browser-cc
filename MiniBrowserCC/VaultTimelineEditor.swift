@@ -46,6 +46,7 @@ enum VaultFormat {
 
 struct VaultTimelineEditor: View {
     let duration: Double
+    let sourceBytes: Int
     let player: AVPlayer?
     @Binding var ranges: [ClipInterval]
     @Binding var remove: Bool
@@ -590,6 +591,12 @@ struct VaultTimelineEditor: View {
                              ? "Tách thành \(keptParts.count) tệp riêng · \(VaultFormat.clock(keptDuration))"
                              : "Ghép \(keptParts.count) đoạn thành 1 video · \(VaultFormat.clock(keptDuration))")
                             .font(.subheadline.weight(.semibold))
+                        Text(String(format: "Ước tính ~%.2f MB", Double(sourceBytes) * keptDuration / duration / 1e6))
+                        if split {
+                            ForEach(keptParts) { part in
+                                Text(String(format: "~%.2f MB · %.1f s", Double(sourceBytes) * (part.end - part.start) / duration / 1e6, part.end - part.start))
+                            }
+                        }
                         Text(remove ? "Bỏ các khoảng đỏ, giữ phần còn lại." : "Chỉ giữ các đoạn đã chọn.")
                             .font(.caption)
                             .foregroundStyle(.secondary)

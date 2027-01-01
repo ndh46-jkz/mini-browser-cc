@@ -57,8 +57,9 @@ struct DataManagementView: View {
             Section("Sao lưu & khôi phục") {
                 Button("Tạo bản sao lưu") { createBackup() }.disabled(busy)
                 Button("Chọn bản sao lưu trong Tệp") { picker = .open }.disabled(busy)
+                ImportInbox(select: prepare).disabled(busy)
                 Text("Bản sao lưu gồm tab, dấu trang, Đã kiểm tra, Đã mở, cài đặt trình duyệt, ghi chú, thẻ, Resource và media Kho.")
-                Text("Extension, dữ liệu trang web, khóa đăng nhập, liên kết Basecore và chẩn đoán nằm ngoài bản sao lưu. URL và ghi chú có thể đọc được. Media và bản sao lưu không được mã hóa.")
+                Text("Extension, dữ liệu trang web, khóa đăng nhập, Ảnh riêng và chẩn đoán nằm ngoài bản sao lưu. URL và ghi chú có thể đọc được. Media và bản sao lưu không được mã hóa.")
             }.font(.body)
 
             if !localBackups.isEmpty {
@@ -109,14 +110,14 @@ struct DataManagementView: View {
         .sheet(item: $picker) { mode in
             switch mode {
             case .open:
-                BackupFilePicker(source: nil) { url in
+                FileIntake { urls in
                     picker = nil
-                    if let url { prepare(url) }
+                    if let url = urls.first { prepare(url) }
                 }
             case .export(let url):
-                BackupFilePicker(source: url) { destination in
+                FileIntake(export: url) { destination in
                     picker = nil
-                    result = destination == nil ? "Bản sao lưu vẫn nằm trên thiết bị." : "Đã xuất bản sao lưu."
+                    result = destination.isEmpty ? "Bản sao lưu vẫn nằm trên thiết bị." : "Đã xuất bản sao lưu."
                 }
             }
         }
@@ -191,40 +192,5 @@ struct DataManagementView: View {
             }
             result = "Đang kiểm tra bản sao lưu…"
         } catch { result = message(error) }
-    }
-}
-
-private struct BackupFilePicker: UIViewControllerRepresentable {
-    let source: URL?
-    let finished: (URL?) -> Void
-
-    func makeCoordinator() -> Coordinator { Coordinator(finished: finished) }
-
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let controller: UIDocumentPickerViewController
-        if let source {
-            controller = UIDocumentPickerViewController(forExporting: [source], asCopy: true)
-        } else {
-            controller = UIDocumentPickerViewController(forOpeningContentTypes: [.data], asCopy: false)
-        }
-        controller.delegate = context.coordinator
-        controller.allowsMultipleSelection = false
-        return controller
-    }
-
-    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
-
-    final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let finished: (URL?) -> Void
-
-        init(finished: @escaping (URL?) -> Void) { self.finished = finished }
-
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            finished(urls.first)
-        }
-
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            finished(nil)
-        }
     }
 }

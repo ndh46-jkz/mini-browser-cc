@@ -113,6 +113,8 @@ struct LocalMediaDetail: View {
     @State private var keep = false
     @State private var compress = false
     @State private var showEditor = false
+    @State private var moving = false
+    @State private var deleting = false
     @State private var showFullscreen = false
     @State private var showFullImage = false
     @State private var showProvenance = false
@@ -143,27 +145,6 @@ struct LocalMediaDetail: View {
                         .padding(.horizontal)
                 }
 
-                if showEditor, let duration = item.duration, player != nil {
-                    VaultTimelineEditor(
-                        duration: duration,
-                        player: player,
-                        ranges: $ranges,
-                        remove: $remove,
-                        split: $split,
-                        high: $high,
-                        compress: $compress,
-                        keep: $keep,
-                        running: jobs.running,
-                        onPreviewRange: previewRange,
-                        onPreviewSeam: previewSeam,
-                        onSeekLive: seekLive,
-                        onSeekExact: seekExact,
-                        onCommit: save
-                    )
-                    .padding(.horizontal)
-                    .padding(.top, 4)
-                }
-
                 provenanceCard
                     .padding(.horizontal)
             }
@@ -175,24 +156,9 @@ struct LocalMediaDetail: View {
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
                 Menu {
-                    if item.video, player != nil {
-                        Button {
-                            showFullscreen = true
-                        } label: {
-                            Label("Xem toàn màn hình", systemImage: "arrow.up.left.and.arrow.down.right")
-                        }
-                        Button {
-                            showEditor.toggle()
-                        } label: {
-                            Label(showEditor ? "Ẩn công cụ cắt/ghép" : "Mở cắt/ghép video", systemImage: "scissors")
-                        }
-                    } else if photo != nil {
-                        Button {
-                            showFullImage = true
-                        } label: {
-                            Label("Xem toàn màn hình", systemImage: "arrow.up.left.and.arrow.down.right")
-                        }
-                    }
+                    Button("Chuyển media sang trang khác") { moving = true }
+                    if let link = item.locator { Button("Sao chép URL media") { UIPasteboard.general.string = link.rawValue } }
+                    Button("Xóa media", role: .destructive) { deleting = true }
                     if let file {
                         ShareLink(item: file) {
                             Label("Chia sẻ / Xuất tệp", systemImage: "square.and.arrow.up")
@@ -218,18 +184,22 @@ struct LocalMediaDetail: View {
                 .accessibilityLabel("Tùy chọn media")
             }
         }
-        .fullScreenCover(isPresented: $showFullscreen) {
-            if let player {
-                FullScreenVideoSheet(player: player)
-                    .ignoresSafeArea()
-                    .overlay(alignment: .topTrailing) {
-                        Button("Đóng") { showFullscreen = false }.buttonStyle(.borderedProminent).padding()
-                    }
+        .sheet(isPresented: $moving) {
+            TargetResourcePickerSheet(title: "Chuyển media", targets: store.shelves().filter { $0.id != row.id }) { target in
+                moving = false
+                change(.move([item.id], target))
             }
         }
+        .confirmationDialog("Xóa vĩnh viễn media này? Giữ URL, ghi chú và thẻ.", isPresented: $deleting, titleVisibility: .visible) {
+            Button("Xóa media", role: .destructive) { change(.remove([item.id])) }
+        }
+        .fullScreenCover(isPresented: $showEditor) {
+            editor.interactiveDismissDisabled()
+        }
+        .fullScreenCover(isPresented: Binding(get: { showFullscreen && !showEditor }, set: { showFullscreen = $0 })) { fullscreen }
         .fullScreenCover(isPresented: $showFullImage) {
             if let photo {
-                FullScreenImageSheet(image: photo)
+                ZoomPhoto(image: photo)
             }
         }
         .task {
@@ -274,7 +244,7 @@ struct LocalMediaDetail: View {
             }
         }
         .onDisappear {
-            guard !showFullscreen && !showFullImage else { return }
+            guard !showEditor && !showFullscreen && !showFullImage else { return }
             seamTask?.cancel()
             seamTask = nil
             player?.pause()
@@ -301,7 +271,63 @@ struct LocalMediaDetail: View {
             }
         }
         .onChange(of: jobs.revision) { _ in
-            if !store.containsMedia(item) { dismiss() }
+            if !store.containsMedia(item) { showEditor = false; dismiss() }
+        }
+    }
+
+    private func change(_ action: BrowserStore.ShelfAction) {
+        store.changeShelf(row, action) { response in
+            switch response {
+            case .success: jobs.revision += 1; dismiss()
+            case .failure(let issue): error = issue.message
+            }
+        }
+    }
+
+    private func inlinePlayer(_ player: AVPlayer) -> some View {
+        FullScreenVideoSheet(player: player)
+            .background(Color.black)
+            .overlay(alignment: .topLeading) {
+                Button { showFullscreen = true } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right").padding(12)
+                }.foregroundStyle(.white).background(.black.opacity(0.55), in: Circle())
+                .accessibilityLabel("Toàn màn hình")
+            }
+    }
+
+    @ViewBuilder private var fullscreen: some View {
+        if let player {
+            FullScreenVideoSheet(player: player).ignoresSafeArea()
+                .overlay(alignment: .topTrailing) {
+                    Button("Đóng") { showFullscreen = false }.buttonStyle(.borderedProminent).padding()
+                }
+        }
+    }
+
+    @ViewBuilder private var editor: some View {
+        if let player, let duration = item.duration {
+            VStack {
+                HStack {
+                    Button("Đóng") { showEditor = false }
+                    Spacer()
+                    Button("Đặt lại") {
+                        ranges = [ClipInterval(start: 0, end: duration)]
+                        remove = false; split = false; high = false; compress = false; keep = false
+                        seekExact(0)
+                    }
+                }
+                inlinePlayer(player).frame(height: 175)
+                ScrollView {
+                    VaultTimelineEditor(duration: duration, sourceBytes: item.bytes, player: player,
+                        ranges: $ranges, remove: $remove, split: $split, high: $high,
+                        compress: $compress, keep: $keep, running: jobs.running,
+                        onPreviewRange: previewRange, onPreviewSeam: previewSeam,
+                        onSeekLive: seekLive, onSeekExact: seekExact, onCommit: save)
+                    VaultJobStatus(store: store)
+                }
+            }
+            .padding(.horizontal)
+            .fullScreenCover(isPresented: $showFullscreen) { fullscreen }
         }
     }
 
@@ -309,10 +335,8 @@ struct LocalMediaDetail: View {
     private var mediaStage: some View {
         if let player, let duration = item.duration {
             VStack(alignment: .leading, spacing: 6) {
-                VideoPlayer(player: player)
+                inlinePlayer(player)
                     .frame(height: 240)
-                    .background(Color.black)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
                     .padding(.horizontal)
 
                 HStack(spacing: 8) {
@@ -352,35 +376,7 @@ struct LocalMediaDetail: View {
 
     private var actionBar: some View {
         HStack(spacing: 10) {
-            if let player {
-                Button {
-                    seamTask?.cancel()
-                    if isPlaying {
-                        player.pause()
-                        isPlaying = false
-                    } else {
-                        player.currentItem?.forwardPlaybackEndTime = .invalid
-                        player.play()
-                        isPlaying = true
-                    }
-                } label: {
-                    Label(isPlaying ? "Dừng" : "Phát", systemImage: isPlaying ? "pause.fill" : "play.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                }
-                .buttonStyle(.borderedProminent)
-
-                Button {
-                    showFullscreen = true
-                } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(width: 44, height: 40)
-                }
-                .buttonStyle(.bordered)
-                .accessibilityLabel("Toàn màn hình")
-
+            if player != nil {
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) { showEditor.toggle() }
                 } label: {
@@ -444,6 +440,10 @@ struct LocalMediaDetail: View {
                     }
                     .font(.caption)
 
+                    if item.parent == nil, item.compression != nil, item.originalBytes > 0 {
+                        Text(String(format: "Tiết kiệm %.1f%%", Double(item.originalBytes - item.bytes) * 100 / Double(item.originalBytes)))
+                            .font(.caption)
+                    }
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Trang nguồn lúc lưu")
                             .font(.caption2.weight(.semibold))
@@ -495,6 +495,8 @@ struct LocalMediaDetail: View {
 
     private func seekExact(_ seconds: Double) {
         seamTask?.cancel()
+        player?.pause()
+        isPlaying = false
         player?.currentItem?.forwardPlaybackEndTime = .invalid
         player?.seek(to: CMTime(seconds: seconds, preferredTimescale: 60000), toleranceBefore: .zero, toleranceAfter: .zero)
     }
@@ -555,6 +557,7 @@ private struct FullScreenVideoSheet: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
         controller.player = player
+        controller.speeds = [0.5, 1, 1.25, 1.5, 2].map { AVPlaybackSpeed(rate: Float($0), localizedName: "\($0)×") }
         controller.allowsPictureInPicturePlayback = false
         return controller
     }
@@ -562,30 +565,6 @@ private struct FullScreenVideoSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
         if uiViewController.player !== player {
             uiViewController.player = player
-        }
-    }
-}
-
-private struct FullScreenImageSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    let image: UIImage
-
-    var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Color.black.ignoresSafeArea()
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFit()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.title)
-                    .foregroundStyle(.white)
-                    .padding(16)
-            }
-            .accessibilityLabel("Đóng")
         }
     }
 }

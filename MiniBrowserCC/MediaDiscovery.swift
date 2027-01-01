@@ -14,8 +14,12 @@ enum MediaDiscovery {
         let cookies: [HTTPCookie] = await withCheckedContinuation { continuation in
             store.getAllCookies { continuation.resume(returning: $0) }
         }
-        let agent = try? await view.evaluateJavaScript("navigator.userAgent", in: nil, in: world)
-        return MediaAccess(page: page, cookies: cookies, patterns: patterns, userAgent: agent as? String)
+        let agent: String? = await withCheckedContinuation { continuation in
+            view.evaluateJavaScript("navigator.userAgent", in: nil, in: world) { result in
+                continuation.resume(returning: (try? result.get()) as? String)
+            }
+        }
+        return MediaAccess(page: page, cookies: cookies, patterns: patterns, userAgent: agent)
     }
 
     static let world = WKContentWorld.world(name: "MiniCC.MediaDiscovery")
@@ -46,13 +50,13 @@ enum MediaDiscovery {
     @preconcurrency @MainActor
     static func read(in view: WKWebView, mode: String, directType: String? = nil, frame: WKFrameInfo? = nil,
                      token: String = "", selection: Int = -1, blockedPatterns: [String] = [],
-                     activeScan: Bool = false, previousURL: String = "",
+                     activeScan: Bool = false, previousURL: String = "", allowReuse: Bool = true,
                      completion: @escaping @MainActor @Sendable (Result<Any, Error>) -> Void) {
         guard let script = (mode == "quick" || mode == "stopQuick") ? quickScript : Self.script else { completion(.failure(URLError(.cannotDecodeContentData))); return }
         view.callAsyncJavaScript(script, arguments: ["mode": mode, "directType": directType ?? "",
                                                      "token": token, "selection": selection,
                                                      "blockedPatterns": blockedPatterns, "embedded": frame != nil,
-                                                     "activeScan": activeScan, "previousURL": previousURL],
+                                                     "activeScan": activeScan, "previousURL": previousURL, "allowReuse": allowReuse],
                                  in: frame, in: world, completionHandler: completion)
     }
 
@@ -223,7 +227,15 @@ struct HLSPlaylist {
                 continue
             } else if line.hasPrefix("#EXT-X-MAP:") {
                 let fields = Self.attributes(line)
-                guard parts.isEmpty, let uri = fields["URI"] else { return nil }
+                guard let uri = fields["URI"] else { return nil }
+                if !parts.isEmpty {
+                    // A repeated initialization section does not start a new stream.
+                    // Never concatenate a different init section or infer its byte range.
+                    guard fragmented, !pending, range == nil, fields["BYTERANGE"] == nil,
+                          let first = parts.first, first.bytes == nil, let repeated = resolve(uri),
+                          repeated.absoluteString.utf8.elementsEqual(first.url.absoluteString.utf8) else { return nil }
+                    continue
+                }
                 raw = uri
                 range = fields["BYTERANGE"]
                 fragmented = true
