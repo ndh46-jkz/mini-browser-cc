@@ -225,3 +225,53 @@ assert.match(timelineEditor, /footer\(\)\s*\}/);
 assert.doesNotMatch(timelineEditor, /\}\s*\.disabled\(running\)\s*\.onAppear/);
 assert.match(timelineEditor, /dung lượng thực tế có thể khác với nguồn VBR\./);
 console.log('GE-06 review fix checks (outcome/reject, interactive footer, resetToken, dismantle, VBR) passed');
+
+// GE-07 Ảnh riêng native UI & review fix checks (first-paste direct probe, intake origin isolation,
+// store.add refusal guard, selective busy disable, full picture/folder subtree snapshots,
+// density .id(limit) on AlbumImage only, no unused ScrollViewReader, bounded thumbnail cache).
+const albumView = read('AlbumView');
+const imageLibrary = read('ImageLibrary');
+const vaultViewGE07 = read('VaultView');
+// 1. Native header, intake priority & GE-05 IntakePanel default mode reuse.
+assert.match(albumView, /Button\(isSelecting \? "Xong" : "Chọn"\)/);
+assert.match(albumView, /Label\("Dán ảnh", systemImage: "doc\.on\.clipboard"\)/);
+assert.match(albumView, /Label\("Nhập ảnh", systemImage: "plus\.circle"\)/);
+assert.match(albumView, /\.photosPicker\(\s*isPresented: \$showPhotosPicker/);
+assert.match(albumView, /IntakePanel\(preview: intake, videos: false\)/);
+assert.doesNotMatch(albumView, /downloaderLayout:\s*true/);
+// 2. First paste direct URL probe (no conditional .onChange miss / no double probe), intake origin isolation.
+assert.doesNotMatch(albumView, /\.onChange\(of: raw\)/);
+assert.match(albumView, /private var linkTextBinding: Binding<String>/);
+assert.match(albumView, /raw = trimmed\s*showLinkInput = true\s*intakeOrigin = \.link\s*intake\.probe\(trimmed, videos: false, access: MediaAccess\(\)\)/);
+assert.match(albumView, /private func resetLinkState\(clearIfLink: Bool\)/);
+assert.match(albumView, /if clearIfLink && intakeOrigin == \.link/);
+assert.match(albumView, /private func prepareLocalBatch\(/);
+// 3. store.add refusal guard & selective busy disable (not whole view disabled).
+assert.match(albumView, /store\.add\(batch, skipped: failed\.count, to: parent, original: original\)\s*if store\.busy \{/);
+assert.doesNotMatch(albumView, /\.disabled\(store\.busy\)\s*\.navigationTitle/);
+// 4. Folder 2-col / picture default 3-col, @AppStorage density 2/3/4, .id(limit) ONLY on AlbumImage, no ScrollViewReader.
+assert.match(albumView, /@AppStorage\("album\.columns"\) private var columns = 3/);
+assert.match(albumView, /min\(4, max\(2, columns\)\)/);
+assert.match(albumView, /AlbumImage\(file: file, limit: limit\)\s*\.id\(limit\)/);
+assert.doesNotMatch(albumView, /ScrollViewReader/);
+assert.match(imageLibrary, /cache\.totalCostLimit = 16 \* 1024 \* 1024/);
+assert.match(imageLibrary, /cache\.countLimit = 192/);
+// 5. Stable random (session seed, no re-sort in body) for both Ảnh riêng and Kho.
+assert.match(albumView, /library\.query\(\s*parent: parent,\s*recursive: recursive,\s*uncompressed: uncompressed,\s*sort: sort,\s*seed: store\.seed/);
+assert.match(albumView, /Label\("Xáo lại", systemImage: "shuffle"\)/);
+assert.match(vaultViewGE07, /jobs\.librarySeed = UUID\(\)/);
+// 6. Full picture & folder subtree snapshots pinned inside store.change; selection cleared only on success.
+assert.match(albumView, /private struct AlbumDeleteRequest: Identifiable \{\s*let id = UUID\(\)\s*let pictures: \[ImageLibrary\.Picture\]/);
+assert.match(albumView, /guard liveByID\[expected\.mediaID\] == expected else/);
+assert.match(albumView, /if ok \{\s*selection\.subtract\(expectedIDs\)/);
+assert.match(albumView, /private struct AlbumFolderSubtreeSnapshot: Equatable/);
+assert.match(albumView, /guard live == request\.snapshot else/);
+assert.match(albumView, /return succeeded && store\.message\.isEmpty/);
+assert.match(albumView, /guard library\.folders\.contains\(target\)/);
+assert.match(albumView, /owner == parent \? "Đặt bìa thư mục" : "Đặt bìa thư mục sở hữu"/);
+// 7. Fullscreen viewer captures exact snapshot order, no nested Button in tiles, no blur, off-main copy.
+assert.match(albumView, /AlbumViewerState\(pictures: pictures, startID: picture\.mediaID\)/);
+assert.match(albumView, /AlbumPager\(pictures: state\.pictures, current: state\.startID, root: store\.root\)/);
+assert.doesNotMatch(albumView, /regularMaterial|ultraThinMaterial|UIImage\(contentsOfFile: store\.file\(pic\.id\)\.path\)/);
+assert.match(imageLibrary, /\(!uncompressed \|\| \$0\.compressed == false\)/);
+console.log('GE-07 Ảnh riêng native UI, paste/busy, exact snapshot, density and cache checks passed');
