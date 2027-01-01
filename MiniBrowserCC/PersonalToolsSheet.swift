@@ -140,7 +140,7 @@ private struct InterruptionBannerView: View {
     }
 
     private var detail: String {
-        tool == .capture ? "Ứng dụng đã chuyển vào nền khi đang lấy khung." : fallbackMessage
+        fallbackMessage
     }
 
     var body: some View {

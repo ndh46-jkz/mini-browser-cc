@@ -213,19 +213,23 @@ struct VaultView: View {
         .onChange(of: jobs.revision) { _ in reload() }
         .onDisappear { queryTask?.cancel() }
         .onAppear { if loading { refresh() } else { reload() } }
-        .alert("Xóa toàn bộ trang khỏi Kho?", isPresented: Binding(
-            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
-        ), presenting: deleting) { row in
-            Button("Vào Kho xem lại") { reviewing = row }
-            Button("Xóa toàn bộ", role: .destructive) {
-                store.changeShelf(row, .erase) { result in
-                    if case .failure(let failure) = result { error = failure }
-                    reload()
+        .fullScreenCover(item: $deleting) { row in
+            ResourceEraseConfirmSheet(
+                row: row,
+                isLocked: jobs.activeOwner == row.id,
+                alreadyInDetail: false,
+                onReview: {
+                    deleting = nil
+                    reviewing = row
+                },
+                onConfirm: {
+                    deleting = nil
+                    store.changeShelf(row, .erase) { result in
+                        if case .failure(let failure) = result { error = failure }
+                        reload()
+                    }
                 }
-            }
-            Button("Hủy", role: .cancel) {}
-        } message: { row in
-            Text(verbatim: "\(row.url.rawValue)\nXóa cả ghi chú, liên kết thẻ và \(row.ids.count) media. Giữ tab. Không thể hoàn tác.")
+            )
         }
         .confirmationDialog(
             "Xóa vĩnh viễn \(batchDeletion.count) URL cùng toàn bộ media, thẻ và ghi chú? Giữ tab. Không thể hoàn tác.",
@@ -761,6 +765,563 @@ struct VaultView: View {
     }
 }
 
+private enum VaultDetailFormat {
+    static func bytes(_ value: Int) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(max(0, value)), countStyle: .file)
+    }
+
+    static func totalBytes(for row: BrowserStore.Shelf) -> Int {
+        row.media.reduce(0) { $0 + $1.bytes } + row.grids.reduce(0) { $0 + $1.capture.bytes }
+    }
+}
+
+private struct ShelfDetailActionTile: View {
+    let title: String
+    let subtitle: String
+    let systemImage: String
+    let tint: Color
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 6) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(.white)
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundColor(Color.white.opacity(0.82))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, minHeight: 82, alignment: .leading)
+            .padding(12)
+            .background(tint, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct ShelfDetailMediaTile: View {
+    let store: BrowserStore
+    let item: VaultMedia
+    let cellWidth: CGFloat
+    let missing: Bool
+    let isSelecting: Bool
+    let isSelected: Bool
+
+    private var thumbHeight: CGFloat {
+        (cellWidth * 10 / 16).rounded(.down)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ZStack(alignment: .topTrailing) {
+                MediaThumb(
+                    store: store,
+                    item: item,
+                    size: CGSize(width: cellWidth, height: thumbHeight),
+                    fit: true,
+                    cornerRadius: 0,
+                    showPlayOverlay: true,
+                    maxPixelSize: 384
+                )
+                .frame(width: cellWidth, height: thumbHeight)
+                .background(Color(UIColor.tertiarySystemFill))
+
+                if isSelecting {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.white)
+                        .background(Color.black.opacity(0.35), in: Circle())
+                        .padding(6)
+                        .accessibilityLabel(isSelected ? "Đã chọn media" : "Chưa chọn media")
+                } else if missing {
+                    Text("Thiếu tệp")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.red.opacity(0.9), in: Capsule())
+                        .padding(6)
+                }
+            }
+
+            HStack(spacing: 4) {
+                Text(metaLabel)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(VaultDetailFormat.bytes(item.bytes))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 7)
+        }
+        .background(Color(UIColor.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(isSelected ? Color.accentColor : Color(UIColor.separator).opacity(0.22), lineWidth: isSelected ? 2 : 0.5)
+        )
+    }
+
+    private var metaLabel: String {
+        if let duration = item.duration {
+            return "Video · \(VaultFormat.clock(duration))"
+        }
+        return "Ảnh"
+    }
+}
+
+private struct ShelfDetailGridTile: View {
+    let store: BrowserStore
+    let grid: VaultAsset
+    let cellWidth: CGFloat
+    let missing: Bool
+    let isSelecting: Bool
+    let isSelected: Bool
+
+    private var thumbHeight: CGFloat {
+        (cellWidth * 10 / 16).rounded(.down)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ZStack(alignment: .topTrailing) {
+                VaultImage(store: store, asset: grid, maxDimension: 384, cacheThumbnail: true)
+                    .frame(width: cellWidth, height: thumbHeight)
+                    .background(Color(UIColor.tertiarySystemFill))
+                    .clipped()
+
+                if isSelecting {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.white)
+                        .background(Color.black.opacity(0.35), in: Circle())
+                        .padding(6)
+                        .accessibilityLabel(isSelected ? "Đã chọn media" : "Chưa chọn media")
+                } else if missing {
+                    Text("Thiếu tệp")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.red.opacity(0.9), in: Capsule())
+                        .padding(6)
+                }
+            }
+
+            HStack(spacing: 4) {
+                Text("Lưới · \(grid.capture.validFrames)/\(grid.capture.preset)")
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(VaultDetailFormat.bytes(grid.capture.bytes))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 7)
+        }
+        .background(Color(UIColor.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(isSelected ? Color.accentColor : Color(UIColor.separator).opacity(0.22), lineWidth: isSelected ? 2 : 0.5)
+        )
+    }
+}
+
+private struct ShelfDetailURLLinkRow: View {
+    let label: String
+    let urlString: String
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            HStack(alignment: .top, spacing: 8) {
+                Text(verbatim: urlString)
+                    .font(.caption2)
+                    .foregroundStyle(.blue)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button(copied ? "Đã chép" : "Sao chép") {
+                    UIPasteboard.general.string = urlString
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+                }
+                .font(.caption2.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+        }
+    }
+}
+
+private struct ShelfDetailMediaSourceRow: View {
+    let store: BrowserStore
+    let item: VaultMedia
+    @State private var expanded = false
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 8) {
+                if let locator = item.locator {
+                    ShelfDetailURLLinkRow(label: "URL stream / media", urlString: locator.rawValue)
+                }
+                ShelfDetailURLLinkRow(label: "URL web nguồn", urlString: item.source.rawValue)
+            }
+            .padding(.top, 6)
+        } label: {
+            HStack(spacing: 10) {
+                MediaThumb(
+                    store: store,
+                    item: item,
+                    size: CGSize(width: 68, height: 44),
+                    fit: true,
+                    cornerRadius: 7,
+                    showPlayOverlay: false,
+                    maxPixelSize: 192
+                )
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.video ? "Video" : "Ảnh")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                    HStack(spacing: 4) {
+                        if let duration = item.duration {
+                            Text(VaultFormat.clock(duration))
+                            Text("·")
+                        }
+                        Text(VaultDetailFormat.bytes(item.bytes))
+                    }
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    Text(item.format.rawValue.uppercased())
+                        .font(.caption2)
+                        .foregroundStyle(.blue)
+                }
+            }
+        }
+        .padding(10)
+        .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+}
+
+private struct ShelfDetailGridSourceRow: View {
+    let store: BrowserStore
+    let grid: VaultAsset
+    @State private var expanded = false
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 8) {
+                if let locator = grid.capture.locator {
+                    ShelfDetailURLLinkRow(label: "Nguồn lấy khung", urlString: locator.rawValue)
+                }
+                ShelfDetailURLLinkRow(label: "URL web nguồn", urlString: grid.capture.source.rawValue)
+            }
+            .padding(.top, 6)
+        } label: {
+            HStack(spacing: 10) {
+                VaultImage(store: store, asset: grid, maxDimension: 192, cacheThumbnail: true)
+                    .frame(width: 68, height: 44)
+                    .background(Color(UIColor.tertiarySystemFill))
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Ảnh CCCLB")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                    Text("\(grid.capture.validFrames)/\(grid.capture.preset) khung · \(VaultDetailFormat.bytes(grid.capture.bytes))")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Text("Nguồn lấy khung")
+                        .font(.caption2)
+                        .foregroundStyle(.blue)
+                }
+            }
+        }
+        .padding(10)
+        .background(Color(UIColor.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+}
+
+private struct MergeProposal: Identifiable {
+    let source: BrowserStore.Shelf
+    let target: BrowserStore.Shelf
+    let plan: BrowserStore.MergePreview
+    var id: ResourceID { target.id }
+}
+
+private struct MergePreviewSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let source: BrowserStore.Shelf
+    let proposal: MergeProposal
+    let tagCatalog: [TabTag]
+    let onConfirm: () -> Void
+
+    private var tagMap: [UUID: String] {
+        Dictionary(uniqueKeysWithValues: tagCatalog.map { ($0.id, $0.name) })
+    }
+
+    private func tagNames(for metadata: ResourceMetadata) -> [String] {
+        (metadata.tagIDs ?? []).compactMap { tagMap[$0] }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    resourceCard(
+                        badge: "Trang chuyển đi",
+                        badgeColor: .secondary,
+                        row: source
+                    )
+
+                    HStack {
+                        Spacer()
+                        Image(systemName: "arrow.down")
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(.blue)
+                        Spacer()
+                    }
+
+                    resourceCard(
+                        badge: "URL được giữ lại",
+                        badgeColor: .blue,
+                        row: proposal.target
+                    )
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Sau khi gộp")
+                            .font(.subheadline.weight(.semibold))
+
+                        Divider()
+
+                        let mergedTags = tagNames(for: proposal.plan.metadata)
+                        HStack {
+                            statBlock(label: "Media", value: "\(proposal.plan.count)")
+                            Spacer()
+                            statBlock(label: "Dung lượng", value: VaultDetailFormat.bytes(proposal.plan.bytes))
+                            Spacer()
+                            statBlock(label: "Thẻ", value: "\(mergedTags.count)")
+                        }
+
+                        if !mergedTags.isEmpty {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 6)], alignment: .leading, spacing: 6) {
+                                ForEach(mergedTags, id: \.self) { name in
+                                    Text(name)
+                                        .font(.caption2.weight(.medium))
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 5)
+                                        .background(Color(UIColor.tertiarySystemFill), in: Capsule())
+                                }
+                            }
+                        }
+
+                        Divider()
+
+                        if let primaryNote = proposal.plan.metadata.note, !primaryNote.isEmpty {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Ghi chú chính")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Text(verbatim: primaryNote)
+                                    .font(.subheadline)
+                            }
+                        }
+
+                        if !proposal.plan.metadata.alternateNotes.isEmpty {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Ghi chú bổ sung (\(proposal.plan.metadata.alternateNotes.count))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                ForEach(Array(proposal.plan.metadata.alternateNotes.enumerated()), id: \.offset) { entry in
+                                    Text(verbatim: entry.element)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                    .padding(14)
+                    .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                    Button(role: .destructive) {
+                        onConfirm()
+                    } label: {
+                        Text("Xác nhận gộp")
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+
+                    Text("Mục cũ không còn đứng riêng trong Kho. Media, xuất xứ từng media và ghi chú được giữ lại. Không thể hoàn tác.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(16)
+            }
+            .background(Color(UIColor.systemGroupedBackground))
+            .navigationTitle("Gộp trang")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Hủy") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func resourceCard(badge: String, badgeColor: Color, row: BrowserStore.Shelf) -> some View {
+        let info = VaultFormat.hostAndTail(for: row.url.rawValue)
+        let tags = tagNames(for: row.metadata)
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(badge)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(badgeColor)
+            Text(info.tail != info.host ? "\(info.host)/\(info.tail)" : info.host)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(2)
+            Text(verbatim: row.url.rawValue)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            Text("\(row.ids.count) media · \(VaultDetailFormat.bytes(VaultDetailFormat.totalBytes(for: row)))")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            if !tags.isEmpty {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 6)], alignment: .leading, spacing: 6) {
+                    ForEach(tags, id: \.self) { name in
+                        Text(name)
+                            .font(.caption2)
+                            .lineLimit(1)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color(UIColor.tertiarySystemFill), in: Capsule())
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private func statBlock(label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.title3.weight(.bold).monospacedDigit())
+        }
+    }
+}
+
+struct ResourceEraseConfirmSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let row: BrowserStore.Shelf
+    let isLocked: Bool
+    let alreadyInDetail: Bool
+    let onReview: () -> Void
+    let onConfirm: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 18) {
+                Spacer(minLength: 12)
+
+                Image(systemName: "trash.circle.fill")
+                    .font(.system(size: 56))
+                    .foregroundStyle(.red)
+
+                VStack(spacing: 8) {
+                    Text("Xóa toàn bộ trang khỏi Kho?")
+                        .font(.title3.weight(.bold))
+                        .multilineTextAlignment(.center)
+                    Text("Hành động này xóa vĩnh viễn URL, liên kết thẻ, ghi chú và toàn bộ \(row.ids.count) media (bao gồm bản ghi thiếu tệp). Tab trình duyệt và danh sách thẻ chung vẫn được giữ nguyên. Không thể hoàn tác.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("URL đích")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text(verbatim: row.url.rawValue)
+                        .font(.caption)
+                        .foregroundStyle(.blue)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Divider()
+                    Text("\(row.ids.count) media · \(VaultDetailFormat.bytes(VaultDetailFormat.totalBytes(for: row)))")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.primary)
+                }
+                .padding(14)
+                .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                if isLocked {
+                    Label("Trang này đang có tác vụ Kho khóa. Chờ tác vụ hoàn tất trước khi xóa.", systemImage: "lock.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .multilineTextAlignment(.center)
+                }
+
+                Spacer(minLength: 12)
+
+                VStack(spacing: 10) {
+                    Button {
+                        if alreadyInDetail {
+                            dismiss()
+                        } else {
+                            onReview()
+                        }
+                    } label: {
+                        Text("Vào Kho xem lại")
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button(role: .destructive) {
+                        onConfirm()
+                    } label: {
+                        Text("Xóa toàn bộ")
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .disabled(isLocked)
+
+                    Button("Hủy", role: .cancel) {
+                        dismiss()
+                    }
+                    .font(.body)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                }
+            }
+            .padding(20)
+            .background(Color(UIColor.systemGroupedBackground))
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+}
+
 private struct ShelfDetail: View {
     @Environment(\.dismiss) private var dismiss
     let store: BrowserStore
@@ -772,9 +1333,6 @@ private struct ShelfDetail: View {
 
     @ObservedObject private var jobs = VaultJobs.shared
     @State private var address = ""
-    @State private var note = ""
-    @State private var tagName = ""
-    @State private var tags = Set<UUID>()
     @State private var selected = Set<UUID>()
     @State private var isSelecting = false
     @State private var mediaFilter = "Tất cả"
@@ -784,22 +1342,28 @@ private struct ShelfDetail: View {
     @State private var busy = false
     @State private var problem: VaultError?
     @State private var targets = [BrowserStore.Shelf]()
-    @State private var showFullURL = false
+    @State private var showSourceInfo = false
+    @State private var showManagePage = false
+    @State private var showMetadataEditor = false
     @State private var inspecting: VaultMedia?
     @State private var inspectingGrid: VaultAsset?
     @Environment(\.mediaRoutes) private var routes
     @State private var showImportSheet = false
     @State private var showCapture = false
     @State private var pickerMode: TargetPickerMode?
+    @State private var mergePlan: MergeProposal?
+    @State private var erasingRow: BrowserStore.Shelf?
 
     private enum TargetPickerMode: Identifiable {
         case move, merge
         var id: Int { self == .move ? 1 : 2 }
     }
 
-    var body: some View {
-        let info = VaultFormat.hostAndTail(for: row.url.rawValue)
-        let filteredMedia = row.media.reversed().filter {
+    private let downloaderTint = Color(red: 70 / 255, green: 86 / 255, blue: 160 / 255)
+    private let ccclbTint = Color(red: 148 / 255, green: 119 / 255, blue: 82 / 255)
+
+    private var filteredMedia: [VaultMedia] {
+        row.media.reversed().filter {
             switch mediaFilter {
             case "Video": return $0.video
             case "Ảnh": return !$0.video
@@ -807,308 +1371,100 @@ private struct ShelfDetail: View {
             default: return true
             }
         }
-        let filteredGrids = row.grids.reversed().filter { _ in
+    }
+
+    private var filteredGrids: [VaultAsset] {
+        row.grids.reversed().filter { _ in
             mediaFilter == "Tất cả" || mediaFilter == "Lưới"
         }
+    }
 
-        List {
-            VaultJobStatus(store: store)
+    private var attachedTags: [TabTag] {
+        let ids = Set(row.metadata.tagIDs ?? [])
+        return store.tagCatalog.filter { ids.contains($0.id) }
+    }
 
-            if let problem {
-                Section {
-                    Label(problem.message, systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.red)
-                }
-            }
+    var body: some View {
+        let info = VaultFormat.hostAndTail(for: row.url.rawValue)
 
-            if routes != nil {
-                Button("CCCLB") { showCapture = true }
-            }
-            // Header / Source Card
-            Section {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(info.host)
-                        .font(.headline)
-                        .foregroundStyle(.blue)
-                        .lineLimit(2)
+        GeometryReader { geo in
+            let horizontalPadding: CGFloat = 14
+            let gridSpacing: CGFloat = 9
+            let usableWidth = max(240, geo.size.width - horizontalPadding * 2 - gridSpacing)
+            let cellWidth = (usableWidth / 2).rounded(.down)
 
-                    if info.tail != info.host {
-                        Text(info.tail)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    if !jobs.activity.status.isEmpty {
+                        VaultJobStatus(store: store)
+                            .padding(12)
+                            .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
 
-                    HStack(spacing: 10) {
-                        Button {
-                            openSource(row.url)
-                        } label: {
-                            Label("Mở trang nguồn", systemImage: "safari")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                        }
-                        .buttonStyle(.borderedProminent)
-
-                        Button {
-                            showImportSheet = true
-                        } label: {
-                            Label("Thêm media", systemImage: "plus")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    DisclosureGroup("Xem URL đầy đủ", isExpanded: $showFullURL) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(verbatim: row.url.rawValue)
-                                .font(.system(size: 11, design: .monospaced))
-                                .textSelection(.enabled)
-                            Button {
-                                UIPasteboard.general.string = row.url.rawValue
-                            } label: {
-                                Label("Sao chép URL", systemImage: "doc.on.doc")
-                                    .font(.caption)
-                            }
-                            .buttonStyle(.borderless)
-                        }
-                        .padding(.top, 4)
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 4)
-            }
-
-            // Media section
-            Section {
-                if !row.media.isEmpty && !row.grids.isEmpty {
-                    Picker("Hiển thị", selection: $mediaFilter) {
-                        Text("Tất cả").tag("Tất cả")
-                        Text("Video").tag("Video")
-                        Text("Ảnh").tag("Ảnh")
-                        Text("Lưới").tag("Lưới")
-                    }
-                    .pickerStyle(.segmented)
-                }
-
-                if row.ids.isEmpty {
-                    VStack(spacing: 8) {
-                        Text("Trang này chưa có ảnh, video hoặc lưới CCCLB.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                        Button("Thêm ảnh / tải video") { showImportSheet = true }
-                            .font(.caption.weight(.semibold))
-                            .buttonStyle(.bordered)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                } else {
-                    ForEach(filteredMedia) { item in
-                        HStack(spacing: 10) {
-                            if isSelecting { selectButton(item.id) }
-                            NavigationLink {
-                                LocalMediaDetail(store: store, row: row, item: item, openSource: openSource)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    MediaThumb(store: store, item: item, size: CGSize(width: 68, height: 50))
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        if store.missingVaultFiles.contains(item.id) {
-                                            Text("Thiếu tệp").foregroundStyle(.red)
-                                        }
-                                        Text(item.video ? "Video" : "Ảnh")
-                                            .font(.subheadline.weight(.semibold))
-                                        HStack(spacing: 6) {
-                                            if let duration = item.duration {
-                                                Text(VaultFormat.clock(duration))
-                                            }
-                                            Text(ByteCountFormatter.string(fromByteCount: Int64(item.bytes), countStyle: .file))
-                                        }
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                        }
-                        .contextMenu {
-                            Button("Xem và xuất") { inspecting = item }
-                            Button("Chuyển đến trang khác…") {
-                                selected = [item.id]
-                                pickerMode = .move
-                            }.disabled(jobs.activeOwner == row.id || targets.isEmpty)
-                            Button("Xóa riêng mục này", role: .destructive) {
-                                ask(.remove([item.id]), "Xóa vĩnh viễn mục này? Giữ trang, ghi chú và các mục khác.")
-                            }.disabled(jobs.activeOwner == row.id)
-                        }
-                    }
-
-                    ForEach(filteredGrids) { grid in
-                        HStack(spacing: 10) {
-                            if isSelecting { selectButton(grid.id) }
-                            NavigationLink {
-                                CCCLBGridDetail(store: store, grid: grid, openSource: openSource)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    VaultImage(store: store, asset: grid, maxDimension: 192)
-                                        .frame(width: 68, height: 50)
-                                        .background(Color(UIColor.tertiarySystemFill))
-                                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        if store.missingVaultFiles.contains(grid.id) {
-                                            Text("Thiếu tệp").foregroundStyle(.red)
-                                        }
-                                        Text("Lưới CCCLB")
-                                            .font(.subheadline.weight(.semibold))
-                                        Text("\(grid.capture.validFrames)/\(grid.capture.preset) khung xác minh")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                        }
-                        .contextMenu {
-                            Button("Xem và xuất") { inspectingGrid = grid }
-                            Button("Chuyển đến trang khác…") {
-                                selected = [grid.id]
-                                pickerMode = .move
-                            }.disabled(jobs.activeOwner == row.id || targets.isEmpty)
-                            Button("Xóa riêng mục này", role: .destructive) {
-                                ask(.remove([grid.id]), "Xóa vĩnh viễn mục này? Giữ trang, ghi chú và các mục khác.")
-                            }.disabled(jobs.activeOwner == row.id)
-                        }
-                    }
-                }
-            } header: {
-                HStack {
-                    Text("Media · \(row.ids.count)")
-                    Spacer()
-                    if !row.ids.isEmpty {
-                        Button(isSelecting ? "Xong" : "Chọn") {
-                            isSelecting.toggle()
-                            if !isSelecting { selected.removeAll() }
-                        }
-                        .font(.caption.weight(.semibold))
-                    }
-                }
-            }
-
-            if isSelecting && !selected.isEmpty {
-                Section("Đã chọn \(selected.count) mục") {
-                    Button {
-                        pickerMode = .move
-                    } label: {
-                        Label("Chuyển đến trang khác…", systemImage: "folder")
-                    }
-                    .disabled(targets.isEmpty)
-
-                    Button(role: .destructive) {
-                        ask(.remove(selected), "Xóa vĩnh viễn \(selected.count) mục media? Nếu tệp bị thiếu, chỉ xóa bản ghi đã chọn. Giữ trang và ghi chú. Không thể hoàn tác.")
-                    } label: {
-                        Label("Xóa \(selected.count) mục đã chọn", systemImage: "trash")
-                    }
-                }
-                .disabled(jobs.activeOwner == row.id)
-            }
-
-            // Notes & Tags
-            Section("Ghi chú và thẻ") {
-                TextField("Ghi chú cho trang này…", text: $note, axis: .vertical)
-                    .lineLimit(2...6)
-
-                if !row.metadata.alternateNotes.isEmpty {
-                    DisclosureGroup("Ghi chú khác (\(row.metadata.alternateNotes.count))") {
-                        ForEach(Array(row.metadata.alternateNotes.enumerated()), id: \.offset) { entry in
-                            Text(verbatim: entry.element)
-                                .font(.caption)
-                                .textSelection(.enabled)
-                        }
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-
-                HStack {
-                    TextField("Thẻ mới", text: $tagName)
-                    Button("Tạo và chọn") {
-                        do { tags.insert(try store.ensureTag(tagName)); tagName = "" }
-                        catch { problem = .invalid }
-                    }.buttonStyle(.borderless)
-                }
-                if !store.tagCatalog.isEmpty {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 90), spacing: 8)], alignment: .leading, spacing: 8) {
-                        ForEach(store.tagCatalog) { tag in
-                            let active = tags.contains(tag.id)
-                            Button {
-                                if active { tags.remove(tag.id) } else { tags.insert(tag.id) }
-                            } label: {
-                                Text(tag.name)
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(1)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .frame(maxWidth: .infinity)
-                                    .background(active ? Color.accentColor : Color(UIColor.tertiarySystemFill),
-                                                in: Capsule())
-                                    .foregroundStyle(active ? Color.white : Color.primary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-
-                Button("Lưu ghi chú và thẻ") {
-                    let ids = store.tagCatalog.map(\.id).filter(tags.contains)
-                    apply(.annotate(ResourceMetadata(
-                        tagIDs: ids.isEmpty ? nil : ids,
-                        note: note.isEmpty ? nil : note,
-                        alternateNotes: row.metadata.alternateNotes
-                    )))
-                }
-                .font(.subheadline.weight(.semibold))
-            }
-
-            // URL & Resource Management
-            Section("Quản lý trang") {
-                TextField("Đổi URL trang", text: $address)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.caption)
-
-                if let target = targets.first(where: { $0.url == ExactResourceURL(address) }) {
-                    Button("URL đã tồn tại · Gộp vào mục này…") { merge(target) }
-                } else if !address.utf8.elementsEqual(row.url.rawValue.utf8) {
-                    if store.metadata(for: ExactResourceURL(address)) != nil {
-                        Text("URL đích có ghi chú hoặc thẻ tạm. Lưu URL đích rồi gộp để giữ cả hai.")
+                    if let problem {
+                        Label(problem.message, systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Button("Lưu URL mới") { apply(.rename(ExactResourceURL(address))) }
+                            .foregroundStyle(.red)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
-                }
 
-                Button {
-                    pickerMode = .merge
-                } label: {
-                    Label("Gộp trang vào mục khác…", systemImage: "arrow.triangle.merge")
-                }
-                .disabled(targets.isEmpty)
+                    headerSection(host: info.host)
 
-                Button(role: .destructive) {
-                    ask(.erase, "Xóa vĩnh viễn URL, \(row.ids.count) media, ghi chú và liên kết thẻ của trang? Bao gồm cả bản ghi thiếu tệp. Giữ tab và danh sách thẻ chung. Không thể hoàn tác.")
-                } label: {
-                    Label("Xóa trang khỏi Kho", systemImage: "trash")
+                    toolTilesSection
+
+                    mediaSection(cellWidth: cellWidth, gridSpacing: gridSpacing)
+
+                    notesAndTagsCard
+
+                    sourceInfoCard
+
+                    managePageCard
                 }
+                .padding(.horizontal, horizontalPadding)
+                .padding(.vertical, 12)
             }
-            .disabled(jobs.activeOwner == row.id)
+            .background(Color(UIColor.systemGroupedBackground))
         }
-        .listStyle(.insetGrouped)
-        .navigationTitle("Trang đã lưu")
+        .navigationTitle("Chi tiết")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Menu {
+                    Button {
+                        openSource(row.url)
+                    } label: {
+                        Label("Mở trang nguồn", systemImage: "safari")
+                    }
+                    Button {
+                        showMetadataEditor = true
+                    } label: {
+                        Label("Sửa ghi chú và thẻ", systemImage: "square.and.pencil")
+                    }
+                    Button {
+                        showImportSheet = true
+                    } label: {
+                        Label("Thêm media", systemImage: "plus")
+                    }
+                    Divider()
+                    Button(role: .destructive) {
+                        erasingRow = row
+                    } label: {
+                        Label("Xóa trang khỏi Kho", systemImage: "trash")
+                    }
+                    .disabled(jobs.activeOwner == row.id)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .accessibilityLabel("Tùy chọn trang")
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            if isSelecting && !selected.isEmpty {
+                selectionBar
+            }
+        }
         .disabled(busy)
         .task { if address.isEmpty { reset() } }
         .onChange(of: jobs.revision) { _ in
@@ -1122,6 +1478,15 @@ private struct ShelfDetail: View {
                 problem = .stale
             }
             changed()
+        }
+        .sheet(isPresented: $showMetadataEditor) {
+            VaultQuickMetadataSheet(
+                store: store,
+                row: row,
+                initialFocus: .note
+            ) {
+                reload()
+            }
         }
         .sheet(item: $inspecting) { item in
             NavigationStack {
@@ -1143,21 +1508,23 @@ private struct ShelfDetail: View {
                 if routes != nil {
                     MediaDestination(store: store, row: row, capture: false)
                         .toolbar { Button("Xong") { showImportSheet = false; reload() } }
-                } else { List {
-                    VaultJobStatus(store: store)
-                    VaultImportView(store: store, row: row, discovery: discovery, canScan: canScan)
-                }
-                .listStyle(.insetGrouped)
-                .navigationTitle("Thêm media")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Xong") {
-                            showImportSheet = false
-                            reload()
+                } else {
+                    List {
+                        VaultJobStatus(store: store)
+                        VaultImportView(store: store, row: row, discovery: discovery, canScan: canScan)
+                    }
+                    .listStyle(.insetGrouped)
+                    .navigationTitle("Thêm media")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Xong") {
+                                showImportSheet = false
+                                reload()
+                            }
                         }
                     }
-                } }
+                }
             }
         }
         .sheet(item: $pickerMode) { mode in
@@ -1175,22 +1542,438 @@ private struct ShelfDetail: View {
                 }
             }
         }
+        .sheet(item: $mergePlan) { proposal in
+            MergePreviewSheet(
+                source: proposal.source,
+                proposal: proposal,
+                tagCatalog: store.tagCatalog
+            ) {
+                mergePlan = nil
+                apply(.merge(proposal.target), on: proposal.source)
+            }
+        }
+        .fullScreenCover(item: $erasingRow) { targetRow in
+            ResourceEraseConfirmSheet(
+                row: targetRow,
+                isLocked: jobs.activeOwner == targetRow.id,
+                alreadyInDetail: true,
+                onReview: { erasingRow = nil },
+                onConfirm: {
+                    erasingRow = nil
+                    apply(.erase, on: targetRow)
+                }
+            )
+        }
         .confirmationDialog(message, isPresented: $confirm, titleVisibility: .visible) {
             Button("Xác nhận", role: .destructive) { if let action { apply(action) } }
             Button("Hủy", role: .cancel) {}
         }
     }
 
-    private func selectButton(_ id: UUID) -> some View {
-        Button {
-            if !selected.insert(id).inserted { selected.remove(id) }
-        } label: {
-            Image(systemName: selected.contains(id) ? "checkmark.circle.fill" : "circle")
-                .foregroundStyle(selected.contains(id) ? Color.accentColor : Color.secondary)
-                .font(.title3)
+    private func headerSection(host: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(host)
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+
+                if let note = row.metadata.note, !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                Text("\(row.ids.count) media · \(VaultDetailFormat.bytes(VaultDetailFormat.totalBytes(for: row)))")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 9) {
+                Button {
+                    openSource(row.url)
+                } label: {
+                    Label("Mở trang nguồn", systemImage: "safari")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    showImportSheet = true
+                } label: {
+                    Label("Thêm media", systemImage: "plus")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                }
+                .buttonStyle(.bordered)
+            }
         }
-        .buttonStyle(.borderless)
-        .accessibilityLabel("Chọn media")
+    }
+
+    private var toolTilesSection: some View {
+        HStack(spacing: 9) {
+            ShelfDetailActionTile(
+                title: "Tải media",
+                subtitle: "Nguồn trực tiếp / nhập",
+                systemImage: "arrow.down.circle.fill",
+                tint: downloaderTint
+            ) {
+                showImportSheet = true
+            }
+
+            if routes != nil {
+                ShelfDetailActionTile(
+                    title: "CCCLB",
+                    subtitle: "Lấy khung từ trang",
+                    systemImage: "square.grid.2x2.fill",
+                    tint: ccclbTint
+                ) {
+                    showCapture = true
+                }
+            }
+        }
+    }
+
+    private func mediaSection(cellWidth: CGFloat, gridSpacing: CGFloat) -> some View {
+        let columns = [
+            GridItem(.fixed(cellWidth), spacing: gridSpacing, alignment: .top),
+            GridItem(.fixed(cellWidth), spacing: gridSpacing, alignment: .top)
+        ]
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Media · \(row.ids.count)")
+                    .font(.subheadline.weight(.bold))
+                Spacer()
+                if !row.ids.isEmpty {
+                    Button(isSelecting ? "Xong" : "Chọn") {
+                        isSelecting.toggle()
+                        if !isSelecting { selected.removeAll() }
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.blue)
+                }
+            }
+
+            if !row.media.isEmpty && !row.grids.isEmpty {
+                Picker("Hiển thị", selection: $mediaFilter) {
+                    Text("Tất cả").tag("Tất cả")
+                    Text("Video").tag("Video")
+                    Text("Ảnh").tag("Ảnh")
+                    Text("Lưới").tag("Lưới")
+                }
+                .pickerStyle(.segmented)
+            }
+
+            if row.ids.isEmpty {
+                VStack(spacing: 8) {
+                    Text("Chưa có media")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Trang URL này vẫn được lưu trong Kho. Dùng Tải media hoặc CCCLB phía trên để thêm media bất cứ lúc nào.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 20)
+                .padding(.horizontal, 12)
+                .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            } else {
+                LazyVGrid(columns: columns, spacing: gridSpacing) {
+                    ForEach(filteredMedia) { item in
+                        mediaTileCell(item, cellWidth: cellWidth)
+                    }
+                    ForEach(filteredGrids) { grid in
+                        gridTileCell(grid, cellWidth: cellWidth)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func mediaTileCell(_ item: VaultMedia, cellWidth: CGFloat) -> some View {
+        let missing = store.missingVaultFiles.contains(item.id)
+        let toggle = {
+            if !selected.insert(item.id).inserted { selected.remove(item.id) }
+        }
+        let tile = ShelfDetailMediaTile(
+            store: store,
+            item: item,
+            cellWidth: cellWidth,
+            missing: missing,
+            isSelecting: isSelecting,
+            isSelected: selected.contains(item.id)
+        )
+        Group {
+            if isSelecting {
+                Button(action: toggle) { tile }
+                    .buttonStyle(.plain)
+            } else {
+                NavigationLink {
+                    LocalMediaDetail(store: store, row: row, item: item, openSource: openSource)
+                } label: {
+                    tile
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .contextMenu {
+            Button("Xem và xuất") { inspecting = item }
+            Button("Chuyển đến trang khác…") {
+                selected = [item.id]
+                pickerMode = .move
+            }
+            .disabled(jobs.activeOwner == row.id || targets.isEmpty)
+            if let link = item.locator {
+                Button("Sao chép URL nguồn") {
+                    UIPasteboard.general.string = link.rawValue
+                }
+            } else {
+                Button("Sao chép URL web nguồn") {
+                    UIPasteboard.general.string = item.source.rawValue
+                }
+            }
+            Button("Xóa riêng mục này", role: .destructive) {
+                ask(.remove([item.id]), "Xóa vĩnh viễn mục này? Giữ trang, ghi chú và các mục khác.")
+            }
+            .disabled(jobs.activeOwner == row.id)
+        }
+    }
+
+    @ViewBuilder
+    private func gridTileCell(_ grid: VaultAsset, cellWidth: CGFloat) -> some View {
+        let missing = store.missingVaultFiles.contains(grid.id)
+        let toggle = {
+            if !selected.insert(grid.id).inserted { selected.remove(grid.id) }
+        }
+        let tile = ShelfDetailGridTile(
+            store: store,
+            grid: grid,
+            cellWidth: cellWidth,
+            missing: missing,
+            isSelecting: isSelecting,
+            isSelected: selected.contains(grid.id)
+        )
+        Group {
+            if isSelecting {
+                Button(action: toggle) { tile }
+                    .buttonStyle(.plain)
+            } else {
+                NavigationLink {
+                    CCCLBGridDetail(store: store, grid: grid, openSource: openSource)
+                } label: {
+                    tile
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .contextMenu {
+            Button("Xem và xuất") { inspectingGrid = grid }
+            Button("Chuyển đến trang khác…") {
+                selected = [grid.id]
+                pickerMode = .move
+            }
+            .disabled(jobs.activeOwner == row.id || targets.isEmpty)
+            Button("Sao chép URL nguồn") {
+                UIPasteboard.general.string = (grid.capture.locator ?? grid.capture.source).rawValue
+            }
+            Button("Xóa riêng mục này", role: .destructive) {
+                ask(.remove([grid.id]), "Xóa vĩnh viễn mục này? Giữ trang, ghi chú và các mục khác.")
+            }
+            .disabled(jobs.activeOwner == row.id)
+        }
+    }
+
+    private var selectionBar: some View {
+        HStack(spacing: 10) {
+            Text("Đã chọn \(selected.count)")
+                .font(.subheadline.weight(.semibold))
+            Spacer()
+            Button {
+                pickerMode = .move
+            } label: {
+                Label("Chuyển", systemImage: "folder")
+            }
+            .buttonStyle(.bordered)
+            .disabled(targets.isEmpty || jobs.activeOwner == row.id)
+
+            Button(role: .destructive) {
+                ask(.remove(selected), "Xóa vĩnh viễn \(selected.count) mục media? Nếu tệp bị thiếu, chỉ xóa bản ghi đã chọn. Giữ trang và ghi chú. Không thể hoàn tác.")
+            } label: {
+                Label("Xóa", systemImage: "trash")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .disabled(jobs.activeOwner == row.id)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color(UIColor.secondarySystemGroupedBackground))
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(Color(UIColor.separator).opacity(0.35))
+                .frame(height: 0.5)
+        }
+    }
+
+    private var notesAndTagsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Ghi chú và thẻ")
+                    .font(.subheadline.weight(.bold))
+                Spacer()
+                Button("Sửa") {
+                    showMetadataEditor = true
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            if let note = row.metadata.note, !note.isEmpty {
+                Text(verbatim: note)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            } else {
+                Text("Chưa có ghi chú.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !row.metadata.alternateNotes.isEmpty {
+                DisclosureGroup("Ghi chú bổ sung (\(row.metadata.alternateNotes.count))") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(row.metadata.alternateNotes.enumerated()), id: \.offset) { entry in
+                            Text(verbatim: entry.element)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+
+            if !attachedTags.isEmpty {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 6)], alignment: .leading, spacing: 6) {
+                    ForEach(attachedTags) { tag in
+                        Text(tag.name)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color(UIColor.tertiarySystemFill), in: Capsule())
+                    }
+                }
+            } else {
+                Text("Chưa gắn thẻ.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var sourceInfoCard: some View {
+        DisclosureGroup(isExpanded: $showSourceInfo) {
+            VStack(alignment: .leading, spacing: 10) {
+                Divider()
+                ShelfDetailURLLinkRow(label: "URL web chính", urlString: row.url.rawValue)
+
+                if !row.ids.isEmpty {
+                    Divider()
+                    Text("Nguồn của từng media")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    ForEach(row.media.reversed()) { item in
+                        ShelfDetailMediaSourceRow(store: store, item: item)
+                    }
+                    ForEach(row.grids.reversed()) { grid in
+                        ShelfDetailGridSourceRow(store: store, grid: grid)
+                    }
+                }
+            }
+            .padding(.top, 8)
+        } label: {
+            Label("Thông tin nguồn", systemImage: "info.circle")
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(.primary)
+        }
+        .padding(14)
+        .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var managePageCard: some View {
+        DisclosureGroup(isExpanded: $showManagePage) {
+            VStack(alignment: .leading, spacing: 12) {
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Đổi URL trang")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("Đổi URL trang", text: $address)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.caption)
+                        .padding(10)
+                        .background(Color(UIColor.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    if let target = targets.first(where: { $0.url == ExactResourceURL(address) }) {
+                        Button("URL đã tồn tại · Gộp vào mục này…") { merge(target) }
+                            .font(.caption.weight(.semibold))
+                    } else if !address.utf8.elementsEqual(row.url.rawValue.utf8) {
+                        if store.metadata(for: ExactResourceURL(address)) != nil {
+                            Text("URL đích có ghi chú hoặc thẻ tạm. Lưu URL đích rồi gộp để giữ cả hai.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Button("Lưu URL mới") { apply(.rename(ExactResourceURL(address))) }
+                                .font(.caption.weight(.semibold))
+                        }
+                    }
+                }
+
+                Divider()
+
+                Button {
+                    pickerMode = .merge
+                } label: {
+                    Label("Gộp trang vào mục khác…", systemImage: "arrow.triangle.merge")
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .disabled(targets.isEmpty)
+
+                Divider()
+
+                Button(role: .destructive) {
+                    erasingRow = row
+                } label: {
+                    Label("Xóa trang khỏi Kho", systemImage: "trash")
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(.top, 8)
+            .disabled(jobs.activeOwner == row.id)
+        } label: {
+            Text("Quản lý trang")
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(.primary)
+        }
+        .padding(14)
+        .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     private func ask(_ next: BrowserStore.ShelfAction, _ text: String) {
@@ -1201,18 +1984,15 @@ private struct ShelfDetail: View {
 
     private func merge(_ target: BrowserStore.Shelf) {
         do {
-            let plan = try store.mergePreview(row, into: target)
-            let names = store.tagCatalog.filter { plan.metadata.tagIDs?.contains($0.id) == true }.map(\.name)
-            let notes = [plan.metadata.note ?? ""] + plan.metadata.alternateNotes
-            ask(.merge(target), "Gộp vào \(target.url.rawValue) · \(plan.count) media · \(plan.bytes) B\nThẻ \(names.joined(separator: ", "))\n\(notes.joined(separator: "\n"))\nXóa mục nguồn, giữ xuất xứ từng media. Không thể hoàn tác.")
+            let snapshot = row
+            let plan = try store.mergePreview(snapshot, into: target)
+            mergePlan = MergeProposal(source: snapshot, target: target, plan: plan)
         } catch { problem = (error as? VaultError) ?? .invalid }
     }
 
     private func reset() {
         targets = store.shelves().filter { $0.id != row.id }
         address = row.url.rawValue
-        note = row.metadata.note ?? ""
-        tags = Set(row.metadata.tagIDs ?? [])
         selected.removeAll()
     }
 
@@ -1223,10 +2003,11 @@ private struct ShelfDetail: View {
         reset()
     }
 
-    private func apply(_ change: BrowserStore.ShelfAction) {
+    private func apply(_ change: BrowserStore.ShelfAction, on targetRow: BrowserStore.Shelf? = nil) {
+        let snapshot = targetRow ?? row
         busy = true
         problem = nil
-        store.changeShelf(row, change) { result in
+        store.changeShelf(snapshot, change) { result in
             busy = false
             if case .failure(let error) = result {
                 problem = error
@@ -1495,20 +2276,31 @@ final class ShelfShortcut: ObservableObject {
 struct ShelfShortcutPresenter: ViewModifier {
     @ObservedObject var action: ShelfShortcut
     let store: BrowserStore
+    @ObservedObject private var jobs = VaultJobs.shared
+
+    init(action: ShelfShortcut, store: BrowserStore) {
+        self.action = action
+        self.store = store
+    }
+
     func body(content: Content) -> some View {
         content
-            .alert("Xóa toàn bộ trang khỏi Kho?", isPresented: Binding(
-                get: { action.deleting != nil }, set: { if !$0 { action.deleting = nil } }
-            ), presenting: action.deleting) { row in
-                Button("Vào Kho xem lại") { action.reviewing = row }
-                Button("Xóa toàn bộ", role: .destructive) {
-                    store.changeShelf(row, .erase) { result in
-                        if case .failure(let error) = result { action.error = error.message }
+            .fullScreenCover(item: $action.deleting) { row in
+                ResourceEraseConfirmSheet(
+                    row: row,
+                    isLocked: jobs.activeOwner == row.id,
+                    alreadyInDetail: false,
+                    onReview: {
+                        action.deleting = nil
+                        action.reviewing = row
+                    },
+                    onConfirm: {
+                        action.deleting = nil
+                        store.changeShelf(row, .erase) { result in
+                            if case .failure(let error) = result { action.error = error.message }
+                        }
                     }
-                }
-                Button("Hủy", role: .cancel) {}
-            } message: { row in
-                Text(verbatim: "\(row.url.rawValue)\nXóa vĩnh viễn URL, \(row.ids.count) media, ghi chú và liên kết thẻ. Giữ tab.")
+                )
             }
             .alert("Kho", isPresented: Binding(get: { action.error != nil }, set: { if !$0 { action.error = nil } })) {
                 Button("Đóng") {}

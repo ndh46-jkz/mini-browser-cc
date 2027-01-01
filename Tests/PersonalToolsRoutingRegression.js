@@ -57,7 +57,9 @@ console.log('Pre-scan, import identity and scoped removal routes passed');
 // GE-02 Media hub native tile layout and approved interruption banner.
 assert.match(sheet, /struct InterruptionBannerView:/);
 assert.match(sheet, /CCCLB bị gián đoạn/);
-assert.match(sheet, /Ứng dụng đã chuyển vào nền khi đang lấy khung\./);
+const banner = sheet.split('private struct InterruptionBannerView:')[1].split('var body:')[0];
+assert.doesNotMatch(banner, /Ứng dụng đã chuyển vào nền/);
+assert.match(banner, /private var detail: String \{\s*fallbackMessage\s*\}/);
 assert.match(sheet, /Button\("Bỏ qua"/);
 assert.match(sheet, /Button\("Xem tác vụ"/);
 assert.match(sheet, /"Tải media"/);
@@ -65,3 +67,24 @@ assert.match(sheet, /"CCCLB"/);
 assert.match(sheet, /"Ảnh riêng"/);
 assert.match(sheet, /AlbumStore\.shared/);
 console.log('GE-02 Media hub tiles and interruption banner source checks passed');
+
+// GE-03 URL detail, merge preview and unified erase confirmation routes.
+assert.match(vault, /struct ResourceEraseConfirmSheet:/);
+assert.match(vault, /struct MergePreviewSheet:/);
+assert.match(vault, /VaultQuickMetadataSheet\(/);
+assert.match(vault, /showSourceInfo = false/);
+assert.match(vault, /showManagePage = false/);
+assert.match(vault, /\.fullScreenCover\(item: \$deleting\)/);
+assert.match(vault, /\.fullScreenCover\(item: \$erasingRow\)/);
+assert.match(vault, /\.fullScreenCover\(item: \$action\.deleting\)/);
+assert.match(vault, /store\.mergePreview\(snapshot, into: target\)/);
+assert.match(vault, /alreadyInDetail: true/);
+console.log('GE-03 detail, merge preview and unified erase confirmation checks passed');
+assert.match(vault, /headerSection\(host: info\.host\)/);
+assert.match(vault, /private func headerSection\(host: String\)/);
+assert.match(vault, /init\(action: ShelfShortcut, store: BrowserStore\)/);
+assert.match(vault, /MergeProposal\(source: snapshot, target: target, plan: plan\)/);
+assert.match(vault, /apply\(\.merge\(proposal\.target\), on: proposal\.source\)/);
+assert.match(vault, /apply\(\.erase, on: targetRow\)/);
+assert.doesNotMatch(vault, /Button\(action: onToggleSelect\)/);
+console.log('GE-03 compile-safety and snapshot-pinning checks passed');
