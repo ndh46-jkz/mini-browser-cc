@@ -57,23 +57,33 @@ struct MediaThumb: View {
     let store: BrowserStore
     let item: VaultMedia
     var size: CGSize = CGSize(width: 72, height: 54)
+    var fit: Bool = false
+    var cornerRadius: CGFloat = 8
+    var showPlayOverlay: Bool = true
     @State private var image: UIImage?
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 8)
+            RoundedRectangle(cornerRadius: cornerRadius)
                 .fill(Color(UIColor.tertiarySystemFill))
             if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: size.width, height: size.height)
-                    .clipped()
+                if fit {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: size.width, height: size.height)
+                } else {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: size.width, height: size.height)
+                        .clipped()
+                }
             } else {
                 Image(systemName: item.video ? "film" : "photo")
                     .foregroundStyle(.secondary)
             }
-            if item.video && image != nil {
+            if showPlayOverlay && item.video && image != nil {
                 Image(systemName: "play.fill")
                     .font(.caption2)
                     .foregroundStyle(.white)
@@ -82,7 +92,7 @@ struct MediaThumb: View {
             }
         }
         .frame(width: size.width, height: size.height)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
         .task(id: item.id) {
             image = nil
             guard let storage = try? store.previewStorage(item) else { return }

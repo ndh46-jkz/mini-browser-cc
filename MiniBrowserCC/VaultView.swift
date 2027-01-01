@@ -24,135 +24,194 @@ struct VaultView: View {
     let vaultDiscovery: WebController
     let openSource: (ExactResourceURL) -> Void
 
+    @AppStorage("minicc.vault.thumbRatio") private var thumbRatioRaw = VaultThumbRatio.threeToTwo.rawValue
     @State private var rows = [BrowserStore.Shelf]()
     @State private var visibleRows = [BrowserStore.Shelf]()
     @State private var query = ""
+    @State private var showSearch = false
+    @FocusState private var searchFocused: Bool
+    @State private var filterState = VaultFilterState()
     @State private var result = VaultQuery.Result()
+    @State private var stats = VaultExtendedStats()
     @State private var order = VaultQuery.Order.latest
     private var seed: UUID { jobs.librarySeed }
+    @State private var isSelecting = false
     @State private var chosen = Set<ResourceID>()
     @State private var batchDeletion = [BrowserStore.Shelf]()
     @State private var queryTask: Task<Void, Never>?
-    @State private var filter = "Tất cả"
     @State private var error: VaultError?
     @State private var draft: BrowserStore.Shelf?
     @State private var source: PersonalToolsWorkspace.Source?
     @State private var loading = true
+    @State private var scrollAnchorID: ResourceID?
+    @State private var fallbackAnchorID: ResourceID?
+
     private struct DraftImport: Identifiable {
         let id = UUID()
         let row: BrowserStore.Shelf
         let source: PersonalToolsWorkspace.Source
     }
+    private struct QuickEditTarget: Identifiable {
+        let id = UUID()
+        let row: BrowserStore.Shelf
+        let focus: VaultQuickMetadataSheet.InitialFocus
+    }
+
     @State private var importing: DraftImport?
+    @State private var quickEditing: QuickEditTarget?
     @State private var reviewing: BrowserStore.Shelf?
     @State private var deleting: BrowserStore.Shelf?
+    @State private var showFilterSheet = false
+    @State private var showTagManager = false
+    @State private var showStatsSheet = false
     @ObservedObject private var jobs = VaultJobs.shared
 
-    private let filters = ["Tất cả", "Video", "Ảnh", "Lưới", "URL", "Thẻ", "Ghi chú"]
+    private let quickFilters = ["Tất cả", "Video", "Ảnh", "Lưới", "URL"]
+    private let horizontalPadding: CGFloat = 12
+    private let gridSpacing: CGFloat = 10
+
+    private var thumbRatio: VaultThumbRatio {
+        VaultThumbRatio(rawValue: thumbRatioRaw) ?? .threeToTwo
+    }
+
+    private var isFiltering: Bool {
+        !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            filterState.kind != "Tất cả" ||
+            filterState.hasAdvancedActive
+    }
 
     var body: some View {
-        List {
-            VaultJobStatus(store: store)
+        let tagMap = Dictionary(uniqueKeysWithValues: store.tagCatalog.map { ($0.id, $0) })
 
-            if let error {
-                Section {
-                    Label(error.message, systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.red)
-                    Button("Kiểm tra lại Kho", action: refresh)
-                }
-            }
+        GeometryReader { geo in
+            let usableWidth = max(240, geo.size.width - horizontalPadding * 2 - gridSpacing)
+            let cellWidth = (usableWidth / 2).rounded(.down)
+            let columns = [
+                GridItem(.fixed(cellWidth), spacing: gridSpacing, alignment: .top),
+                GridItem(.fixed(cellWidth), spacing: gridSpacing, alignment: .top)
+            ]
 
-            if loading {
-                Section {
-                    HStack {
-                        Spacer()
-                        ProgressView("Đang tải Kho…")
-                        Spacer()
-                    }
-                    .padding(.vertical, 8)
-                }
-            }
-
-            if !loading, let source, source.document == nil {
-                Button("Kiểm tra lại trang nguồn", action: reload)
-                    .onReceive(vaultDiscovery.objectWillChange) { _ in
-                        DispatchQueue.main.async { if page()?.document != nil { reload() } }
-                    }
-            }
-            if let draft, let source {
-                currentPageSection(draft: draft, source: source)
-            }
-
-            if !rows.isEmpty || !loading {
-                filterBarSection
-                Picker("Sắp xếp", selection: $order) {
-                    ForEach(VaultQuery.Order.allCases, id: \.self) { Text($0.rawValue) }
-                }
-                if order == .random { Button("Xáo lại") { jobs.librarySeed = UUID(); applyFilter() } }
-                if !chosen.isEmpty { batchActions }
-            }
-
-            if !loading && rows.isEmpty {
-                emptyVaultSection
-            } else if !loading && visibleRows.isEmpty {
-                Section {
-                    VStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.title2)
-                            .foregroundStyle(.secondary)
-                        Text("Không có mục nào khớp bộ lọc hiện tại.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Button("Xóa bộ lọc") {
-                            query = ""
-                            filter = "Tất cả"
-                        }
-                        .font(.caption.weight(.semibold))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 16)
-                }
-            } else {
-                Section {
-                    ForEach(visibleRows) { row in
-                        NavigationLink {
-                            ShelfDetail(
-                                store: store,
-                                row: row,
-                                discovery: source?.pageURL == row.url ? vaultDiscovery : nil,
-                                canScan: { source?.pageURL == row.url && source?.matches(page()) == true },
-                                openSource: openSource,
-                                changed: reload
-                            )
-                        } label: {
-                            shelfRowCard(row)
-                        }
-                        .contextMenu {
-                            Button(chosen.contains(row.id) ? "Bỏ chọn" : "Chọn") {
-                                if !chosen.insert(row.id).inserted { chosen.remove(row.id) }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        if showSearch {
+                            VaultInlineSearchBar(
+                                text: $query,
+                                scope: $filterState.scope,
+                                focused: $searchFocused
+                            ) {
+                                searchFocused = false
+                                showSearch = false
                             }
-                            Button("Mở URL") { openSource(row.url) }
-                            Button("Sao chép URL") { UIPasteboard.general.string = row.url.rawValue }
-                            Button("Ghi chú, thẻ và quản lý") { reviewing = row }
-                            Button("Xóa trang khỏi Kho", role: .destructive) { deleting = row }
-                                .disabled(jobs.activeOwner == row.id)
+                        }
+
+                        if !jobs.activity.status.isEmpty {
+                            VaultJobStatus(store: store)
+                                .padding(12)
+                                .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(Color(UIColor.separator).opacity(0.24), lineWidth: 0.5)
+                                )
+                        }
+
+                        if let error {
+                            HStack(spacing: 8) {
+                                Label(error.message, systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                                Spacer()
+                                Button("Thử lại", action: refresh)
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .padding(10)
+                            .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+
+                        if loading {
+                            HStack {
+                                Spacer()
+                                ProgressView("Đang tải Kho…")
+                                    .padding(.vertical, 20)
+                                Spacer()
+                            }
+                        } else if let draft, let source {
+                            VaultCurrentPageCard(
+                                draft: draft,
+                                source: source,
+                                isLoadingDocument: source.document == nil,
+                                onSaveURL: saveCurrentURL,
+                                onAddMedia: { importing = DraftImport(row: draft, source: source) },
+                                onRetryDocument: reload
+                            )
+                            .onReceive(vaultDiscovery.objectWillChange) { _ in
+                                if source.document == nil {
+                                    DispatchQueue.main.async {
+                                        if page()?.document != nil { reload() }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !rows.isEmpty || !loading {
+                            quickFilterStrip
+                            summaryAndSortRow
+                        }
+
+                        if !loading && rows.isEmpty {
+                            emptyVaultCard
+                        } else if !loading && visibleRows.isEmpty {
+                            emptyFilteredCard
+                        } else if !visibleRows.isEmpty {
+                            resourceGrid(columns: columns, cellWidth: cellWidth, tagMap: tagMap)
                         }
                     }
-                } header: {
-                    if !visibleRows.isEmpty {
-                        Text("\(visibleRows.count) trang · \(result.filtered.bytes) B")
+                    .padding(.horizontal, horizontalPadding)
+                    .padding(.top, 8)
+                }
+                .background(Color(UIColor.systemGroupedBackground))
+                .onChange(of: visibleRows.map(\.id)) { ids in
+                    guard let anchor = scrollAnchorID, !ids.contains(anchor),
+                          let fallback = fallbackAnchorID, ids.contains(fallback) else { return }
+                    DispatchQueue.main.async {
+                        proxy.scrollTo(fallback, anchor: .top)
+                        scrollAnchorID = fallback
+                        fallbackAnchorID = nil
                     }
                 }
             }
         }
-        .listStyle(.insetGrouped)
         .navigationTitle("Kho")
-        .searchable(text: $query, prompt: "Tìm URL, thẻ hoặc ghi chú")
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(for: ResourceID.self) { id in
+            if let row = rows.first(where: { $0.id == id }) ?? store.shelves().first(where: { $0.id == id }) {
+                ShelfDetail(
+                    store: store,
+                    row: row,
+                    discovery: source?.pageURL == row.url ? vaultDiscovery : nil,
+                    canScan: { source?.pageURL == row.url && source?.matches(page()) == true },
+                    openSource: openSource,
+                    changed: reload
+                )
+                .onAppear { recordAnchor(for: id) }
+            } else {
+                Text("Mục này không còn trong Kho.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding()
+            }
+        }
+        .toolbar { toolbarContent }
+        .safeAreaInset(edge: .bottom) {
+            if isSelecting {
+                batchActionBar
+            }
+        }
         .onChange(of: order) { _ in applyFilter() }
-        .onDisappear { queryTask?.cancel() }
         .onChange(of: query) { _ in applyFilter() }
-        .onChange(of: filter) { _ in applyFilter() }
+        .onChange(of: filterState) { _ in applyFilter() }
         .onChange(of: jobs.revision) { _ in reload() }
+        .onDisappear { queryTask?.cancel() }
         .onAppear { if loading { refresh() } else { reload() } }
         .alert("Xóa toàn bộ trang khỏi Kho?", isPresented: Binding(
             get: { deleting != nil }, set: { if !$0 { deleting = nil } }
@@ -166,7 +225,52 @@ struct VaultView: View {
             }
             Button("Hủy", role: .cancel) {}
         } message: { row in
-            Text(verbatim: "\(row.url.rawValue)\nXóa cả ghi chú, liên kết thẻ và \(row.ids.count) media. Không thể hoàn tác.")
+            Text(verbatim: "\(row.url.rawValue)\nXóa cả ghi chú, liên kết thẻ và \(row.ids.count) media. Giữ tab. Không thể hoàn tác.")
+        }
+        .confirmationDialog(
+            "Xóa vĩnh viễn \(batchDeletion.count) URL cùng toàn bộ media, thẻ và ghi chú? Giữ tab. Không thể hoàn tác.",
+            isPresented: Binding(get: { !batchDeletion.isEmpty }, set: { if !$0 { batchDeletion = [] } }),
+            titleVisibility: .visible,
+            presenting: batchDeletion
+        ) { targetRows in
+            Button("Xóa toàn bộ \(targetRows.count) trang", role: .destructive) {
+                applyBatch(targetRows, .erase)
+            }
+            Button("Hủy", role: .cancel) {}
+        }
+        .sheet(item: $quickEditing) { target in
+            VaultQuickMetadataSheet(
+                store: store,
+                row: target.row,
+                initialFocus: target.focus
+            ) {
+                reload()
+            }
+        }
+        .sheet(isPresented: $showFilterSheet) {
+            VaultFilterSheet(
+                store: store,
+                state: $filterState,
+                order: $order,
+                availableDomains: stats.domains,
+                tagCounts: stats.tagCounts
+            ) {
+                reshuffleRandom()
+            }
+        }
+        .sheet(isPresented: $showTagManager) {
+            VaultTagManagerSheet(
+                store: store,
+                tagCounts: stats.tagCounts
+            ) { deletedTagID in
+                if let deletedTagID {
+                    filterState.tags.remove(deletedTagID)
+                }
+                reload()
+            }
+        }
+        .sheet(isPresented: $showStatsSheet) {
+            VaultStatsSheet(stats: stats, isFiltering: isFiltering)
         }
         .sheet(item: $reviewing) { row in
             NavigationStack {
@@ -205,251 +309,432 @@ struct VaultView: View {
         }
     }
 
-    private func currentPageSection(draft: BrowserStore.Shelf, source: PersonalToolsWorkspace.Source) -> some View {
-        let info = VaultFormat.hostAndTail(for: draft.url.rawValue)
-        return Section {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: "plus.circle.fill")
-                        .foregroundStyle(Color.accentColor)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(draft.isDraft ? "Trang hiện tại chưa lưu" : "Trang hiện tại đã lưu")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Text(info.host)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.blue)
-                            .lineLimit(1)
-                    }
-                    Spacer()
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        ToolbarItemGroup(placement: .navigationBarTrailing) {
+            Button {
+                showSearch.toggle()
+                if showSearch {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { searchFocused = true }
+                } else {
+                    searchFocused = false
                 }
-
-                if info.tail != info.host {
-                    Text(info.tail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
-                HStack(spacing: 10) {
-                    Button {
-                        guard source.matches(page()), let intent = store.resourceSaveIntent(for: source.tabID) else {
-                            error = .stale
-                            return
-                        }
-                        store.saveResource(intent) { result in
-                            if case .failure = result { error = .catalog }
-                            reload()
-                        }
-                    } label: {
-                        Label("Lưu URL", systemImage: "bookmark.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!draft.isDraft || source.document == nil)
-
-                    Button {
-                        importing = DraftImport(row: draft, source: source)
-                    } label: {
-                        Label("Thêm media", systemImage: "photo.badge.plus")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                    }
-                    .buttonStyle(.bordered)
-                }
+            } label: {
+                Image(systemName: showSearch || !query.isEmpty ? "magnifyingglass.circle.fill" : "magnifyingglass")
             }
-            .padding(.vertical, 4)
+            .accessibilityLabel("Tìm kiếm trong Kho")
+
+            Button {
+                showFilterSheet = true
+            } label: {
+                Image(systemName: isFiltering || order != .latest ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+            }
+            .accessibilityLabel("Bộ lọc và sắp xếp")
+
+            Menu {
+                Button {
+                    showStatsSheet = true
+                } label: {
+                    Label("Thống kê Kho", systemImage: "chart.bar")
+                }
+                Button {
+                    showTagManager = true
+                } label: {
+                    Label("Quản lý tag", systemImage: "tag")
+                }
+                Button {
+                    isSelecting.toggle()
+                    if !isSelecting { chosen.removeAll() }
+                } label: {
+                    Label(isSelecting ? "Thoát chọn nhiều" : "Chọn nhiều", systemImage: "checkmark.circle")
+                }
+                if isFiltering || order != .latest {
+                    Divider()
+                    Button(role: .destructive) {
+                        query = ""
+                        filterState.resetFilters()
+                        order = .latest
+                    } label: {
+                        Label("Đặt lại bộ lọc", systemImage: "arrow.counterclockwise")
+                    }
+                }
+                Divider()
+                Picker("Tỷ lệ ô ảnh", selection: $thumbRatioRaw) {
+                    ForEach(VaultThumbRatio.allCases) { ratio in
+                        Text("Tỷ lệ \(ratio.rawValue)").tag(ratio.rawValue)
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .accessibilityLabel("Tùy chọn Kho")
         }
     }
 
-    private var filterBarSection: some View {
-        Section {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(filters, id: \.self) { item in
-                        let selected = filter == item
+    private func resourceGrid(columns: [GridItem], cellWidth: CGFloat, tagMap: [UUID: TabTag]) -> some View {
+        LazyVGrid(columns: columns, alignment: .leading, spacing: 14) {
+            ForEach(visibleRows) { row in
+                let resolvedTags = (row.metadata.tagIDs ?? []).compactMap { tagMap[$0] }
+                let cell = VaultResourceCell(
+                    store: store,
+                    row: row,
+                    representativeID: result.representatives[row.id],
+                    totalBytes: stats.rowBytes[row.id] ?? 0,
+                    representativeDuration: stats.rowRepresentativeDuration[row.id],
+                    resolvedTags: resolvedTags,
+                    cellWidth: cellWidth,
+                    ratio: thumbRatio,
+                    hasMissingFiles: !store.missingVaultFiles.isEmpty && !store.missingVaultFiles.isDisjoint(with: row.ids),
+                    isLockedByJob: jobs.activeOwner == row.id,
+                    isSelecting: isSelecting,
+                    isSelected: chosen.contains(row.id)
+                )
+
+                Group {
+                    if isSelecting {
                         Button {
-                            filter = item
+                            toggleSelection(row.id)
                         } label: {
-                            Text(item)
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(selected ? Color.accentColor : Color(UIColor.tertiarySystemFill),
-                                            in: Capsule())
-                                .foregroundStyle(selected ? Color.white : Color.primary)
+                            cell
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        NavigationLink(value: row.id) {
+                            cell
                         }
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.vertical, 2)
-            }
-            .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
-        }
-    }
-
-    private var emptyVaultSection: some View {
-        Section {
-            VStack(spacing: 12) {
-                Image(systemName: "archivebox")
-                    .font(.largeTitle)
-                    .foregroundStyle(.secondary)
-                Text("Kho cá nhân đang trống")
-                    .font(.headline)
-                Text("Lưu trang web để không mất URL khi đóng tab. Bạn cũng có thể gắn ảnh, video offline và lưới CCCLB cho từng trang.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                if let draft, let source {
-                    Button {
-                        importing = DraftImport(row: draft, source: source)
-                    } label: {
-                        Label("Bắt đầu với trang hiện tại", systemImage: "plus")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .padding(.top, 4)
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 20)
-        }
-    }
-
-    private func shelfRowCard(_ row: BrowserStore.Shelf) -> some View {
-        let info = VaultFormat.hostAndTail(for: row.url.rawValue)
-        let videoCount = row.media.filter(\.video).count
-        let imageCount = row.media.filter { !$0.video }.count
-        let gridCount = row.grids.count
-
-        return HStack(spacing: 12) {
-            rowThumbnail(row)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(info.host)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.blue)
-                    .lineLimit(1)
-
-                if !store.missingVaultFiles.isEmpty && !store.missingVaultFiles.isDisjoint(with: row.ids) {
-                    Label("Thiếu tệp", systemImage: "exclamationmark.triangle").foregroundStyle(.red)
-                }
-                if info.tail != info.host {
-                    Text(info.tail)
-                        .font(.caption)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                }
-
-                if let note = row.metadata.note, !note.isEmpty {
-                    Text(note)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
-                HStack(spacing: 8) {
-                    if row.media.contains(where: { $0.locator != nil }) || row.grids.contains(where: { $0.capture.locator != nil }) {
-                        Label("Stream", systemImage: "link")
-                    }
-                    if videoCount > 0 {
-                        Label("\(videoCount)", systemImage: "film")
-                    }
-                    if imageCount > 0 {
-                        Label("\(imageCount)", systemImage: "photo")
-                    }
-                    if gridCount > 0 {
-                        Label("\(gridCount)", systemImage: "square.grid.3x3")
-                    }
-                    if row.metadata.tagIDs != nil {
-                        Image(systemName: "tag")
-                    }
-                    if row.metadata.note != nil || !row.metadata.alternateNotes.isEmpty {
-                        Image(systemName: "note.text")
-                    }
-                    if row.saved != .distantPast {
-                        Spacer(minLength: 4)
-                        Text(row.saved, style: .date)
-                            .font(.caption2)
-                    }
-                }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+                .id(row.id)
+                .contextMenu { cellContextMenu(for: row) }
             }
         }
-        .padding(.vertical, 3)
+        .padding(.top, 2)
+        .padding(.bottom, isSelecting ? 72 : 16)
     }
 
     @ViewBuilder
-    private func rowThumbnail(_ row: BrowserStore.Shelf) -> some View {
-        let size = CGSize(width: 72, height: 54)
-        let picked = result.representatives[row.id]
-        if let grid = row.grids.first(where: { $0.id == picked }) {
-            VaultImage(store: store, asset: grid, maxDimension: 192)
-                .frame(width: size.width, height: size.height)
-                .background(Color(UIColor.tertiarySystemFill))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-        } else if let item = row.media.first(where: { $0.id == picked }) {
-            MediaThumb(store: store, item: item, size: size)
-        } else if let grid = row.grids.last {
-            VaultImage(store: store, asset: grid, maxDimension: 192)
-                .frame(width: size.width, height: size.height)
-                .background(Color(UIColor.tertiarySystemFill))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-        } else {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color.blue.opacity(0.10))
-                Image(systemName: "link")
-                    .font(.headline)
-                    .foregroundStyle(.blue)
+    private func cellContextMenu(for row: BrowserStore.Shelf) -> some View {
+        Button {
+            recordAnchor(for: row.id)
+            quickEditing = QuickEditTarget(row: row, focus: .tags)
+        } label: {
+            Label("Chỉnh tag", systemImage: "tag")
+        }
+        Button {
+            recordAnchor(for: row.id)
+            quickEditing = QuickEditTarget(row: row, focus: .note)
+        } label: {
+            Label("Sửa ghi chú", systemImage: "square.and.pencil")
+        }
+        Divider()
+        Button {
+            if !isSelecting { isSelecting = true }
+            toggleSelection(row.id)
+        } label: {
+            Label(chosen.contains(row.id) ? "Bỏ chọn" : "Chọn",
+                  systemImage: chosen.contains(row.id) ? "checkmark.circle" : "circle")
+        }
+        Button {
+            openSource(row.url)
+        } label: {
+            Label("Mở trang gốc", systemImage: "safari")
+        }
+        Button {
+            UIPasteboard.general.string = row.url.rawValue
+        } label: {
+            Label("Sao chép URL", systemImage: "doc.on.doc")
+        }
+        Divider()
+        Button(role: .destructive) {
+            deleting = row
+        } label: {
+            Label("Xóa khỏi Kho", systemImage: "trash")
+        }
+        .disabled(jobs.activeOwner == row.id)
+    }
+
+    private var quickFilterStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(quickFilters, id: \.self) { item in
+                    let selected = filterState.kind == item
+                    Button {
+                        filterState.kind = item
+                    } label: {
+                        Text(item)
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 7)
+                            .background(selected ? Color.accentColor : Color(UIColor.secondarySystemGroupedBackground), in: Capsule())
+                            .foregroundStyle(selected ? Color.white : Color.primary)
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(selected ? Color.clear : Color(UIColor.separator).opacity(0.28), lineWidth: 0.5)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if filterState.hasAdvancedActive {
+                    Button {
+                        filterState.resetFilters()
+                        query = ""
+                    } label: {
+                        Label("Xóa lọc", systemImage: "xmark.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
-            .frame(width: size.width, height: size.height)
+            .padding(.vertical, 1)
         }
     }
 
-    private var batchActions: some View {
-        let selection = visibleRows.filter { chosen.contains($0.id) }
-        return Menu("Đã chọn \(selection.count)") {
-            ForEach(store.tagCatalog) { tag in
-                Button("Gắn " + tag.name) { applyBatch(selection, .addTag(tag.id)) }
-                Button("Bỏ " + tag.name) { applyBatch(selection, .removeTag(tag.id)) }
+    private var summaryAndSortRow: some View {
+        HStack(spacing: 8) {
+            let count = visibleRows.count
+            let bytesText = VaultDisplayFormat.bytes(stats.filtered.summary.bytes)
+            HStack(spacing: 4) {
+                Text("\(count) trang · \(bytesText)")
+                    .font(.caption.weight(.medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if isFiltering {
+                    Text("(lọc)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
             }
-            Button("Bỏ chọn") { chosen = [] }
-            Button("Xóa các trang…", role: .destructive) { batchDeletion = selection }
+
+            Spacer(minLength: 6)
+
+            if order == .random {
+                Button(action: reshuffleRandom) {
+                    Label("Xáo lại", systemImage: "shuffle")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderless)
+            }
+
+            Menu {
+                ForEach(VaultQuery.Order.allCases, id: \.self) { item in
+                    Button {
+                        order = item
+                    } label: {
+                        if order == item {
+                            Label(item.rawValue, systemImage: "checkmark")
+                        } else {
+                            Text(item.rawValue)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(order.rawValue)
+                    Image(systemName: "chevron.down")
+                        .font(.caption2)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.primary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color(UIColor.secondarySystemGroupedBackground), in: Capsule())
+            }
         }
-        .confirmationDialog("Xóa vĩnh viễn \(batchDeletion.count) URL cùng media, thẻ và ghi chú? Giữ tab.",
-                            isPresented: Binding(get: { !batchDeletion.isEmpty }, set: { if !$0 { batchDeletion = [] } }),
-                            titleVisibility: .visible, presenting: batchDeletion) { rows in
-            Button("Xóa toàn bộ", role: .destructive) { applyBatch(rows, .erase) }
-            Button("Hủy", role: .cancel) {}
+        .padding(.horizontal, 2)
+    }
+
+    private var emptyVaultCard: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "archivebox")
+                .font(.largeTitle)
+                .foregroundStyle(.secondary)
+            Text("Kho cá nhân đang trống")
+                .font(.headline)
+            Text("Lưu trang web để không mất URL khi đóng tab. Bạn cũng có thể gắn ảnh, video offline và lưới CCCLB cho từng trang.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            if let draft, let source {
+                Button {
+                    importing = DraftImport(row: draft, source: source)
+                } label: {
+                    Label("Bắt đầu với trang hiện tại", systemImage: "plus")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .padding(.top, 4)
+            }
         }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 28)
+        .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var emptyFilteredCard: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .font(.title2)
+                .foregroundStyle(.secondary)
+            Text("Không có mục nào khớp bộ lọc hiện tại.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Button("Đặt lại bộ lọc") {
+                query = ""
+                filterState.resetFilters()
+            }
+            .font(.subheadline.weight(.semibold))
+            .buttonStyle(.bordered)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 28)
+        .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var batchActionBar: some View {
+        let selection = visibleRows.filter { chosen.contains($0.id) }
+        let lockedSelected = selection.contains { jobs.activeOwner == $0.id }
+        return HStack(spacing: 12) {
+            Text("Đã chọn \(selection.count)")
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+            Spacer()
+            Menu {
+                if store.tagCatalog.isEmpty {
+                    Button("Quản lý / tạo tag…") { showTagManager = true }
+                } else {
+                    ForEach(store.tagCatalog) { tag in
+                        Button {
+                            applyBatch(selection, .addTag(tag.id))
+                        } label: {
+                            Label("Gắn \(tag.name)", systemImage: "tag.fill")
+                        }
+                    }
+                    Divider()
+                    ForEach(store.tagCatalog) { tag in
+                        Button {
+                            applyBatch(selection, .removeTag(tag.id))
+                        } label: {
+                            Label("Bỏ \(tag.name)", systemImage: "tag.slash")
+                        }
+                    }
+                }
+            } label: {
+                Label("Tag", systemImage: "tag")
+                    .font(.subheadline.weight(.semibold))
+            }
+            .disabled(selection.isEmpty)
+
+            Button(role: .destructive) {
+                batchDeletion = selection
+            } label: {
+                Label("Xóa", systemImage: "trash")
+                    .font(.subheadline.weight(.semibold))
+            }
+            .disabled(selection.isEmpty || lockedSelected)
+
+            Button("Xong") {
+                isSelecting = false
+                chosen.removeAll()
+            }
+            .font(.subheadline.weight(.semibold))
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(.regularMaterial)
+        .overlay(alignment: .top) {
+            Divider()
+        }
+    }
+
+    private func saveCurrentURL() {
+        guard let source, source.matches(page()), let intent = store.resourceSaveIntent(for: source.tabID) else {
+            error = .stale
+            return
+        }
+        store.saveResource(intent) { result in
+            if case .failure = result { error = .catalog }
+            reload()
+        }
+    }
+
+    private func toggleSelection(_ id: ResourceID) {
+        if !chosen.insert(id).inserted { chosen.remove(id) }
+    }
+
+    private func recordAnchor(for id: ResourceID) {
+        scrollAnchorID = id
+        if let idx = visibleRows.firstIndex(where: { $0.id == id }) {
+            if idx + 1 < visibleRows.count {
+                fallbackAnchorID = visibleRows[idx + 1].id
+            } else if idx > 0 {
+                fallbackAnchorID = visibleRows[idx - 1].id
+            } else {
+                fallbackAnchorID = nil
+            }
+        }
+    }
+
+    private func reshuffleRandom() {
+        jobs.librarySeed = UUID()
+        applyFilter()
     }
 
     private func applyBatch(_ selection: [BrowserStore.Shelf], _ command: BrowserStore.ShelfBatch) {
         guard let first = selection.first else { return }
         store.changeShelf(first, .batch(selection, command)) { response in
             if case .failure(let issue) = response { error = issue }
-            else { chosen = [] }
+            else {
+                chosen.removeAll()
+                isSelecting = false
+            }
             reload()
         }
     }
 
     private func applyFilter() {
         queryTask?.cancel()
-        let request = VaultQuery(text: query, kind: filter, order: order, seed: seed)
+        let request = VaultQuery(
+            text: query,
+            scope: filterState.scope,
+            kind: filterState.kind,
+            domain: filterState.domain,
+            tags: filterState.tags,
+            hasNote: filterState.hasNote,
+            hasTags: filterState.hasTags,
+            duration: filterState.durationRange,
+            bytes: filterState.bytesRange,
+            saved: filterState.savedRange,
+            compressed: filterState.compressed,
+            order: order,
+            seed: seed
+        )
         let names = Dictionary(uniqueKeysWithValues: store.tagCatalog.map { ($0.id, $0.name) })
         let snapshot = rows
+        let missing = store.missingVaultFiles
         queryTask = Task { @MainActor in
             if !request.text.isEmpty { try? await Task.sleep(nanoseconds: 100_000_000) }
             guard !Task.isCancelled else { return }
-            let work = Task.detached(priority: .userInitiated) { request.evaluate(snapshot, names: names) }
-            let next = await withTaskCancellationHandler(operation: { await work.value }, onCancel: { work.cancel() })
+            let work = Task.detached(priority: .userInitiated) { () -> (VaultQuery.Result, VaultExtendedStats) in
+                let evaluated = request.evaluate(snapshot, names: names)
+                let computed = VaultExtendedStats.compute(
+                    allRows: snapshot,
+                    filteredRows: evaluated.rows,
+                    representatives: evaluated.representatives,
+                    missingFiles: missing
+                )
+                return (evaluated, computed)
+            }
+            let (next, nextStats) = await withTaskCancellationHandler(operation: { await work.value }, onCancel: { work.cancel() })
             guard !Task.isCancelled else { return }
             result = next
+            stats = nextStats
             visibleRows = next.rows
             chosen.formIntersection(next.rows.map(\.id))
         }
@@ -1062,18 +1347,20 @@ struct VaultImage: View {
     let asset: VaultAsset
     let maxDimension: Int
     let readImage: (VaultAsset) async throws -> Data
+    var cacheThumbnail: Bool = false
     @State private var zoom = false
     @State private var loaded: (Key, UIImage)?
     @State private var failed: (Key, VaultError)?
 
-    init(store: BrowserStore, asset: VaultAsset, maxDimension: Int) {
-        self.init(asset: asset, maxDimension: maxDimension, readImage: store.readVaultImage)
+    init(store: BrowserStore, asset: VaultAsset, maxDimension: Int, cacheThumbnail: Bool = false) {
+        self.init(asset: asset, maxDimension: maxDimension, readImage: store.readVaultImage, cacheThumbnail: cacheThumbnail)
     }
 
-    init(asset: VaultAsset, maxDimension: Int, readImage: @escaping (VaultAsset) async throws -> Data) {
+    init(asset: VaultAsset, maxDimension: Int, readImage: @escaping (VaultAsset) async throws -> Data, cacheThumbnail: Bool = false) {
         self.asset = asset
         self.maxDimension = maxDimension
         self.readImage = readImage
+        self.cacheThumbnail = cacheThumbnail
     }
 
     var body: some View {
@@ -1097,13 +1384,24 @@ struct VaultImage: View {
         .task(id: key) {
             guard loaded?.0 != key else { return }
             if failed?.0 == key { failed = nil }
+            let useCache = cacheThumbnail && maxDimension <= 512
+            if useCache, let cached = await VaultImageDecoder.shared.cachedImage(id: asset.id, maxDimension: maxDimension) {
+                guard !Task.isCancelled else { return }
+                loaded = (key, cached)
+                return
+            }
             do {
                 try Task.checkCancellation()
                 let jpeg = try await readImage(asset)
                 try Task.checkCancellation()
                 let frame = try await VaultImageDecoder.shared.decode(jpeg, maxDimension: maxDimension)
                 try Task.checkCancellation()
-                loaded = (key, UIImage(cgImage: frame))
+                let image = UIImage(cgImage: frame)
+                if useCache {
+                    let cost = frame.bytesPerRow * frame.height
+                    await VaultImageDecoder.shared.store(image, id: asset.id, maxDimension: maxDimension, cost: cost)
+                }
+                loaded = (key, image)
             } catch is CancellationError {
                 return
             } catch {
@@ -1114,8 +1412,52 @@ struct VaultImage: View {
     }
 }
 
+private final class VaultGridThumbCache {
+    static let shared = VaultGridThumbCache()
+    private let cache = NSCache<NSString, UIImage>()
+    private var memoryObserver: NSObjectProtocol?
+
+    private init() {
+        cache.countLimit = 60
+        cache.totalCostLimit = 10 * 1024 * 1024
+        memoryObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.cache.removeAllObjects()
+        }
+    }
+
+    deinit {
+        if let memoryObserver {
+            NotificationCenter.default.removeObserver(memoryObserver)
+        }
+    }
+
+    private func key(_ id: UUID, maxDimension: Int) -> NSString {
+        "\(id.uuidString)_\(maxDimension)" as NSString
+    }
+
+    func image(id: UUID, maxDimension: Int) -> UIImage? {
+        cache.object(forKey: key(id, maxDimension: maxDimension))
+    }
+
+    func store(_ image: UIImage, id: UUID, maxDimension: Int, cost: Int) {
+        cache.setObject(image, forKey: key(id, maxDimension: maxDimension), cost: max(1, cost))
+    }
+}
+
 private actor VaultImageDecoder {
     static let shared = VaultImageDecoder()
+
+    func cachedImage(id: UUID, maxDimension: Int) -> UIImage? {
+        VaultGridThumbCache.shared.image(id: id, maxDimension: maxDimension)
+    }
+
+    func store(_ image: UIImage, id: UUID, maxDimension: Int, cost: Int) {
+        VaultGridThumbCache.shared.store(image, id: id, maxDimension: maxDimension, cost: cost)
+    }
 
     func decode(_ jpeg: Data, maxDimension: Int) throws -> CGImage {
         try Task.checkCancellation()
