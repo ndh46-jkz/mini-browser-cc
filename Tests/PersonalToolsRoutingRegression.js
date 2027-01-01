@@ -88,3 +88,37 @@ assert.match(vault, /apply\(\.merge\(proposal\.target\), on: proposal\.source\)/
 assert.match(vault, /apply\(\.erase, on: targetRow\)/);
 assert.doesNotMatch(vault, /Button\(action: onToggleSelect\)/);
 console.log('GE-03 compile-safety and snapshot-pinning checks passed');
+
+// GE-04 CCCLB native UI and Cấu hình thực disclosure checks.
+const ccclbView = read('CCCLBWorkspaceView');
+assert.match(ccclbView, /@AppStorage\("ccclb\.actual\.expanded"\)/);
+assert.match(ccclbView, /Picker\("Số khung"/);
+assert.match(ccclbView, /Picker\("Bố cục"/);
+assert.match(ccclbView, /Text\("Auto"\)\.tag\("auto"\)/);
+assert.match(ccclbView, /Text\("Ngang"\)\.tag\("landscape"\)/);
+assert.match(ccclbView, /Text\("Dọc"\)\.tag\("portrait"\)/);
+assert.match(ccclbView, /controller\.layout == "embedded"/);
+assert.match(ccclbView, /controller\.cropInset = enabled \? 0\.15 : 0\.0/);
+assert.match(ccclbView, /Button\("Dừng lấy khung", role: \.destructive/);
+assert.match(ccclbView, /showsPlayer \? "Thu nhỏ" : "Xong"/);
+assert.match(ccclbView, /Button\("Bỏ ảnh tạm", role: \.destructive/);
+assert.match(ccclbView, /"Lưu ảnh vào Kho"/);
+assert.match(ccclbView, /"Cấu hình thực"/);
+assert.match(ccclbView, /"Phương án thực tế"/);
+assert.match(ccclbView, /"URL stream"/);
+assert.match(ccclbView, /"URL web"/);
+assert.match(ccclbView, /!controller\.firstImage && \(controller\.progress == 0 \|\| controller\.stage != "Đang chờ khung đầu…"\)/);
+assert.doesNotMatch(ccclbView, /Xem kết quả minh họa|regularMaterial|clearTrace|testCase|LabArchive/);
+console.log('GE-04 CCCLB native UI and actual config disclosure checks passed');
+assert.match(ccclbView, /webURL: preview\.sourcePage\?\.rawValue/);
+assert.doesNotMatch(ccclbView, /webURL: preview\.sourcePage\.rawValue/);
+assert.match(ccclbView, /CCCLBResultOptionsSection\(/);
+assert.match(ccclbView, /Button\("Làm lại toàn bộ", action: onRetrySame\)/);
+assert.match(ccclbView, /if let row = rows\.first\(where: \{ \$0\.previous == true && \$0\.available \}\)/);
+assert.match(ccclbView, /if availableRows\.count == 1/);
+assert.match(ccclbView, /row\.available, controller\.unavailable\(row\) == nil/);
+assert.match(ccclbView, /actualAction == "crop" \? "Ghép lại gần nhất" : "Ghép ảnh"/);
+assert.match(ccclbView, /return "Chưa xác định"/);
+assert.match(ccclbView, /let version = String\(raw\.dropFirst\("ccclb-hls-"\.count\)\)/);
+assert.match(ccclbView, /samples\.first\?\.event\.hasPrefix\("avFallback "\) == true/);
+assert.match(ccclbView, /guard let engineEvent = samples\.first\(where: \{ \$0\.event\.hasPrefix\("engine "\) \}\)\?\.event else \{/);
