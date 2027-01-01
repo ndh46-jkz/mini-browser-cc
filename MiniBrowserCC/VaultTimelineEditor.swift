@@ -44,7 +44,7 @@ enum VaultFormat {
     }
 }
 
-struct VaultTimelineEditor: View {
+struct VaultTimelineEditor<Footer: View>: View {
     let duration: Double
     let sourceBytes: Int
     let player: AVPlayer?
@@ -55,11 +55,14 @@ struct VaultTimelineEditor: View {
     @Binding var compress: Bool
     @Binding var keep: Bool
     let running: Bool
+    let occupied: Bool
+    let resetToken: Int
     let onPreviewRange: (Double, Double) -> Void
     let onPreviewSeam: (ClipInterval, ClipInterval) -> Void
     let onSeekLive: (Double) -> Void
     let onSeekExact: (Double) -> Void
     let onCommit: () -> Void
+    @ViewBuilder let footer: () -> Footer
 
     enum HandleSide { case start, end }
 
@@ -75,10 +78,51 @@ struct VaultTimelineEditor: View {
     @State private var lastDragX: CGFloat = 0
     @State private var lastSeekClock: TimeInterval = 0
     @State private var confirmReplace = false
+    @State private var didInitialize = false
 
     private let minSegmentLength: Double = 1.0
     private let trackHeight: CGFloat = 52
     private let handleWidth: CGFloat = 20
+
+    init(
+        duration: Double,
+        sourceBytes: Int,
+        player: AVPlayer?,
+        ranges: Binding<[ClipInterval]>,
+        remove: Binding<Bool>,
+        split: Binding<Bool>,
+        high: Binding<Bool>,
+        compress: Binding<Bool>,
+        keep: Binding<Bool>,
+        running: Bool,
+        occupied: Bool = false,
+        resetToken: Int = 0,
+        onPreviewRange: @escaping (Double, Double) -> Void,
+        onPreviewSeam: @escaping (ClipInterval, ClipInterval) -> Void,
+        onSeekLive: @escaping (Double) -> Void,
+        onSeekExact: @escaping (Double) -> Void,
+        onCommit: @escaping () -> Void,
+        @ViewBuilder footer: @escaping () -> Footer
+    ) {
+        self.duration = duration
+        self.sourceBytes = sourceBytes
+        self.player = player
+        self._ranges = ranges
+        self._remove = remove
+        self._split = split
+        self._high = high
+        self._compress = compress
+        self._keep = keep
+        self.running = running
+        self.occupied = occupied
+        self.resetToken = resetToken
+        self.onPreviewRange = onPreviewRange
+        self.onPreviewSeam = onPreviewSeam
+        self.onSeekLive = onSeekLive
+        self.onSeekExact = onSeekExact
+        self.onCommit = onCommit
+        self.footer = footer
+    }
 
     private var effectiveMinLength: Double {
         min(minSegmentLength, max(duration, 0.1))
@@ -135,26 +179,58 @@ struct VaultTimelineEditor: View {
         return nil
     }
 
+    private func estimatedBytes(for seconds: Double) -> Double? {
+        guard duration.isFinite, duration > 0, seconds.isFinite, seconds >= 0, sourceBytes > 0 else { return nil }
+        return Double(sourceBytes) * seconds / duration
+    }
+
     var body: some View {
         let keptParts = try? ClipInterval.timeline(ranges, duration: duration, removing: remove)
         let keptDuration = keptParts?.reduce(0) { $0 + $1.end - $1.start } ?? 0
 
-        VStack(alignment: .leading, spacing: 14) {
-            modeHeader
-            timelineCard
-            if let idx = activeIndex, ranges.indices.contains(idx) {
-                selectedSegmentControls(index: idx, keptParts: keptParts)
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 10) {
+                modeHeader
+                timelineCard
             }
-            outputOptionsCard(keptParts: keptParts, keptDuration: keptDuration)
+            .padding(.horizontal)
+            .disabled(running)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let idx = activeIndex, ranges.indices.contains(idx) {
+                        selectedSegmentControls(index: idx, keptParts: keptParts)
+                            .disabled(running)
+                    }
+                    outputOptionsCard(keptParts: keptParts, keptDuration: keptDuration)
+                        .disabled(running)
+                    footer()
+                }
+                .padding(.horizontal)
+                .padding(.bottom, 20)
+            }
         }
-        .disabled(running)
         .onAppear {
-            if selectedID == nil { selectedID = ranges.first?.id }
-            if let first = ranges.first { zoomCenter = first.start }
+            if !didInitialize {
+                didInitialize = true
+                if selectedID == nil { selectedID = ranges.first?.id }
+                if let first = ranges.first { zoomCenter = first.start }
+            }
         }
         .onDisappear {
             zoomTask?.cancel()
             zoomTask = nil
+        }
+        .onChange(of: resetToken) { _ in
+            zoomTask?.cancel()
+            zoomTask = nil
+            isDragging = false
+            isZoomed = false
+            manualZoom = false
+            scrubbingTime = nil
+            activeHandle = .start
+            selectedID = ranges.first?.id
+            zoomCenter = ranges.first?.start ?? 0
         }
         .onChange(of: ranges.count) { _ in
             if let selectedID, ranges.contains(where: { $0.id == selectedID }) { return }
@@ -165,7 +241,7 @@ struct VaultTimelineEditor: View {
             isPresented: $confirmReplace,
             titleVisibility: .visible
         ) {
-            Button("Lưu và thay bản cũ", role: .destructive) { onCommit() }
+            Button("Lưu và thay bản gốc", role: .destructive) { onCommit() }
             Button("Hủy", role: .cancel) {}
         }
     }
@@ -193,8 +269,10 @@ struct VaultTimelineEditor: View {
                                     .font(.caption.weight(.semibold))
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 7)
-                                    .background(isSelected ? Color.accentColor : Color(UIColor.tertiarySystemFill),
-                                                in: Capsule())
+                                    .background(
+                                        isSelected ? (remove ? Color.red : Color.green) : Color(UIColor.tertiarySystemFill),
+                                        in: Capsule()
+                                    )
                                     .foregroundStyle(isSelected ? Color.white : Color.primary)
                             }
                             .buttonStyle(.plain)
@@ -229,7 +307,7 @@ struct VaultTimelineEditor: View {
         let win = visibleWindow
         let span = max(win.upper - win.lower, 0.1)
 
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 if let scrubbingTime {
                     Label(VaultFormat.clock(scrubbingTime), systemImage: "scope")
@@ -308,13 +386,14 @@ struct VaultTimelineEditor: View {
                             let leftX = xForTime(seg.start)
                             let rightX = xForTime(seg.end)
                             let segWidth = max(rightX - leftX, 4)
+                            let segColor: Color = remove ? .red : .green
 
                             RoundedRectangle(cornerRadius: 6)
-                                .fill(remove ? Color.red.opacity(isSelected ? 0.45 : 0.30) : Color.accentColor.opacity(isSelected ? 0.38 : 0.22))
+                                .fill(segColor.opacity(isSelected ? 0.42 : 0.26))
                                 .frame(width: segWidth, height: trackHeight - 6)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 6)
-                                        .strokeBorder(isSelected ? (remove ? Color.red : Color.accentColor) : Color.clear,
+                                        .strokeBorder(isSelected ? segColor : Color.clear,
                                                       lineWidth: isSelected ? 2.5 : 0)
                                 )
                                 .offset(x: leftX)
@@ -325,9 +404,9 @@ struct VaultTimelineEditor: View {
                                 }
 
                             if isSelected {
-                                handleView(side: .start, x: leftX - handleWidth, color: remove ? .red : .accentColor)
+                                handleView(side: .start, x: leftX - handleWidth, color: segColor)
                                     .gesture(dragGesture(for: idx, side: .start, timeForX: timeForX))
-                                handleView(side: .end, x: rightX, color: remove ? .red : .accentColor)
+                                handleView(side: .end, x: rightX, color: segColor)
                                     .gesture(dragGesture(for: idx, side: .end, timeForX: timeForX))
                             }
                         }
@@ -583,60 +662,141 @@ struct VaultTimelineEditor: View {
     private func outputOptionsCard(keptParts: [ClipInterval]?, keptDuration: Double) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             if let keptParts {
-                HStack(spacing: 8) {
-                    Image(systemName: split ? "scissors" : "film.stack")
-                        .foregroundStyle(Color.accentColor)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(split
-                             ? "Tách thành \(keptParts.count) tệp riêng · \(VaultFormat.clock(keptDuration))"
-                             : "Ghép \(keptParts.count) đoạn thành 1 video · \(VaultFormat.clock(keptDuration))")
-                            .font(.subheadline.weight(.semibold))
-                        Text(String(format: "Ước tính ~%.2f MB", Double(sourceBytes) * keptDuration / duration / 1e6))
-                        if split {
-                            ForEach(keptParts) { part in
-                                Text(String(format: "~%.2f MB · %.1f s", Double(sourceBytes) * (part.end - part.start) / duration / 1e6, part.end - part.start))
-                            }
-                        }
-                        Text(remove ? "Bỏ các khoảng đỏ, giữ phần còn lại." : "Chỉ giữ các đoạn đã chọn.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                }
-                .padding(10)
-                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                estimateSummaryCard(keptParts: keptParts, keptDuration: keptDuration)
             } else {
                 Label("Các khoảng không được chồng nhau và phải còn ít nhất 1 giây nội dung.", systemImage: "exclamationmark.triangle")
                     .font(.caption)
                     .foregroundStyle(.red)
             }
 
-            Toggle("Tách riêng từng đoạn giữ lại", isOn: $split)
-                .font(.subheadline)
-            Toggle("Giữ cả bản gốc", isOn: $keep)
-                .font(.subheadline)
-            Toggle("Nén lại khi xuất", isOn: $compress)
-                .font(.subheadline)
-            if compress {
-                Toggle("Ưu tiên chất lượng khi nén", isOn: $high)
+            VStack(spacing: 12) {
+                Toggle("Tách riêng từng đoạn giữ lại", isOn: $split)
                     .font(.subheadline)
-            } else {
-                Text("Chỉ xuất khi có thể cắt mà không nén lại. Nếu không thể xuất, video gốc vẫn được giữ.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                Toggle("Giữ cả bản gốc", isOn: $keep)
+                    .font(.subheadline)
+                Toggle("Nén lại khi xuất", isOn: $compress)
+                    .font(.subheadline)
+                if compress {
+                    Toggle("Ưu tiên chất lượng khi nén", isOn: $high)
+                        .font(.subheadline)
+                } else {
+                    Text("Chỉ xuất khi có thể cắt mà không nén lại. Nếu không thể xuất, video gốc vẫn được giữ.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
+            .padding(12)
+            .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
 
             if keptParts != nil {
                 Button {
                     if keep { onCommit() } else { confirmReplace = true }
                 } label: {
-                    Text(keep ? "Xuất bản mới vào Kho" : "Xuất và thay bản gốc…")
+                    Text(keep ? "Lưu video mới" : "Lưu và thay bản gốc")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(running || occupied)
             }
+        }
+    }
+
+    private func estimateSummaryCard(keptParts: [ClipInterval], keptDuration: Double) -> some View {
+        let totalEstimate = estimatedBytes(for: keptDuration)
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: split ? "scissors" : "film.stack")
+                .foregroundStyle(Color.accentColor)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(split
+                     ? "Tách thành \(keptParts.count) tệp riêng · \(VaultFormat.clock(keptDuration))"
+                     : "Ghép \(keptParts.count) đoạn thành 1 video · \(VaultFormat.clock(keptDuration))")
+                    .font(.subheadline.weight(.semibold))
+
+                if let totalEstimate {
+                    Text(String(format: "Tổng ước tính ~%.2f MB", totalEstimate / 1e6))
+                        .font(.caption.monospacedDigit())
+                } else {
+                    Text("Chưa đủ metadata để ước tính dung lượng.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if split {
+                    ForEach(Array(keptParts.enumerated()), id: \.element.id) { idx, part in
+                        let segDuration = max(0, part.end - part.start)
+                        if let segBytes = estimatedBytes(for: segDuration) {
+                            Text(String(format: "Tệp %d: ~%.2f MB · %@", idx + 1, segBytes / 1e6, VaultFormat.clock(segDuration)))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text(String(format: "Tệp %d: %@", idx + 1, VaultFormat.clock(segDuration)))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Text(remove ? "Bỏ các khoảng đỏ, giữ phần xanh còn lại." : "Chỉ giữ các đoạn xanh đã chọn.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(
+                    compress
+                        ? "Ước tính theo bitrate trung bình hiện tại; dung lượng thực tế khi nén lại/VBR có thể khác."
+                        : "Ước tính theo bitrate trung bình hiện tại; dung lượng thực tế có thể khác với nguồn VBR."
+                )
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(10)
+        .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+extension VaultTimelineEditor where Footer == EmptyView {
+    init(
+        duration: Double,
+        sourceBytes: Int,
+        player: AVPlayer?,
+        ranges: Binding<[ClipInterval]>,
+        remove: Binding<Bool>,
+        split: Binding<Bool>,
+        high: Binding<Bool>,
+        compress: Binding<Bool>,
+        keep: Binding<Bool>,
+        running: Bool,
+        occupied: Bool = false,
+        resetToken: Int = 0,
+        onPreviewRange: @escaping (Double, Double) -> Void,
+        onPreviewSeam: @escaping (ClipInterval, ClipInterval) -> Void,
+        onSeekLive: @escaping (Double) -> Void,
+        onSeekExact: @escaping (Double) -> Void,
+        onCommit: @escaping () -> Void
+    ) {
+        self.init(
+            duration: duration,
+            sourceBytes: sourceBytes,
+            player: player,
+            ranges: ranges,
+            remove: remove,
+            split: split,
+            high: high,
+            compress: compress,
+            keep: keep,
+            running: running,
+            occupied: occupied,
+            resetToken: resetToken,
+            onPreviewRange: onPreviewRange,
+            onPreviewSeam: onPreviewSeam,
+            onSeekLive: onSeekLive,
+            onSeekExact: onSeekExact,
+            onCommit: onCommit
+        ) {
+            EmptyView()
         }
     }
 }

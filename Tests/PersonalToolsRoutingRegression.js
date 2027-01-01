@@ -154,3 +154,74 @@ assert.match(vaultJobs, /"URL stream mục \\\(index \+ 1\)"/);
 // Photos/Files intake keeps separate default mode for AlbumView.
 assert.match(mediaIntake, /var downloaderLayout = false/);
 console.log('GE-05 downloader single-selection, completion, evidence-progress and batch checks passed');
+
+// GE-06 Video viewer & editor native checks (player continuity, public AVKit only,
+// provenance separation, snapshot-pinned move/delete, scoped swipe-back, native toggles & CTA).
+const mediaDetail = read('LocalMediaDetail');
+const timelineEditor = read('VaultTimelineEditor');
+// 1. Viewer: aspect fit, speeds 0.5x-2x preserved, fullscreen button unobstructed, public AVKit only.
+assert.match(mediaDetail, /controller\.videoGravity = \.resizeAspect/);
+assert.match(mediaDetail, /controller\.speeds = \[0\.5, 1, 1\.25, 1\.5, 2\]\.map/);
+assert.match(mediaDetail, /\.overlay\(alignment: \.bottomTrailing\)/);
+assert.match(mediaDetail, /\.padding\(\.bottom, 52\)/);
+assert.doesNotMatch(mediaDetail, /_fullScreen|perform\(Selector|NSSelectorFromString|value\(forKey:/);
+// 2. Single CTA, no persistent VaultJobStatus when idle, real compression card, provenance URL + copy.
+assert.match(mediaDetail, /if jobs\.running \|\| jobs\.occupied \|\| showEditOutcome/);
+assert.match(mediaDetail, /Label\("Cắt \/ ghép video", systemImage: "scissors"\)/);
+assert.match(mediaDetail, /item\.parent == nil,[\s\S]*item\.compression == \.compressed/);
+assert.match(mediaDetail, /label: "URL web lúc lưu",[\s\S]*value: item\.source\.rawValue/);
+assert.match(mediaDetail, /label: "URL stream \/ media gốc",[\s\S]*value: locator\.rawValue/);
+assert.match(mediaDetail, /copiedField == fieldID \? "Đã chép" : "Sao chép"/);
+// 3. Native trailing menu with snapshot-pinned move/delete; no fullscreen/editor/provenance in menu.
+const trailingMenu = mediaDetail.split('private var trailingMenu:')[1].split('private func loadPreview')[0];
+assert.match(trailingMenu, /"Chia sẻ \/ Xuất video"/);
+assert.match(trailingMenu, /"Chuyển sang trang khác trong Kho"/);
+assert.match(trailingMenu, /"Sao chép URL stream"/);
+assert.match(trailingMenu, /"Về trang nguồn"/);
+assert.match(trailingMenu, /"Xóa video khỏi Kho"/);
+assert.doesNotMatch(trailingMenu, /Toàn màn hình|Cắt \/ ghép|Thông tin & nguồn lưu/);
+assert.match(mediaDetail, /struct MediaActionSnapshot: Identifiable/);
+assert.match(mediaDetail, /change\(\.move\(\[snapshot\.mediaID\], target\), on: snapshot\.source\)/);
+assert.match(mediaDetail, /change\(\.remove\(\[snapshot\.mediaID\]\), on: snapshot\.source\)/);
+assert.match(mediaDetail, /liveSource\.ids == snapshot\.source\.ids/);
+// 4. Editor workspace: scoped swipe-back disabler, native segmented/toggles, green/red, estimates, CTA.
+assert.match(mediaDetail, /struct ScopedInteractivePopDisabler:/);
+assert.match(mediaDetail, /\.background\(ScopedInteractivePopDisabler\(\)\)/);
+assert.match(mediaDetail, /Text\("Cắt \/ ghép video"\)/);
+assert.match(mediaDetail, /@State private var split = false/);
+assert.match(mediaDetail, /@State private var keep = false/);
+assert.match(mediaDetail, /@State private var compress = false/);
+assert.match(timelineEditor, /let segColor: Color = remove \? \.red : \.green/);
+assert.match(timelineEditor, /Picker\("Chế độ đoạn", selection: \$remove\)/);
+assert.match(timelineEditor, /Text\("Giữ đoạn đã chọn"\)\.tag\(false\)/);
+assert.match(timelineEditor, /Text\("Bỏ khoảng đã chọn"\)\.tag\(true\)/);
+assert.match(timelineEditor, /Toggle\("Tách riêng từng đoạn giữ lại", isOn: \$split\)/);
+assert.match(timelineEditor, /Toggle\("Giữ cả bản gốc", isOn: \$keep\)/);
+assert.match(timelineEditor, /Toggle\("Nén lại khi xuất", isOn: \$compress\)/);
+assert.match(timelineEditor, /keep \? "Lưu video mới" : "Lưu và thay bản gốc"/);
+assert.match(timelineEditor, /Button\("Lưu và thay bản gốc", role: \.destructive\)/);
+assert.match(timelineEditor, /"Tổng ước tính ~%\.2f MB"/);
+assert.match(timelineEditor, /"Tệp %d: ~%\.2f MB · %@"/);
+assert.doesNotMatch(timelineEditor, /AVAssetImageGenerator|thumbnailStrip/);
+console.log('GE-06 video viewer, continuity, snapshot pinning and native editor checks passed');
+
+// GE-06 review fixes: scoped edit outcome/error/reject feedback, interactive footer,
+// resetToken for 1->1 segment reset, main-actor dismantle cleanup, and VBR warning always shown.
+assert.match(mediaDetail, /@State private var activeEditPresentation: UUID\?/);
+assert.match(mediaDetail, /jobs\.completedImport == editID && jobs\.result != nil/);
+assert.match(mediaDetail, /if !jobs\.running \{[\s\S]*activeEditPresentation = nil/);
+assert.match(mediaDetail, /presentation: presentationID\)/);
+assert.match(mediaDetail, /if !editError\.isEmpty && !jobs\.running && !jobs\.occupied/);
+assert.match(mediaDetail, /editorResetToken \+= 1/);
+assert.match(mediaDetail, /static func dismantleUIViewController\(/);
+const popGuard = mediaDetail.split('struct ScopedInteractivePopDisabler:')[1];
+assert.doesNotMatch(popGuard, /deinit\s*\{/);
+assert.match(timelineEditor, /let occupied: Bool/);
+assert.match(timelineEditor, /let resetToken: Int/);
+assert.match(timelineEditor, /if !didInitialize \{/);
+assert.match(timelineEditor, /\.onChange\(of: resetToken\)/);
+assert.match(timelineEditor, /\.disabled\(running \|\| occupied\)/);
+assert.match(timelineEditor, /footer\(\)\s*\}/);
+assert.doesNotMatch(timelineEditor, /\}\s*\.disabled\(running\)\s*\.onAppear/);
+assert.match(timelineEditor, /dung lượng thực tế có thể khác với nguồn VBR\./);
+console.log('GE-06 review fix checks (outcome/reject, interactive footer, resetToken, dismantle, VBR) passed');
