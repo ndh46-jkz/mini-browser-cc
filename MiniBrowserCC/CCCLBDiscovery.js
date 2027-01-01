@@ -4,6 +4,7 @@ function clear(snapshot) {
     if (!snapshot || snapshot !== root[snapshot.slot]) return;
     clearTimeout(snapshot.expiry);
     snapshot.cancelWait?.();
+    snapshot.done?.();
     stopObserving(snapshot);
     snapshot.restore?.();
     snapshot.entries = [];
@@ -37,7 +38,8 @@ function media(raw, base, type = '', attached = false) {
         const mime = type.split(';')[0].trim().toLowerCase();
         const kind = /\.m3u8(?:\/|$)/.test(path) || ['application/vnd.apple.mpegurl', 'application/x-mpegurl',
             'audio/mpegurl', 'audio/x-mpegurl'].includes(mime) ? 'HLS' :
-            /\.mp4(?:\/|$)/.test(path) || mime === 'video/mp4' ? 'MP4' :
+            /\.(?:mp4|mov|m4v)(?:\/|$)/.test(path) || ['video/mp4','video/quicktime'].includes(mime) ||
+            (attached && !mime && !/\.(?:webm|mp3|m4a|ogg|wav|mpd)$/.test(path)) ? 'MP4' :
             attached || /\.(?:webm|m4v|mov|mp3|m4a|ogg|wav|mpd)$/.test(path) ? 'other' : '';
         const absolute = /^https?:\/\//i.test(raw) && raw === raw.trim() && !/[\u0000-\u001f\u007f]/.test(raw);
         return kind ? { url: absolute ? raw : url.href, kind } : null;
@@ -46,7 +48,7 @@ function media(raw, base, type = '', attached = false) {
 
 const initial = new WeakMap();
 function remember(video, doc) {
-    if (mode !== 'capture' || initial.has(video)) return;
+    if (initial.has(video)) return;
     const sample = {};
     for (const [key, value] of Object.entries({
         paused: typeof video.paused === 'boolean' ? +video.paused : null,
@@ -193,7 +195,7 @@ function inspect(match, job) {
         }
         // A completed request observed in this exact document can outlive
         // the page's timing buffer. The snapshot retains only the selected URL.
-        if (mode === 'confirm' && match && (match.evidence === 'network' || match.evidence === 'timing') && !excluded.has(match.url))
+        if (match && (match.evidence === 'network' || match.evidence === 'timing') && !excluded.has(match.url))
             add(match.url, match.evidence, 5, undefined, match.kind === 'HLS' ? 'application/x-mpegurl' : 'video/mp4');
 
         // Serialized outerHTML can allocate the entire DOM. Inspect bounded HTML
@@ -268,6 +270,33 @@ clear(root[slot]);
 const snapshot = { slot, token, identity, entries: [], expiry: null, cancelWait: null, observers: new Map() };
 root[slot] = snapshot;
 snapshot.expiry = setTimeout(() => clear(snapshot), mode === 'capture' ? 305_000 : 120_000);
+// Borrow only display candidates. Confirmation still checks the selected
+// element, frame chain and locator in the live document.
+snapshot.created = Date.now();
+snapshot.document = new WeakRef(document);
+snapshot.filters = JSON.stringify(blockedPatterns);
+if (mode === 'links') snapshot.ready = new Promise(resolve => { snapshot.done = resolve; });
+const links = root.mediaLinkJob;
+if (mode === 'capture' && !(typeof activeScan !== 'undefined' && activeScan) && links && !links.borrowed && Date.now() - links.created < 30000 &&
+    links.document.deref() === document && links.filters === JSON.stringify(blockedPatterns) && links.identity.every((value, i) => value === identity[i])) {
+    await links.ready;
+    if (!current() || root[slot] !== snapshot) return null;
+    const rows = links.entries.filter(entry => entry.capture && entry.doc.deref() &&
+        !blockedPatterns.some(pattern => pattern && entry.url.toLowerCase().includes(pattern.toLowerCase())) &&
+        (!entry.node || (entry.node.deref()?.currentSrc || '') === entry.playerSource));
+    if (rows.length && links === root.mediaLinkJob && rows.some(entry => entry.strong)) {
+        links.borrowed = true;
+        snapshot.entries = rows;
+        snapshot.cancelWait = null;
+        return {href, activation:'off', counts:links.counts, rows:rows.map((entry, index) => {
+            const {kind, duration, width, height, evidence, url, chain, playing} = entry;
+            const node = entry.node?.deref();
+            if (node) remember(node, entry.doc.deref());
+            return {kind, duration, width, height, evidence, index, nested:chain.length > 0,
+                playing, initial:initial.get(node) ?? null, previous:typeof previousURL !== 'undefined' && previousURL === url};
+        })};
+    }
+}
 let entries = inspect(undefined, snapshot);
 let activation = 'off';
 if (mode === 'capture' && typeof activeScan !== 'undefined' && activeScan) {
@@ -315,6 +344,8 @@ if (mode === 'links') {
         ...entry, node: node ? new WeakRef(node) : null, sourceNode: sourceNode ? new WeakRef(sourceNode) : null,
         doc: new WeakRef(doc), chain: chain.map(frame => new WeakRef(frame))
     }));
+    snapshot.counts = counts;
+    snapshot.done();
     return { href, counts, urls: entries.map(entry => entry.url),
         scores: entries.map(entry => Math.round(entry.score)), playing: entries.map(entry => +entry.playing) };
 }

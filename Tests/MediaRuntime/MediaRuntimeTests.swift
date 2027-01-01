@@ -395,8 +395,7 @@ final class MediaRuntimeTests: XCTestCase {
         XCTAssertEqual(denied.trace.filter { $0.hasPrefix("boot ") }.count, 1)
     }
 
-    // Controlled experiment only. The candidate app does not use AVFoundation
-    // for network capture or substitute it when the server denies access.
+    // Exercise the production sampler and bundled TS bridge on local fixtures.
     func testAVFoundationLocalMP4Feasibility() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForResource = 8
@@ -410,6 +409,26 @@ final class MediaRuntimeTests: XCTestCase {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
         try bytes.write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
+        let payload = try await NativeFrames.sample(file, count: 16)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any])
+        let tiles = try XCTUnwrap(object["tiles"] as? [[String: Any]])
+        XCTAssertEqual(tiles.count, 16)
+        XCTAssertEqual(tiles.first?["status"] as? String, "valid")
+        let target = try XCTUnwrap(object["duration"] as? Double) * 0.05
+        XCTAssertEqual(try XCTUnwrap(tiles.first?["time"] as? Double), target, accuracy: 0.25)
+        let mux = try HLSTransmux()
+        var movie = Data()
+        for i in 0..<3 {
+            let (segment, _) = try await session.data(from: URL(string: fixture + "/fixture\(i).ts")!)
+            let part = file.appendingPathExtension("ts")
+            try segment.write(to: part)
+            defer { try? FileManager.default.removeItem(at: part) }
+            movie.append(try mux.convert(part))
+        }
+        let converted = file.deletingPathExtension().appendingPathExtension("converted.mp4")
+        try movie.write(to: converted)
+        defer { try? FileManager.default.removeItem(at: converted) }
+        XCTAssertGreaterThan(try VaultEngine.video(converted).duration.seconds, 5)
         let asset = AVURLAsset(url: file)
         let protected = try await asset.load(.hasProtectedContent)
         let seconds = try await asset.load(.duration).seconds

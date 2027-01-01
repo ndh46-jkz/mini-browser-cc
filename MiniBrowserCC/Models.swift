@@ -6699,7 +6699,7 @@ extension BrowserStore {
         let partial = directory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: partial) }
         _ = try DataBackup.create(at: partial, state: state, catalog: catalog, source: VaultStorage(documents: directory),
-                                  version: "2.3.1", build: "2030100", cancellation: DataOperationCancellation(),
+                                  version: "2.4.0", build: "2040000", cancellation: DataOperationCancellation(),
                                   decode: backupCatalog)
         try FileManager.default.moveItem(at: partial, to: destination)
     }

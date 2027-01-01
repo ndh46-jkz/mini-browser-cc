@@ -37,6 +37,8 @@ final class VaultJobs: ObservableObject {
     }
     @Published var running = false
     @Published var revision = 0
+    @Published private(set) var completedImport: UUID?
+    @Published private(set) var staleImport: UUID?
     private var task: Task<Void, Never>?
     private var token: DataOperationCancellation?
     private var operation: UUID?
@@ -289,7 +291,7 @@ final class VaultJobs: ObservableObject {
         }
     }
 
-    func start(_ input: Input, row: BrowserStore.Shelf, store: BrowserStore) {
+    func start(_ input: Input, row: BrowserStore.Shelf, store: BrowserStore, presentation: UUID? = nil) {
         guard !running else { return }
         guard !occupied else { status = "Cần xử lý kết quả đang chờ trong Kho."; return }
         guard store.beginProduction(row.id) else { status = VaultError.busy.message; return }
@@ -309,13 +311,22 @@ final class VaultJobs: ObservableObject {
                     self?.progress = value
                 }
             }
-            let (outputs, replaced, skipped) = try await input.produce(engine, store: store)
+            let produced: ([VaultEngine.Output], UUID?, [Int])
+            do { produced = try await input.produce(engine, store: store) }
+            catch {
+                if let issue = error as? MediaIssue, [.unauthorized, .forbidden, .expired].contains(issue) {
+                    staleImport = presentation
+                }
+                throw error
+            }
+            let (outputs, replaced, skipped) = produced
             operation = nil
             let receipt = PendingMedia(row: row, outputs: outputs, replacing: replaced, skipped: skipped)
             pending = receipt
             try receipt.persist(in: folder)
             try Task.checkCancellation()
             try await commit(receipt, store: store, owner: nil, timing: timing)
+            completedImport = presentation
         }
     }
 }
@@ -400,6 +411,8 @@ struct VaultJobStatus: View {
 }
 
 struct VaultImportView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var presentation = UUID()
     let store: BrowserStore
     let row: BrowserStore.Shelf
     var authorized: () -> Bool = { true }
@@ -498,7 +511,7 @@ struct VaultImportView: View {
                         Text(verbatim: raw).font(.caption).textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                         if info.isHLS {
-                            Label("HLS chỉ hỗ trợ VOD fMP4 đơn, không mã hóa.", systemImage: "exclamationmark.triangle")
+                            Label("HLS VOD · fMP4 hoặc TS H.264/AAC, không mã hóa.", systemImage: "exclamationmark.triangle")
                                 .font(.caption2)
                                 .foregroundStyle(.orange)
                         }
@@ -552,12 +565,18 @@ struct VaultImportView: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                Text("HTTPS · ảnh tĩnh, MP4, HLS fMP4 đơn. Cookie chỉ dùng khi dò cùng nguồn.")
+                Text("HTTPS · ảnh tĩnh, MP4, HLS VOD. Dùng cookie phù hợp với từng máy chủ khi chọn từ trang.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
         }
         .disabled(jobs.running || jobs.occupied)
+        .onChange(of: jobs.completedImport) { if $0 == presentation { dismiss() } }
+        .onChange(of: jobs.staleImport) { id in
+            guard id == presentation, detected != nil, canScan() else { return }
+            presentation = UUID()
+            discovery?.scanMedia(blockedPatterns: store.blockedMediaPatterns, detailed: true, refresh: true)
+        }
     }
 
     private func start(_ input: VaultJobs.Input) {
@@ -569,25 +588,29 @@ struct VaultImportView: View {
                 return
             }
             if detected == ExactResourceURL(link), let discovery {
-                discovery.confirmDownload(link) { url, firstParty in
-                    guard let url, let view = discovery.webView, canScan(), authorized(),
+                discovery.confirmDownload(link) { url, document in
+                    guard url != nil, let view = discovery.webView, canScan(), authorized(),
                           ExactResourceURL(raw) == ExactResourceURL(link) else {
-                        jobs.status = "Nguồn đã thay đổi hoặc không hỗ trợ tải. Dò lại video."; return
+                        if canScan(), authorized() {
+                            discovery.scanMedia(blockedPatterns: store.blockedMediaPatterns, detailed: true, refresh: true)
+                        }
+                        jobs.status = "Nguồn đã thay đổi hoặc không hỗ trợ tải. Chọn lại video."; return
                     }
                     let page = view.url
-                    let startVerified = { (cookies: [HTTPCookie]) in
+                    Task { @MainActor in
+                        var access = MediaAccess()
+                        if let document {
+                            access = await MediaDiscovery.access(in: view, page: document, patterns: store.blockedMediaPatterns)
+                        }
                         guard canScan(), authorized(), view.url == page, discovery.webView === view,
                               ExactResourceURL(raw) == ExactResourceURL(link) else { return }
-                        jobs.start(.web(link, video, original, MediaAccess(page: firstParty ? page : nil, cookies: cookies)), row: row, store: store)
+                        jobs.start(.web(link, video, original, access), row: row, store: store, presentation: presentation)
                     }
-                    if firstParty, let page, MediaAccess.sameOrigin(page, url) {
-                        view.configuration.websiteDataStore.httpCookieStore.getAllCookies(startVerified)
-                    } else { startVerified([]) }
                 }
                 return
             }
         }
-        jobs.start(input, row: row, store: store)
+        jobs.start(input, row: row, store: store, presentation: presentation)
     }
 }
 
@@ -606,7 +629,7 @@ private struct VaultDiscoveryPicker: View {
             Button {
                 guard canScan() else { return }
                 active = true
-                controller.scanMedia(blockedPatterns: store.blockedMediaPatterns, detailed: true)
+                controller.scanMedia(blockedPatterns: store.blockedMediaPatterns, detailed: true, refresh: true)
             } label: {
                 Label(active ? "Dò lại video trên trang này" : "Dò video trên trang này", systemImage: "magnifyingglass")
                     .font(.subheadline.weight(.semibold))
@@ -614,7 +637,11 @@ private struct VaultDiscoveryPicker: View {
                     .padding(.vertical, 4)
             }
             .buttonStyle(.bordered)
-            .onDisappear { if active { controller.endMediaDiscovery() } }
+            .onAppear {
+                guard canScan() else { return }
+                active = true
+                controller.scanMedia(blockedPatterns: store.blockedMediaPatterns, detailed: true)
+            }
 
             if active && canScan() {
                 if controller.mediaStatus == .searching {
@@ -751,7 +778,7 @@ private struct VaultDiscoveryPicker: View {
     }
 
     private func classificationText(for info: (host: String, tail: String, ext: String, isHLS: Bool, isHTTPS: Bool)) -> String {
-        if info.isHLS { return "HLS · chỉ VOD fMP4 đơn" }
+        if info.isHLS { return "HLS · VOD" }
         if !info.isHTTPS { return "Không phải HTTPS · không tải trực tiếp được" }
         if ["JPG", "JPEG", "PNG", "HEIC", "WEBP"].contains(info.ext) { return "Ứng viên ảnh · kiểm tra trước khi tải" }
         if info.ext == "MP4" || info.ext == "M4V" || info.ext == "MOV" { return "Ứng viên video trực tiếp · chưa xác minh quảng cáo" }

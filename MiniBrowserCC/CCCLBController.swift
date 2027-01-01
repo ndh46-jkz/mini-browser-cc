@@ -438,6 +438,7 @@ final class CCCLBController: ObservableObject {
                 ? store.vaultIntent(job: ticket.job, tab: input.sourceTab, source: input.sourcePage) : nil
         }
         // Keep the location watch until dismissal. Every replay obtains a fresh ticket.
+        let access = source.accessProvider(for: input)
         source.discardDiscovery(ticket: ticket)
         self.input = input
         candidates = nil
@@ -455,6 +456,7 @@ final class CCCLBController: ObservableObject {
         }) { [weak self] worker, result in
             self?.receive(result, from: worker, ticket: ticket)
         }
+        worker?.sessionAccess = access
         worker?.seed = backup?.tiles ?? ""
         if repair, let backup { layout = backup.layout }
         worker?.layout = layout

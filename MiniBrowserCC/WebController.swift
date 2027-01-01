@@ -111,22 +111,23 @@ final class WebController: ObservableObject {
         }
     }
 
-    func confirmDownload(_ link: String, completion: @escaping (URL?, Bool) -> Void) {
+    func confirmDownload(_ link: String, completion: @escaping (URL?, URL?) -> Void) {
         let key = ExactResourceURL(link)
         guard let id = mediaRequestID, let view = mediaRequestView, let hit = evidence[key] else {
-            completion(nil, false); return
+            completion(nil, nil); return
         }
         MediaDiscovery.read(in: view, mode: "download", frame: hit.frame,
                             token: id.uuidString, selection: hit.index) { [weak self] result in
             guard self?.mediaRequestID == id, case .success(let raw) = result,
                   let answer = raw as? [String: Any], let exact = answer["url"] as? String,
-                  ExactResourceURL(exact) == key else { completion(nil, false); return }
+                  ExactResourceURL(exact) == key else { completion(nil, nil); return }
             let document = (answer["documentURL"] as? String).flatMap { URL(string: $0) }
-            let firstParty = document.flatMap { doc in view.url.map { MediaAccess.sameOrigin(doc, $0) } } ?? false
-            completion(URL(string: exact), firstParty)
+            completion(URL(string: exact), document)
         }
     }
 
+    private var mediaPatterns = [String]()
+    private var mediaStarted: TimeInterval = 0
     private var mediaResults = GetVideoResults()
     private var mediaRequestFrame: WKFrameInfo?
     private weak var mediaRequestView: WKWebView?
@@ -297,12 +298,15 @@ final class WebController: ObservableObject {
         if !detectedMediaURLs.isEmpty { detectedMediaURLs = [] }
     }
 
-    func scanMedia(directType: String? = nil, blockedPatterns: [String] = [], detailed: Bool = false) {
+    func scanMedia(directType: String? = nil, blockedPatterns: [String] = [], detailed: Bool = false, refresh: Bool = false) {
         guard let webView, let tabID = activeTabID, presents(webView, tabID: tabID),
               let url = webView.url.map({ ExactResourceURL($0.absoluteString) }) else {
             if detailed { endMediaDiscovery(); mediaStatus = .stale }
             return
         }
+        let now = ProcessInfo.processInfo.systemUptime
+        if detailed, !refresh, mediaRequestView === webView, mediaPatterns == blockedPatterns,
+           now - mediaStarted < 30, mediaStatus == .searching || !detectedMediaURLs.isEmpty { return }
         let epoch = selection.value
         let page = navigation.value
         let timing = Diagnostics.shared.begin()
@@ -327,6 +331,8 @@ final class WebController: ObservableObject {
 
         endMediaDiscovery()
         let request = UUID()
+        mediaStarted = now
+        mediaPatterns = blockedPatterns
         mediaRequestID = request
         mediaRequestView = webView
         let frame = poolRef?.mediaDiscoveryFrame(for: tabID, in: webView)
@@ -370,7 +376,7 @@ final class WebController: ObservableObject {
             }
         }
         MediaDiscovery.read(in: webView, mode: "links", directType: directType,
-                            token: request.uuidString) { [weak self] result in
+                            token: request.uuidString, blockedPatterns: blockedPatterns) { [weak self] result in
             guard let self, self.mediaRequestID == request, self.mediaStatus == .searching else { return }
             guard isCurrent() else { self.invalidateMediaScan(); return }
             guard case .success(let value) = result, let response = value as? [String: Any],
@@ -389,7 +395,7 @@ final class WebController: ObservableObject {
             receive(urls, false, false)
         }
         if let frame {
-            MediaDiscovery.read(in: webView, mode: "links", frame: frame, token: request.uuidString) { [weak self] result in
+            MediaDiscovery.read(in: webView, mode: "links", frame: frame, token: request.uuidString, blockedPatterns: blockedPatterns) { [weak self] result in
                 guard let self, self.mediaRequestID == request, self.mediaStatus == .searching else { return }
                 guard isCurrent() else { self.invalidateMediaScan(); return }
                 guard case .success(let value) = result, let response = value as? [String: Any],

@@ -42,3 +42,13 @@ assert.match(vaultImage, /guard loaded\?\.0 != key else/);
 assert.doesNotMatch(vaultImage, /\.onDisappear/);
 assert.doesNotMatch(controller, /isPiPActive|\.stopped\(\.pip\)/);
 console.log('Toolbar item, stable Vault image and independent capture contracts passed');
+
+assert.match(open, /if source != nil \{ scanGetVideo\(detailed: true\)/);
+assert.doesNotMatch(content, /showMediaSheet, onDismiss: \{ webController.endMediaDiscovery/);
+const vault = read('VaultView');
+assert.match(vault, /sheet\(item: \$importing\)/);
+assert.doesNotMatch(vault, /showDraftImport/);
+assert.match(read('VaultJobs'), /jobs.completedImport.*== presentation.*dismiss\(\)/);
+assert.match(vault, /ask\(\.remove\(\[item.id\]\)/);
+assert.match(vault, /ask\(\.remove\(\[grid.id\]\)/);
+console.log('Pre-scan, import identity and scoped removal routes passed');

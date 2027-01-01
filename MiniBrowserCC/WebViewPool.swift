@@ -23,6 +23,13 @@ final class WebViewPool: ObservableObject {
     // nil means the main frame, so keep selection separate from frame identity.
     private var quickFrame: WKFrameInfo?
     private var quickPlaying = false
+    private var quickIndex = 0
+    private struct CandidateFrame {
+        let document: String
+        let frame: WKFrameInfo
+        let score: Int
+    }
+    private var quickCandidates = [UUID: [CandidateFrame]]()
     private var quickTimer: DispatchWorkItem?
     private var quickCreated = false
 
@@ -60,7 +67,7 @@ final class WebViewPool: ObservableObject {
             self.onPiPDiagnostic?("Không bật được PiP. Mở tab nguồn để phát thủ công.")
         }
         quickTimer = deadline
-        DispatchQueue.main.asyncAfter(deadline: .now() + 22, execute: deadline)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: deadline)
         pollQuick(tab.id, generation, store)
     }
 
@@ -73,20 +80,27 @@ final class WebViewPool: ObservableObject {
             guard view.url != nil else {
                 self.pollQuick(id, generation, store); return
             }
-            let frame = self.quickPlaying ? self.quickFrame : self.mediaDiscoveryFrame(for: id, in: view)
+            let candidates = (self.quickCandidates[id] ?? []).filter { $0.frame.webView === view }
+            var frames: [WKFrameInfo?] = candidates.map { $0.frame.isMainFrame ? nil : $0.frame }
+            if !frames.contains(where: { $0 == nil }) { frames.append(nil) }
+            let frame = self.quickPlaying ? self.quickFrame : frames[self.quickIndex % frames.count]
             self.quickFrame = frame
             let epoch = self.navigationEpoch(for: id)
             MediaDiscovery.read(in: view, mode: "quick", frame: frame, token: generation.uuidString,
                                 blockedPatterns: store.blockedMediaPatterns) { [weak self, weak store] result in
                 guard let self, self.quickGeneration == generation, let store else { return }
                 if self.navigationEpoch(for: id) == epoch, case .success(let response) = result, let code = response as? String {
-                    if code == "play" { self.quickPlaying = true }
-                    if code == "sent" { return } // wait for verified PiPMessageHandler ownership
+                    if code == "play" || code == "sent" { self.quickPlaying = true }
                     if code == "changed" || code == "denied" {
-                        self.cancelQuick()
-                        self.onPiPDiagnostic?("Nguồn đổi hoặc iOS từ chối. Hãy mở tab nguồn.")
-                        return
+                        MediaDiscovery.read(in: view, mode: "stopQuick", frame: frame, token: generation.uuidString) { _ in }
+                        self.quickPlaying = false
+                        self.quickIndex += 1
+                    } else if code == "wait" && !self.quickPlaying {
+                        self.quickIndex += 1
                     }
+                } else {
+                    self.quickPlaying = false
+                    self.quickIndex += 1
                 }
                 self.pollQuick(id, generation, store)
             }
@@ -108,6 +122,7 @@ final class WebViewPool: ObservableObject {
             }
         }
         quickFrame = nil
+        quickIndex = 0
         quickPlaying = false
     }
 
@@ -510,7 +525,14 @@ final class WebViewPool: ObservableObject {
         }
     }
 
-    func recordVideoFrame(_ frame: WKFrameInfo, for tabID: UUID, reason: String = "scan") {
+    func recordVideoFrame(_ frame: WKFrameInfo, for tabID: UUID, reason: String = "scan", document: String? = nil, score: Int = 0) {
+        if let document {
+            var frames = quickCandidates[tabID] ?? []
+            let prior = frames.first { $0.document == document }?.score ?? 0
+            frames.removeAll { $0.document == document || ($0.frame.isMainFrame && frame.isMainFrame) }
+            frames.append(CandidateFrame(document: document, frame: frame, score: max(score, prior)))
+            quickCandidates[tabID] = Array(frames.sorted { $0.score > $1.score }.prefix(12))
+        }
         let firstFrame = videoFrames[tabID] == nil
         if reason == "play" || firstFrame {
             videoFrames[tabID] = frame
@@ -519,6 +541,7 @@ final class WebViewPool: ObservableObject {
     }
 
     func clearNavigationState(for tabID: UUID) {
+        quickCandidates[tabID] = nil
         if videoFrames.removeValue(forKey: tabID) != nil { videoAvailability.refresh() }
         pipOwnership.clear(tabID: tabID)
         publishPiPOwner()
@@ -641,6 +664,7 @@ final class WebViewPool: ObservableObject {
         appliedModes.removeValue(forKey: tabID)
         ruleRequests.removeValue(forKey: tabID)
         failedModes.removeValue(forKey: tabID)
+        quickCandidates[tabID] = nil
         if videoFrames.removeValue(forKey: tabID) != nil { videoAvailability.refresh() }
         lastDiagAt.removeValue(forKey: tabID)
         pendingInitialLoads.removeValue(forKey: tabID)

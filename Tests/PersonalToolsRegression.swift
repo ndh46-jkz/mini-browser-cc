@@ -245,16 +245,42 @@ struct PersonalToolsRegression {
         }
         precondition(access.request(signed)?.url == signed)
         precondition(access.request(signed)?.value(forHTTPHeaderField: "Referer") == "https://example.test/")
-        precondition(access.request(URL(string: "https://cdn.test/")!)?.value(forHTTPHeaderField: "Referer") == nil)
+        precondition(access.request(URL(string: "https://cdn.test/")!)?.value(forHTTPHeaderField: "Referer") == "https://example.test/")
         precondition(access.request(URL(string: "http://example.test/")!) == nil)
         precondition(access.request(URL(string: "https://cdn.test/blocked")!) == nil)
         let foreign = URL(string: "https://cdn.test/play")!
-        precondition(scoped.redirect(from: origin, to: signed, confinedTo: origin)?.value(forHTTPHeaderField: "Cookie") == "fixture=ok")
-        for off in [foreign, URL(string: "https://example.test:8443/play")!] {
-            precondition(scoped.redirect(from: signed, to: off, confinedTo: origin) == nil)
-            precondition(scoped.redirect(from: signed, to: off, confinedTo: nil)?.url == off)
-            precondition(scoped.redirect(from: off, to: signed, confinedTo: nil)?.value(forHTTPHeaderField: "Cookie") == nil)
-        }
+        let cdn = HTTPCookie(properties: [.name:"edge", .value:"ok", .domain:"cdn.test", .path:"/play"])!
+        let browser = MediaAccess(page: origin, cookies: [cookie, cdn], userAgent: "Fixture")
+        precondition(browser.request(foreign)?.value(forHTTPHeaderField: "Cookie") == "edge=ok")
+        precondition(browser.request(foreign)?.value(forHTTPHeaderField: "Origin") == "https://example.test")
+        precondition(browser.request(foreign)?.value(forHTTPHeaderField: "User-Agent") == "Fixture")
+        precondition(browser.request(signed)?.value(forHTTPHeaderField: "Cookie") == "fixture=ok")
+        precondition(MediaAccess().request(foreign)?.value(forHTTPHeaderField: "Cookie") == nil)
+        let master = """
+        #EXTM3U
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Tiếng, Việt",DEFAULT=YES,URI="audio.m3u8"
+        #EXT-X-STREAM-INF:BANDWIDTH=250000
+        low.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=950000,CODECS="avc1.64001f,mp4a.40.2",AUDIO="a"
+        https://cdn.test/high.m3u8?sig=%2F&t=1
+        """
+        let parsed = HLSPlaylist(master, base: origin)!
+        precondition(parsed.variants.first?.group == "a" && parsed.audio["a"]?.path == "/audio.m3u8")
+        precondition(parsed.variants.first?.url.absoluteString == "https://cdn.test/high.m3u8?sig=%2F&t=1")
+        let ts = """
+        #EXTM3U
+        #EXTINF:2,
+        #EXT-X-BYTERANGE:250@10
+        movie.ts
+        #EXTINF:2,
+        #EXT-X-BYTERANGE:200
+        movie.ts
+        #EXT-X-ENDLIST
+        """
+        let segments = HLSPlaylist(ts, base: signed)!
+        precondition(!segments.fragmented && segments.parts.last?.bytes == (260..<460))
+        precondition(HLSPlaylist(ts.replacingOccurrences(of: "250@10", with: "250"), base: signed) == nil)
+        precondition(HLSPlaylist(ts.replacingOccurrences(of: "#EXT-X-ENDLIST", with: ""), base: signed) == nil)
         let vod = """
         #EXTM3U
         #EXT-X-VERSION:7
@@ -263,13 +289,14 @@ struct PersonalToolsRegression {
         one.m4s
         #EXT-X-ENDLIST
         """
-        precondition(MediaAccess.fragments(vod, base: origin)?.count == 2)
+        precondition(HLSPlaylist(vod, base: origin)?.parts.count == 2)
         let odd = "\u{feff}" + vod.replacingOccurrences(of: "#EXT-X-ENDLIST", with: "# comment")
             .replacingOccurrences(of: "#EXTINF:", with: "#EXT-X-ENDLIST\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:")
         precondition(MediaAccess.playlistHeader(Data(odd.utf8)) && !MediaAccess.playlistHeader(Data("ftyp".utf8)))
-        precondition(MediaAccess.fragments(odd, base: signed)?.last?.path == "/one.m4s")
-        for bad in ["https://other.test/one", "#EXT-X-KEY:METHOD=AES-128", "#EXT-X-DISCONTINUITY", "file:///one"] {
-            precondition(MediaAccess.fragments(vod.replacingOccurrences(of: "one.m4s", with: bad), base: origin) == nil)
+        precondition(HLSPlaylist(odd, base: signed)?.parts.last?.url.path == "/one.m4s")
+        precondition(HLSPlaylist(vod.replacingOccurrences(of: "one.m4s", with: "https://other.test/one"), base: origin)?.parts.last?.url.host == "other.test")
+        for bad in ["#EXT-X-KEY:METHOD=AES-128", "#EXT-X-DISCONTINUITY", "file:///one"] {
+            precondition(HLSPlaylist(vod.replacingOccurrences(of: "one.m4s", with: bad), base: origin) == nil)
         }
         print("Personal Tools model: exact source, stale rejection, repeated presentation and browser return passed")
     }

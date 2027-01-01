@@ -607,16 +607,16 @@ struct ContentView: View {
             BasecoreView(store: store)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
-            if showMediaSheet { webController.endMediaDiscovery() }
+            webController.endMediaDiscovery()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-            if showMediaSheet { webController.endMediaDiscovery() }
+            webController.endMediaDiscovery()
         }
-        .sheet(isPresented: $showMediaSheet, onDismiss: { webController.endMediaDiscovery() }) {
+        .sheet(isPresented: $showMediaSheet) {
             MediaListSheet(
                 urls: webController.detectedMediaURLs,
                 status: webController.mediaStatus,
-                onRefresh: { scanGetVideo(detailed: true) },
+                onRefresh: { scanGetVideo(detailed: true, refresh: true) },
                 onCopy: { msg in showQuickNotice(msg) },
                 onBlockPattern: blockMediaPatternFromList,
                 onOpenBasecore: { showBasecore = true }
@@ -907,11 +907,11 @@ struct ContentView: View {
         }
     }
 
-    private func scanGetVideo(detailed: Bool) {
+    private func scanGetVideo(detailed: Bool, refresh: Bool = false) {
         let directType = store.presentedTabID.flatMap { tabID in
             webController.webView.flatMap { webPool.directMediaType(for: tabID, in: $0) }
         }
-        webController.scanMedia(directType: directType, blockedPatterns: store.blockedMediaPatterns, detailed: detailed)
+        webController.scanMedia(directType: directType, blockedPatterns: store.blockedMediaPatterns, detailed: detailed, refresh: refresh)
     }
 
     private func openPersonalTools(fromHome: Bool) {
@@ -919,6 +919,7 @@ struct ContentView: View {
         let stopWatch = fromHome || activeTabIsHome ? nil : store.presentedTabID.flatMap(webPool.watchToolSource(for:))
         let source = fromHome ? nil : currentPersonalToolsSource()
         Diagnostics.shared.usage(.personalToolsOpen, surface: fromHome ? .home : .toolbar)
+        if source != nil { scanGetVideo(detailed: true) }
         personalTools.open(source: source, stopSourceWatch: stopWatch)
     }
 

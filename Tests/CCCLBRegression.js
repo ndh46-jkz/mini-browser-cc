@@ -161,7 +161,10 @@ async function discoveryFixtures() {
     const links = (await run('links', 'links')).urls;
     assert.equal(links[0], mp4);
     for (const url of [mp4, hls, iframe, hiddenHLS, fromHTML, audioURL, protectedURL]) assert.ok(links.includes(url), url);
+    const inspectHTML = document.createTreeWalker;
+    document.createTreeWalker = () => { throw new Error('duplicate full scan'); };
     result = await run('capture', 'same');
+    document.createTreeWalker = inspectHTML;
     assert.ok(!JSON.stringify(result).includes('media.example'));
     assert.equal(result.rows[0].evidence, 'currentSrc');
     const capturable = global.mediaDiscoveryJob.entries.map(entry => entry.url);

@@ -307,7 +307,7 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         view.callAsyncJavaScript("void window.ccclbCapture.start(url, kind, count, budgetMs, bundledOnly, options); return true;",
                                  arguments: ["url": local ? "" : url, "kind": kind, "count": preset.rawValue,
                                              "budgetMs": Int(remaining * 1000), "bundledOnly": libraryOnly,
-                                             "options": ["layout": layout, "seed": seed, "local": local, "inset": inset, "retain": true,
+                                             "options": ["layout": layout, "seed": seed, "nativeTiles": nativeTask != nil, "prior": nativePrior, "local": local, "inset": inset, "retain": true,
                                                          "strict": mode != .control, "trace": detailed,
                                                          "progressive": mode.progressive,
                                                          "relaxed": mode != .control && mode != .seekGate,
@@ -422,6 +422,42 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
         }
     }
 
+    private var nativeTask: Task<Void, Never>?
+    var sessionAccess: (() async -> MediaAccess)?
+
+    private func recoverNative(_ reason: CCCLBStop) -> Bool {
+        guard !local, nativeTask == nil, event != nil,
+              [.canvasAccess, .mediaLoad, .mediaDecode, .unsupportedPlayer, .notSeekable,
+               .seekFailed, .frameUnavailable, .noFrames, .mediaRequestTimeout, .mediaMetadataTimeout].contains(reason),
+              let address = URL(string: url), address.scheme == "https",
+              let view = webView, let container = view.superview else { return false }
+        observe("avFallback \(reason)")
+        nativeTask = Task { @MainActor [weak self, weak container, weak view] in
+            guard let self else { return }
+            do {
+                let access = await self.sessionAccess?() ?? MediaAccess()
+                try Task.checkCancellation()
+                let payload = try await NativeFrames.extract(url: address, access: access, count: self.preset.rawValue)
+                try Task.checkCancellation()
+                guard let container, let view, self.webView === view, self.event != nil,
+                      container.window != nil else { throw CCCLBStop.dismissed }
+                self.nativePrior = self.seed
+                self.seed = payload
+                self.local = true
+                self.loopbackHLS = false
+                self.observe("avTiles")
+                self.remount(from: view, in: container)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.observe("avFailed " + ((error as? MediaIssue)?.rawValue ?? "decode"))
+                self.event?(self, .failure((error as? CCCLBStop) ?? reason))
+            }
+        }
+        return true
+    }
+
+    private var nativePrior = ""
+
     private func send(_ output: Event) {
         if case .failure(let reason) = output, !local, event != nil, plan.count > 1,
            !beganCapture, ![.protectedMedia, .timeout, .terminated, .canvasAccess].contains(reason),
@@ -433,11 +469,14 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
             remount(from: view, in: container)
             return
         }
+        if case .failure(let reason) = output, recoverNative(reason) { return }
         event?(self, output)
     }
 
     func stop(completion: @escaping () -> Void) {
         guard event != nil else { return }
+        nativeTask?.cancel()
+        nativeTask = nil
         event = nil
         bootDeadline?.cancel()
         bootDeadline = nil

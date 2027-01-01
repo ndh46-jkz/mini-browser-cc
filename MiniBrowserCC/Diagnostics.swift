@@ -61,7 +61,7 @@ final class Diagnostics {
         case dataAssetMissing, dataInvalid, dataUnsupported, dataStorageFailure
         case vaultList, vaultAssetCount, vaultBytes, vaultDecode
         case saveValidation, shelfBuild, shelfTransaction, shelfAck, vaultBusyReject, mediaCommit, mediaRetry, mediaDiscard, mediaItemFailure, mediaPreview
-        case mediaDownload, mediaCompress, mediaInputBytes, mediaOutputBytes, mediaRatioPermille, mediaCancel, mediaFailure, mediaJob
+        case mediaHTTPStatus, mediaDownload, mediaCompress, mediaInputBytes, mediaOutputBytes, mediaRatioPermille, mediaCancel, mediaFailure, mediaJob
     }
 
     enum HealthField: String, CaseIterable {

@@ -40,7 +40,8 @@ final class PiPMessageHandler: NSObject, WKScriptMessageHandler {
             if let hasVideo = body["hasVideo"] as? Bool, hasVideo {
                 let reason = (body["reason"] as? String) ?? "scan"
                 let safeReason = (reason == "play" || reason == "scan") ? reason : "scan"
-                pool.recordVideoFrame(message.frameInfo, for: tabID, reason: safeReason)
+                pool.recordVideoFrame(message.frameInfo, for: tabID, reason: safeReason,
+                                      document: body["documentToken"] as? String, score: body["score"] as? Int ?? 0)
             }
         case "pipState":
             guard let active = body["active"] as? Bool,

@@ -127,7 +127,16 @@ enum WebViewScripts {
             if (!frameReported) {
                 frameReported = true;
                 post({ type: 'queryState' });
-                post({ type: 'frameReady', hasVideo: true, reason: 'scan' });
+            }
+            function reportCandidate(reason) {
+                var box = video.getBoundingClientRect?.();
+                var area = box ? Math.min(1000000, box.width * box.height) : 0;
+                post({type:'frameReady', hasVideo:true, reason:reason, documentToken:documentToken,
+                      score:Math.round(area) + (video.readyState ? 200000 : 0) + (!video.paused ? 100000 : 0)});
+            }
+            if (token <= 32) {
+                reportCandidate('scan');
+                video.addEventListener('loadedmetadata', function() { reportCandidate('scan'); }, { passive:true });
             }
             var retryTimer;
             video.__miniccWasPlaying = !video.paused && !video.ended;
@@ -152,7 +161,7 @@ enum WebViewScripts {
             }
             video.addEventListener('play', function() {
                 video.__miniccWasPlaying = true;
-                post({ type: 'frameReady', hasVideo: true, reason: 'play' });
+                reportCandidate('play');
                 reportVideoNet(true, false);
             }, { passive: true });
             video.addEventListener('playing', function() {
@@ -179,10 +188,10 @@ enum WebViewScripts {
                 video.__miniccWasPlaying = false;
                 reportVideoNet(false, false);
             }, { passive: true });
-            video.addEventListener('webkitpresentationmodechanged', function() {
+            function changedMode() {
                 try {
                     var prevMode = video.__miniccLastMode || 'inline';
-                    var mode = video.webkitPresentationMode || 'inline';
+                    var mode = document.pictureInPictureElement === video ? 'picture-in-picture' : video.webkitPresentationMode || 'inline';
                     video.__miniccLastMode = mode;
                     clearTimeout(retryTimer);
                     if (mode === 'picture-in-picture') {
@@ -239,7 +248,9 @@ enum WebViewScripts {
                         tryStep(0);
                     }
                 } catch (_) {}
-            }, { passive: true });
+            }
+            for (const event of ['webkitpresentationmodechanged','enterpictureinpicture','leavepictureinpicture'])
+                video.addEventListener(event, changedMode, { passive: true });
         }
         // Capture play even before an observer delivery binds a newly inserted video.
         document.addEventListener('play', function(event) {

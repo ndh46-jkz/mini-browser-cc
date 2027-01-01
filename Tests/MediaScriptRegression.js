@@ -61,6 +61,12 @@ function runFrame() {
     first.mode('inline');
     assert.equal(first.defaultPlaybackRate, 1.25);
     assert.equal(first.playbackRate, 1.5);
+    document.pictureInPictureElement = first;
+    first.events.enterpictureinpicture();
+    assert.equal(window.__miniccPiPOwner(), owner.documentToken + ':' + owner.videoToken);
+    document.pictureInPictureElement = null;
+    first.events.leavepictureinpicture();
+    assert.equal(window.__miniccPiPOwner(), '');
     first.mode('picture-in-picture');
     viewEvents.pagehide();
     assert.equal(window.__miniccPiPOwner(), '');

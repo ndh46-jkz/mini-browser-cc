@@ -75,6 +75,15 @@ final class CCCLBSourceReader {
         self.mediaFrame = mediaFrame
     }
 
+    func accessProvider(for input: CCCLBInput) -> () async -> MediaAccess {
+        let patterns = blockedPatterns()
+        let page = input.playbackDocument.flatMap { URL(string: $0) }
+        return { [weak view = inspectedView] in
+            guard let view, let page else { return MediaAccess(patterns: patterns) }
+            return await MediaDiscovery.access(in: view, page: page, patterns: patterns)
+        }
+    }
+
     func discardDiscovery(ticket: CCCLBLifecycle.Ticket) {
         readinessRetry?.cancel()
         readinessRetry = nil

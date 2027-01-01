@@ -8,6 +8,16 @@ import WebKit
 
 enum MediaDiscovery {
     #if canImport(WebKit)
+    @MainActor
+    static func access(in view: WKWebView, page: URL, patterns: [String]) async -> MediaAccess {
+        let store = view.configuration.websiteDataStore.httpCookieStore
+        let cookies: [HTTPCookie] = await withCheckedContinuation { continuation in
+            store.getAllCookies { continuation.resume(returning: $0) }
+        }
+        let agent = try? await view.evaluateJavaScript("navigator.userAgent", in: nil, in: world)
+        return MediaAccess(page: page, cookies: cookies, patterns: patterns, userAgent: agent as? String)
+    }
+
     static let world = WKContentWorld.world(name: "MiniCC.MediaDiscovery")
     private static let script = Bundle.main.url(forResource: "CCCLBDiscovery", withExtension: "js")
         .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
@@ -38,7 +48,7 @@ enum MediaDiscovery {
                      token: String = "", selection: Int = -1, blockedPatterns: [String] = [],
                      activeScan: Bool = false, previousURL: String = "",
                      completion: @escaping @MainActor @Sendable (Result<Any, Error>) -> Void) {
-        guard let script = (mode == "quick" || mode == "stopQuick") ? quickScript : Self.script else { completion(.failure(CCCLBStop.worker)); return }
+        guard let script = (mode == "quick" || mode == "stopQuick") ? quickScript : Self.script else { completion(.failure(URLError(.cannotDecodeContentData))); return }
         view.callAsyncJavaScript(script, arguments: ["mode": mode, "directType": directType ?? "",
                                                      "token": token, "selection": selection,
                                                      "blockedPatterns": blockedPatterns, "embedded": frame != nil,
@@ -104,12 +114,14 @@ struct GetVideoResults {
     }
 }
 
-// Credentials are opt-in only for an explicitly selected first-party player.
+// Only confirmed players get a web session.
 // Fresh requests on every hop prevent URLSession carrying headers to a CDN.
 struct MediaAccess {
     var page: URL?
     var cookies: [HTTPCookie] = []
     var patterns: [String] = []
+
+    var userAgent: String?
 
     static func sameOrigin(_ a: URL, _ b: URL) -> Bool {
         a.scheme?.lowercased() == "https" && b.scheme?.lowercased() == "https" &&
@@ -124,17 +136,21 @@ struct MediaAccess {
         var result = URLRequest(url: url)
         result.httpShouldHandleCookies = false
         result.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        if let page, Self.sameOrigin(page, url), page.user == nil, page.password == nil {
+        if let userAgent { result.setValue(userAgent, forHTTPHeaderField: "User-Agent") }
+        if let page, page.scheme == "https", page.user == nil, page.password == nil {
             var ref = URLComponents(url: page, resolvingAgainstBaseURL: false)
             ref?.path = "/"
             ref?.query = nil
             ref?.fragment = nil
             result.setValue(ref?.string, forHTTPHeaderField: "Referer")
-            let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? ""
+            if !Self.sameOrigin(page, url), let referrer = ref?.string {
+                result.setValue(String(referrer.dropLast()), forHTTPHeaderField: "Origin")
+            }
+            let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? "/"
             let selected = cookies.filter { c in
                 let host = url.host?.lowercased() ?? ""
                 let domain = c.domain.lowercased()
-                return (host == domain || (domain.hasPrefix(".") && (host.hasSuffix(domain) || host == String(domain.dropFirst())))) &&
+                return (url.port == nil || url.port == 443 || Self.sameOrigin(page, url)) && (host == domain || (domain.hasPrefix(".") && (host.hasSuffix(domain) || host == String(domain.dropFirst())))) &&
                     (path == c.path || path.hasPrefix(c.path.hasSuffix("/") ? c.path : c.path + "/")) &&
                     (c.expiresDate ?? .distantFuture) > Date()
             }
@@ -145,48 +161,114 @@ struct MediaAccess {
         return result
     }
 
-    func redirect(from: URL, to target: URL, confinedTo origin: URL?) -> URLRequest? {
-        if let origin, !Self.sameOrigin(origin, target) { return nil }
-        if Self.sameOrigin(from, target) { return request(target) }
-        return MediaAccess(patterns: patterns).request(target)
-    }
-
     static func playlistHeader(_ prefix: Data) -> Bool {
         let bytes = prefix.starts(with: [0xef, 0xbb, 0xbf]) ? prefix.dropFirst(3) : prefix[...]
         return bytes.starts(with: "#EXTM3U".utf8)
     }
 
-    // Single-rendition, contiguous fragmented MP4 VOD only. No key fetch,
-    // variant guessing, byte ranges, arbitrary tags or off-origin segments.
-    static func fragments(_ text: String, base: URL) -> [URL]? {
+}
+
+struct HLSPlaylist {
+    struct Part {
+        let url: URL
+        let bytes: Range<Int64>?
+    }
+    struct Variant {
+        let url: URL
+        let bandwidth: Int
+        let group: String?
+    }
+    var variants = [Variant]()
+    var audio = [String: URL]()
+    var parts = [Part]()
+    var fragmented = false
+
+    static func attributes(_ tag: String) -> [String: String] {
+        var fields = [String: String]()
+        var quoted = false
+        let body = tag.drop(while: { $0 != ":" }).dropFirst()
+        for field in body.split(whereSeparator: { ch in
+            if ch == "\"" { quoted.toggle() }
+            return ch == "," && !quoted
+        }) {
+            let pair = field.split(separator: "=", maxSplits: 1)
+            if pair.count == 2 {
+                fields[String(pair[0])] = String(pair[1]).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            }
+        }
+        return fields
+    }
+
+    init?(_ text: String, base: URL) {
         let body = text.first == "\u{feff}" ? text.dropFirst() : text[...]
         let lines = body.split(whereSeparator: { $0.isNewline }).map { $0.trimmingCharacters(in: .whitespaces) }
-        guard lines.first == "#EXTM3U", lines.contains("#EXT-X-ENDLIST") else { return nil }
-        var files = [URL]()
-        var expectsFile = false
-        for line in lines {
+        guard lines.first == "#EXTM3U" else { return nil }
+        func resolve(_ raw: String) -> URL? {
+            guard !raw.isEmpty, let url = URL(string: raw, relativeTo: base)?.absoluteURL,
+                  MediaDiscovery.httpURL(url.absoluteString)?.scheme == "https" else { return nil }
+            return url
+        }
+        var variant: [String: String]?
+        var range: String?
+        var pending = false
+        for line in lines.dropFirst() {
             var raw = line
-            if line.hasPrefix("#EXT-X-MAP:URI=\""), line.hasSuffix("\""), files.isEmpty {
-                raw = String(line.dropFirst("#EXT-X-MAP:URI=\"".count).dropLast())
-                guard !raw.contains("\"") else { return nil }
+            if line.hasPrefix("#EXT-X-STREAM-INF:") {
+                variant = Self.attributes(line)
+                continue
+            } else if line.hasPrefix("#EXT-X-MEDIA:") {
+                let fields = Self.attributes(line)
+                if fields["TYPE"] == "AUDIO", let key = fields["GROUP-ID"], let uri = fields["URI"],
+                   let url = resolve(uri), audio[key] == nil || fields["DEFAULT"] == "YES" { audio[key] = url }
+                continue
+            } else if line.hasPrefix("#EXT-X-MAP:") {
+                let fields = Self.attributes(line)
+                guard parts.isEmpty, let uri = fields["URI"] else { return nil }
+                raw = uri
+                range = fields["BYTERANGE"]
+                fragmented = true
+            } else if line.hasPrefix("#EXT-X-BYTERANGE:") {
+                range = String(line.dropFirst("#EXT-X-BYTERANGE:".count))
+                continue
             } else if line.hasPrefix("#EXTINF:") {
-                guard !files.isEmpty, !expectsFile else { return nil }
-                expectsFile = true
+                guard !pending else { return nil }
+                pending = true
                 continue
-            } else if line == "#EXT-X-KEY:METHOD=NONE" {
+            } else if line.hasPrefix("#EXT-X-KEY:") || line.hasPrefix("#EXT-X-SESSION-KEY:") {
+                guard Self.attributes(line)["METHOD"] == "NONE" else { return nil }
                 continue
-            } else if line.hasPrefix("#") {
-                if line.hasPrefix("#EXT-X-") && !["VERSION:", "TARGETDURATION:", "MEDIA-SEQUENCE:", "PLAYLIST-TYPE:VOD",
-                    "INDEPENDENT-SEGMENTS", "ENDLIST", "PROGRAM-DATE-TIME:"].contains(where: { line.dropFirst(7).hasPrefix($0) }) { return nil }
+            } else if line == "#EXT-X-GAP" || line == "#EXT-X-DISCONTINUITY" {
+                return nil
+            } else if line.hasPrefix("#") || line.isEmpty {
+                continue
+            } else if let fields = variant {
+                guard let url = resolve(raw) else { return nil }
+                variants.append(Variant(url: url, bandwidth: Int(fields["BANDWIDTH"] ?? "") ?? 0, group: fields["AUDIO"]))
+                variant = nil
                 continue
             } else {
-                guard expectsFile else { return nil }
-                expectsFile = false
+                guard pending else { return nil }
+                pending = false
             }
-            guard !raw.isEmpty, files.count < 4097, let url = URL(string: raw, relativeTo: base)?.absoluteURL,
-                  sameOrigin(base, url), url.user == nil, url.password == nil else { return nil }
-            files.append(url)
+            guard let url = resolve(raw), parts.count < 50000 else { return nil }
+            var bytes: Range<Int64>?
+            if let value = range {
+                let pair = value.split(separator: "@", omittingEmptySubsequences: false)
+                guard pair.count <= 2, let size = Int64(pair[0]), size > 0 else { return nil }
+                let implicit = parts.last?.url == url ? parts.last?.bytes?.upperBound : nil
+                guard let offset = pair.count == 2 ? Int64(pair[1]) : implicit,
+                      offset >= 0, offset <= Int64.max - size else { return nil }
+                bytes = offset..<(offset + size)
+                range = nil
+            }
+            parts.append(Part(url: url, bytes: bytes))
         }
-        return files.count > 1 && !expectsFile ? files : nil
+        guard !pending, variant == nil, range == nil else { return nil }
+        if variants.isEmpty {
+            guard lines.contains("#EXT-X-ENDLIST"), parts.count > (fragmented ? 1 : 0) else { return nil }
+        } else {
+            guard parts.isEmpty else { return nil }
+            variants.sort { $0.bandwidth > $1.bandwidth }
+        }
     }
 }

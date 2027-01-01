@@ -87,6 +87,25 @@ async function playback() {
     const mixed = await run('links','mixed');
     assert.equal(mixed.playing[0],1);
     assert.equal((await run('download','mixed')).url,cold.currentSrc);
+    // Delayed start, paused blob player and standard PiP, including a
+    // replacement after the selected source disappeared.
+    let standard = 0;
+    const blob = {...cold, currentSrc:'blob:https://example.test/session', paused:true, readyState:2,
+        play(){ return Promise.resolve(); }, webkitSupportsPresentationMode:()=>false,
+        requestPictureInPicture(){ standard++; return Promise.resolve(); }};
+    cold.isConnected = false;
+    videos.splice(0, videos.length, blob);
+    assert.equal(await run('quick','child'),'changed');
+    await run('stopQuick','child');
+    assert.equal(await run('quick','child'),'settle');
+    clock += 1000;
+    assert.equal(await run('quick','child'),'play');
+    clock += 2000;
+    assert.equal(await run('quick','child'),'wait');
+    blob.paused = false;
+    blob.currentTime += .05;
+    assert.equal(await run('quick','child'),'sent');
+    assert.equal(standard,1);
     videos.splice(0);
     doc.getElementsByTagName = tag => tag === 'audio' ? [cold] : [];
     assert.equal(await run('quick','audio'),'wait');

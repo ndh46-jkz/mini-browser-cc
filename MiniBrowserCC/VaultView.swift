@@ -33,7 +33,14 @@ struct VaultView: View {
     @State private var draft: BrowserStore.Shelf?
     @State private var source: PersonalToolsWorkspace.Source?
     @State private var loading = true
-    @State private var showDraftImport = false
+    private struct DraftImport: Identifiable {
+        let id = UUID()
+        let row: BrowserStore.Shelf
+        let source: PersonalToolsWorkspace.Source
+    }
+    @State private var importing: DraftImport?
+    @State private var reviewing: BrowserStore.Shelf?
+    @State private var deleting: BrowserStore.Shelf?
     @ObservedObject private var jobs = VaultJobs.shared
 
     private let filters = ["Tất cả", "Video", "Ảnh", "Lưới", "Thẻ", "Ghi chú"]
@@ -104,6 +111,13 @@ struct VaultView: View {
                         } label: {
                             shelfRowCard(row)
                         }
+                        .contextMenu {
+                            Button("Mở URL") { openSource(row.url) }
+                            Button("Sao chép URL") { UIPasteboard.general.string = row.url.rawValue }
+                            Button("Ghi chú, thẻ và quản lý") { reviewing = row }
+                            Button("Xóa trang khỏi Kho", role: .destructive) { deleting = row }
+                                .disabled(jobs.running)
+                        }
                     }
                 } header: {
                     if !visibleRows.isEmpty {
@@ -119,28 +133,49 @@ struct VaultView: View {
         .onChange(of: filter) { _ in applyFilter() }
         .onChange(of: jobs.revision) { _ in reload() }
         .onAppear { if loading { refresh() } else { reload() } }
-        .sheet(isPresented: $showDraftImport) {
-            if let draft, let source {
-                NavigationStack {
-                    List {
-                        VaultJobStatus(store: store)
-                        VaultImportView(
-                            store: store,
-                            row: draft,
-                            authorized: { source.matches(page()) },
-                            discovery: vaultDiscovery,
-                            canScan: { source.matches(page()) }
-                        )
-                    }
-                    .listStyle(.insetGrouped)
-                    .navigationTitle("Lưu media vào Kho")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Xong") {
-                                showDraftImport = false
-                                reload()
-                            }
+        .alert("Xóa toàn bộ trang khỏi Kho?", isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+        ), presenting: deleting) { row in
+            Button("Xóa toàn bộ", role: .destructive) {
+                store.changeShelf(row, .erase) { result in
+                    if case .failure(let failure) = result { error = failure }
+                    reload()
+                }
+            }
+            Button("Hủy", role: .cancel) {}
+        } message: { row in
+            Text(verbatim: "\(row.url.rawValue)\nXóa cả ghi chú, liên kết thẻ và \(row.ids.count) media. Không thể hoàn tác.")
+        }
+        .sheet(item: $reviewing) { row in
+            NavigationStack {
+                ShelfDetail(store: store, row: row, discovery: vaultDiscovery,
+                            canScan: { source?.pageURL == row.url && source?.matches(page()) == true },
+                            openSource: openSource, changed: reload)
+                    .toolbar { Button("Xong") { reviewing = nil } }
+            }
+        }
+        .sheet(item: $importing) { item in
+            let draft = item.row
+            let source = item.source
+            NavigationStack {
+                List {
+                    VaultJobStatus(store: store)
+                    VaultImportView(
+                        store: store,
+                        row: draft,
+                        authorized: { source.matches(page()) },
+                        discovery: vaultDiscovery,
+                        canScan: { source.matches(page()) }
+                    )
+                }
+                .listStyle(.insetGrouped)
+                .navigationTitle("Lưu media vào Kho")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Xong") {
+                            importing = nil
+                            reload()
                         }
                     }
                 }
@@ -193,7 +228,7 @@ struct VaultView: View {
                     .buttonStyle(.borderedProminent)
 
                     Button {
-                        showDraftImport = true
+                        importing = DraftImport(row: draft, source: source)
                     } label: {
                         Label("Thêm media", systemImage: "photo.badge.plus")
                             .font(.subheadline.weight(.semibold))
@@ -245,9 +280,9 @@ struct VaultView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                if draft != nil && source != nil {
+                if let draft, let source {
                     Button {
-                        showDraftImport = true
+                        importing = DraftImport(row: draft, source: source)
                     } label: {
                         Label("Bắt đầu với trang hiện tại", systemImage: "plus")
                             .font(.subheadline.weight(.semibold))
@@ -414,6 +449,8 @@ private struct ShelfDetail: View {
     @State private var problem: VaultError?
     @State private var targets = [BrowserStore.Shelf]()
     @State private var showFullURL = false
+    @State private var inspecting: VaultMedia?
+    @State private var inspectingGrid: VaultAsset?
     @State private var showImportSheet = false
     @State private var pickerMode: TargetPickerMode?
 
@@ -555,6 +592,16 @@ private struct ShelfDetail: View {
                                 }
                             }
                         }
+                        .contextMenu {
+                            Button("Xem và xuất") { inspecting = item }
+                            Button("Chuyển đến trang khác…") {
+                                selected = [item.id]
+                                pickerMode = .move
+                            }.disabled(jobs.running || targets.isEmpty)
+                            Button("Xóa riêng mục này", role: .destructive) {
+                                ask(.remove([item.id]), "Xóa vĩnh viễn mục này? Giữ trang, ghi chú và các mục khác.")
+                            }.disabled(jobs.running)
+                        }
                     }
 
                     ForEach(filteredGrids) { grid in
@@ -580,6 +627,16 @@ private struct ShelfDetail: View {
                                     }
                                 }
                             }
+                        }
+                        .contextMenu {
+                            Button("Xem và xuất") { inspectingGrid = grid }
+                            Button("Chuyển đến trang khác…") {
+                                selected = [grid.id]
+                                pickerMode = .move
+                            }.disabled(jobs.running || targets.isEmpty)
+                            Button("Xóa riêng mục này", role: .destructive) {
+                                ask(.remove([grid.id]), "Xóa vĩnh viễn mục này? Giữ trang, ghi chú và các mục khác.")
+                            }.disabled(jobs.running)
                         }
                     }
                 }
@@ -717,6 +774,18 @@ private struct ShelfDetail: View {
                 problem = .stale
             }
             changed()
+        }
+        .sheet(item: $inspecting) { item in
+            NavigationStack {
+                LocalMediaDetail(store: store, row: row, item: item, openSource: openSource)
+                    .toolbar { Button("Xong") { inspecting = nil } }
+            }
+        }
+        .sheet(item: $inspectingGrid) { grid in
+            NavigationStack {
+                CCCLBGridDetail(store: store, grid: grid, openSource: openSource)
+                    .toolbar { Button("Xong") { inspectingGrid = nil } }
+            }
         }
         .sheet(isPresented: $showImportSheet) {
             NavigationStack {

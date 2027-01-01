@@ -288,14 +288,25 @@
         let rendered = null, frameID, active = true, error;
         const draw = () => ctx.drawImage(player, 0, 0, canvas.width, canvas.height);
         const begin = now(), start = player.currentTime;
+        const first = !state.shots.length && !lab.seed;
+        let retried = false;
         const drawFrame = (_, meta) => {
             if (!active || state.stop || player !== video || now() >= end) return;
             try {
-                if (meta.mediaTime >= target - 0.5 && meta.mediaTime <= target + 2.5) {
+                if (first ? Math.abs(meta.mediaTime - target) <= 0.25 :
+                    meta.mediaTime >= target - 0.5 && meta.mediaTime <= target + 2.5) {
+                    if (first) player.pause();
                     draw();
                     rendered = meta.mediaTime;
                     verifiedFrame = true;
                 } else {
+                    if (first && meta.mediaTime > target + 0.25) {
+                        player.pause();
+                        if (retried) { error = new Error('frameUnavailable'); return; }
+                        retried = true;
+                        player.currentTime = target;
+                        player.play().catch(() => {});
+                    }
                     frameID = player.requestVideoFrameCallback(drawFrame);
                 }
             } catch (exception) {
@@ -308,12 +319,22 @@
         };
         try {
             if (player.requestVideoFrameCallback) frameID = player.requestVideoFrameCallback(drawFrame);
-            player.play().catch(() => {});
+            if (first && player.requestVideoFrameCallback) {
+                // Arm the callback before the seek, so the first presented
+                // frame can be sampled while paused. Resume only on a stall.
+                player.pause();
+                player.currentTime = target;
+            } else player.play().catch(() => {});
+            let resumed = false;
             let sig;
             let flushEnd, lastConfirmed;
             while (true) {
                 if (error) throw error;
                 check(end);
+                if (first && rendered === null && !resumed && !player.seeking && now() - begin > 240) {
+                    resumed = true;
+                    player.play().catch(() => {});
+                }
                 if (rendered !== null) {
                     lastConfirmed = rendered;
                     sig = signature(canvas);
@@ -367,6 +388,7 @@
 
     async function capture(target, end, duration, recovered) {
         enter('seek');
+        video.pause();
         let seek = target, nudged = false, jumps = 0;
         if (Math.abs(video.currentTime - seek) > 0.01) video.currentTime = seek;
         await sleep(100);
@@ -553,6 +575,22 @@
             }
             if (!verified) fail('sourceChanged');
         }
+        if (lab.nativeTiles) {
+            const prior = lab.prior && JSON.parse(lab.prior);
+            if (prior) {
+                const index = prior.tiles.findIndex(t => t.status === 'valid');
+                const old = prior.tiles[index], fresh = seed.tiles[index];
+                if (!old || prior.duration !== seed.duration || !fresh?.jpeg || Math.abs(old.time - fresh.time) > .25)
+                    fail('sourceChanged');
+                const probe = await decodeTile(fresh);
+                const verified = same(signature(probe), old.sig, 8);
+                clearCanvas(probe);
+                if (!verified) fail('sourceChanged');
+                seed.box = prior.box;
+                seed.base = prior.base;
+                prior.tiles.forEach((tile, i) => { if (tile.status === 'valid') seed.tiles[i] = tile; });
+            }
+        }
         state.box = seed.box;
         state.base = seed.base;
         for (const [i, tile] of seed.tiles.entries()) {
@@ -561,17 +599,34 @@
                 if (lab.local) state.shots[i] = tile;
                 continue;
             }
-            const image = new Image();
-            image.src = tile.jpeg;
-            await image.decode();
-            if (state.stop) fail('cancel');
-            if (image.naturalWidth > 640 || image.naturalHeight > 640) fail('invalidResult');
-            const canvas = document.createElement('canvas');
-            canvas.width = image.naturalWidth;
-            canvas.height = image.naturalHeight;
+            const canvas = await decodeTile(tile);
+            if (lab.nativeTiles && !tile.sig) {
+                const sig = signature(canvas);
+                const box = bounds(canvas.getContext('2d'), canvas.width, canvas.height);
+                if (!box || state.shots.some(shot => shot?.sig && same(shot.sig, sig))) {
+                    clearCanvas(canvas);
+                    state.shots[i] = seed.tiles[i] = {time:tile.time, status:box ? 'duplicate' : 'black'};
+                    continue;
+                }
+                tile.sig = Array.from(sig);
+                seed.base ??= {width:canvas.width, height:canvas.height};
+            }
             state.shots[i] = { ...tile, canvas };
-            canvas.getContext('2d').drawImage(image, 0, 0);
         }
+        if (lab.nativeTiles) lab.seed = JSON.stringify(seed);
+    }
+
+    async function decodeTile(tile) {
+        const image = new Image();
+        image.src = tile.jpeg;
+        await image.decode();
+        if (state.stop) fail('cancel');
+        if (image.naturalWidth > 640 || image.naturalHeight > 640) fail('invalidResult');
+        const canvas = document.createElement('canvas');
+        canvas.width = image.naturalWidth;
+        canvas.height = image.naturalHeight;
+        canvas.getContext('2d').drawImage(image, 0, 0);
+        return canvas;
     }
 
     let started = false;
