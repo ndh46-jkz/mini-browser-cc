@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export MINICC_EXPECTED_SHA=a521afac94b090ea50d777e58ba37fabfbb1c969
+export MINICC_EXPECTED_SHA=531fb488c9023e8b897009e295de566997f0fd69
 export MINICC_EXPECTED_VERSION=2.6.1
 export MINICC_EXPECTED_BUILD=2060100
-TREE=ddcd0c264614e6b2ac58bff7b4d155ef5e5ec329
-PARENT=5f39c8f473318ed7e40ec5c6174bac94c53c7ccf
+TREE=281f7b46e2028f6c91fd008f727fce6d0a966218
+PARENT=a521afac94b090ea50d777e58ba37fabfbb1c969
 cd "$BITRISE_SOURCE_DIR"
 test "$(git rev-parse HEAD)" = "$MINICC_EXPECTED_SHA"
 test "$(git rev-parse HEAD^{tree})" = "$TREE"
@@ -161,7 +161,7 @@ with zipfile.ZipFile('dist/MiniBrowserCC.ipa') as z:
         if orig.is_file() and orig.suffix in ('.txt','.js'):
             matches=[n for n in z.namelist() if n.endswith('/'+orig.name)]
             assert len(matches)==1 and z.read(matches[0])==orig.read_bytes(), orig.name
-m.update(bundle_id=pl['CFBundleIdentifier'],tree='ddcd0c264614e6b2ac58bff7b4d155ef5e5ec329',parent='5f39c8f473318ed7e40ec5c6174bac94c53c7ccf',device_validation='DEVICE_PENDING',candidate=True,qa_scope='native affected regressions and 6 hosted tests; no real device validation')
+m.update(bundle_id=pl['CFBundleIdentifier'],tree='281f7b46e2028f6c91fd008f727fce6d0a966218',parent='a521afac94b090ea50d777e58ba37fabfbb1c969',device_validation='DEVICE_PENDING',candidate=True,qa_scope='native affected regressions and 6 hosted tests; no real device validation')
 p.write_text(json.dumps(m,indent=2)+'\n')
 PY
 artifact="$BITRISE_DEPLOY_DIR/MiniCC-2.6.1-2060100-QA-PRIVATE.zip"

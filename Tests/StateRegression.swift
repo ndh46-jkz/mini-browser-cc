@@ -3052,8 +3052,11 @@ extension StateRegression {
         }
         let rotPrev = usageRotDir.appendingPathComponent("MiniCC-Trace.previous.txt")
         let rotCurr = try String(contentsOf: usageRotDir.appendingPathComponent("MiniCC-Trace.txt"), encoding: .utf8)
-        precondition(FileManager.default.fileExists(atPath: rotPrev.path))
+        // 261 folds legacy TRACE generations into one bounded rolling file.
+        precondition(!FileManager.default.fileExists(atPath: rotPrev.path))
+        precondition(rotCurr.utf8.count <= 4096)
         precondition(rotCurr.contains("ROTATION retained_bytes="))
+        precondition(rotCurr.contains("action=dataExport") && rotCurr.contains("action=organizerOpen"))
 
         let perfUsageDiag = Diagnostics(directory: try organizerDirectory(base, "ea-p12-usage-perf"), batchDelay: 60)
         perfUsageDiag.setMode(.trace, tabCount: 1500)
