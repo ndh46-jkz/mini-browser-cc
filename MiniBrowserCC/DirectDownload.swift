@@ -246,7 +246,10 @@ struct DirectDownload {
 extension DirectDownload {
     // Read only a prefix for movies. A still continues on this same response
     // into staging, with the same redirect and credential policy as fetch().
-    static func preview(_ raw: String, access: MediaAccess) async throws -> StagedAsset? {
+    enum Probe {
+        case image(StagedAsset), movie, playlist
+    }
+    static func preview(_ raw: String, access: MediaAccess) async throws -> Probe {
         guard let url = MediaDiscovery.httpURL(raw)?.url, let request = access.request(url) else { throw MediaIssue.source }
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
@@ -269,11 +272,12 @@ extension DirectDownload {
         while prefix.count < 512, let byte = try await stream.next() { prefix.append(byte) }
         guard !prefix.isEmpty else { throw MediaIssue.incomplete }
         let head = String(decoding: prefix.prefix(128), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if MediaAccess.playlistHeader(prefix) { return nil }
+        if MediaAccess.playlistHeader(prefix) { return .playlist }
         let image = CGImageSourceCreateWithData(prefix as CFData, nil).flatMap { CGImageSourceGetType($0) as String? }
         if image == nil && (head.hasPrefix("<!doctype html") || head.hasPrefix("<html")) { throw MediaIssue.container }
         let movie = prefix.dropFirst(4).starts(with: "ftyp".utf8) && !["heic","heix","avif","mif1","hevc"].contains(String(decoding: prefix.dropFirst(8).prefix(4), as: UTF8.self))
-        if image == nil && (movie || response.mimeType?.hasPrefix("image/") != true) { return nil }
+        if image == nil && movie { return .movie }
+        guard image != nil || response.mimeType?.hasPrefix("image/") == true else { throw MediaIssue.container }
         guard response.expectedContentLength <= 100_000_000 else { throw MediaIssue.image }
         let item = StagedAsset(index: 1, locator: ExactResourceURL(raw))
         let handle = try DataBackup.exclusiveFile(item.file)
@@ -292,6 +296,6 @@ extension DirectDownload {
         try handle.write(contentsOf: prefix)
         guard response.expectedContentLength < 0 || count == response.expectedContentLength else { throw MediaIssue.incomplete }
         try item.inspect(allowVideo: false)
-        return item
+        return .image(item)
     }
 }

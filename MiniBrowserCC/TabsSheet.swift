@@ -395,6 +395,7 @@ struct TabsSheet: View {
                     Text(organizerError ?? "")
                 }
                 .navigationTitle("Tab (\(snapshot.count))")
+                .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .navigationBarLeading) {
                         Button("Tab mới") {

@@ -41,6 +41,26 @@ struct LabRun: Codable, Identifiable {
     }
 
     static let launchID = UUID()
+    enum Engine: String, Codable { case avFoundation, native, hls }
+    struct Actual: Codable {
+        let attempt: Int
+        let engine: Engine
+        let version: String?
+    }
+    var actual: [Actual]?
+    var nativeLoadMs: Int?
+    var nativeSampleMs: Int?
+    var firstJPEGMs: Int?
+    var interruptionReason: String?
+    var userWaitMs: Int?
+    var discoveryMs: Int?
+    var sampling: String?
+    var routeReason: String?
+    var learning: String?
+    var rangeRequests: Int?
+    var loadedBytes: Int?
+    var measuredResponses: Int?
+    var segments: Int?
     var schema = "TRACE/ASTRA-2.0.0/2"
     // Optional for 6060601 imports. No invented dates or IDs for historical data.
     var startedUTC: Double?
@@ -104,8 +124,12 @@ struct LabRun: Codable, Identifiable {
     mutating func add(_ event: String) {
         let ms = max(0, Int((ProcessInfo.processInfo.systemUptime - began) * 1000))
         if !cleanup { elapsedMs = ms }
-        if event == "selection" { selectedAtMs = ms }
-        if event.hasPrefix("confirm ") { confirmedAtMs = ms }
+        if event == "avMetadata" { nativeLoadMs = ms - (workerAtMs ?? ms) }
+        if event == "avFirstJPEG" { firstJPEGMs = ms }
+        if event == "avTiles", let nativeLoadMs, let workerAtMs { nativeSampleMs = ms - workerAtMs - nativeLoadMs }
+        if event.hasPrefix("avPartial ") { interruptionReason = String(event.dropFirst(10)) }
+        if event == "selection" { selectedAtMs = ms; discoveryMs = ms }
+        if event.hasPrefix("confirm ") { confirmedAtMs = ms; userWaitMs = selectedAtMs.map { max(0, ms - $0) } }
         if event.hasPrefix("valid ") {
             valid += 1
             if firstValidMs == nil { firstValidMs = ms }
@@ -122,6 +146,11 @@ struct LabRun: Codable, Identifiable {
         if event.hasPrefix("engine ") {
             if engineStarted { attempt += 1 }
             engineStarted = true
+            let name = event.split(separator: " ").dropFirst().first.map(String.init) ?? ""
+            let kind: Engine = name == "AVFoundation" ? .avFoundation : name.hasPrefix("hls-") ? .hls : .native
+            let version = kind == .hls ? String(name.dropFirst(4)) : nil
+            if actual == nil { actual = [] }
+            actual?.append(Actual(attempt: attempt, engine: kind, version: version))
         }
         if effective.count < 20 && (event.hasPrefix("boot ") || event.hasPrefix("engine ")) {
             effective.append("A\(attempt) " + event)
@@ -147,9 +176,8 @@ struct LabRun: Codable, Identifiable {
             let n = offset + 1
             let samples = groups[n] ?? []
             let engine = samples.first(where: { $0.event.hasPrefix("engine ") })?.event.dropFirst(7)
-            let boot = samples.first(where: { $0.event.hasPrefix("boot ") })?.event.dropFirst(5)
             let native = samples.first?.event.hasPrefix("avFallback ") == true
-            let label = native ? "AVFoundation" : String((engine ?? boot ?? "—").prefix { $0 != " " })
+            let label = native ? "AVFoundation" : String((engine ?? "—").prefix { $0 != " " })
             let end = groups[n + 1]?.first?.ms ?? (cleanup && n == attempt ? elapsedMs : nil)
             let duration = samples.first.flatMap { start in end.map { max(0, $0 - start.ms) } }
             let failure = samples.last(where: { $0.event.hasPrefix("fallback ") || $0.event.hasPrefix("avFailed ") })?.event
@@ -167,7 +195,7 @@ struct LabRun: Codable, Identifiable {
 enum LabSignal {
     static func parse(_ body: [String: Any]) -> String? {
         guard let name = body["name"] as? String,
-              ["segmentLimit","anchorCheck","tileBytes","crop","cropOffset","retained","verifyAnchor","recompose",
+              ["renditionCap","segmentLimit","anchorCheck","tileBytes","crop","cropOffset","retained","verifyAnchor","recompose",
                "seekNudge","bufferJump","reload","manifestTiming","segmentTiming","levelTiming",
                "videoCallback","clockOnly","boundsStart","boundsEnd","frameFailure",
                "transport","manifestRequest","levelLoaded","audioLoaded","metadata","canPlay","seekable","seek",
@@ -214,5 +242,60 @@ struct LabArchive: Codable {
         }
         return try JSONEncoder().encode(Package(summary: runs.map(\.summary), modes: LabMode.allCases,
                                                 byMode: groups, archive: self))
+    }
+}
+
+// Group keys are container-keyed host digests. Families identify independent
+// videos only. These statistics never grant access or attest a source.
+struct CaptureLearning: Codable {
+    struct Observation: Codable {
+        let group: String
+        let family: String
+        let mode: LabMode
+        let date: Date
+        let result: String
+        let msPerFrame: Int
+        let loadedBytes: Int?
+        let segments: Int?
+        var requests: Int? = nil
+    }
+    var samples = [Observation]()
+    static let key = "ccclb.routing.v1"
+
+    static func read() -> Self {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let history = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+        return history
+    }
+
+    mutating func record(_ row: Observation) {
+        samples.removeAll { $0.group == row.group && $0.family == row.family && $0.mode == row.mode }
+        samples.insert(row, at: 0)
+        samples = Array(samples.prefix(120))
+    }
+
+    func shouldCoalesce(group: String, now: Date = Date()) -> Bool {
+        // Amortize repeated round trips only when three independent assets
+        // needed many short reads with room in the byte budget.
+        let recent = samples.filter { $0.group == group && (0...1209600).contains(now.timeIntervalSince($0.date)) }.prefix(3)
+        return recent.count == 3 && recent.allSatisfy {
+            $0.mode == .auto && $0.result == "efficient" && ($0.requests ?? 0) >= 48 &&
+                ($0.loadedBytes ?? Int.max) < 16 * 1024 * 1024
+        }
+    }
+
+    func order(_ routes: [LabMode], group: String, now: Date = Date()) -> [LabMode] {
+        let recent = samples.filter { $0.group == group && (0...1209600).contains(now.timeIntervalSince($0.date)) }
+        var ranked = [(LabMode, Int)]()
+        for route in routes {
+            let rows = recent.filter { $0.mode == route }
+            if let first = rows.first, first.result == "incompatible",
+               now.timeIntervalSince(first.date) < 86400 { continue }
+            let wins = rows.prefix(3)
+            let efficient = wins.count == 3 && wins.allSatisfy { $0.result == "efficient" }
+            let score = efficient ? wins.reduce(0) { $0 + $1.msPerFrame } : Int.max
+            ranked.append((route, score))
+        }
+        return ranked.isEmpty ? routes : ranked.sorted { $0.1 < $1.1 }.map { $0.0 }
     }
 }

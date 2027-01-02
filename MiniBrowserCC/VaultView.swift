@@ -1712,11 +1712,7 @@ private struct ShelfDetail: View {
                 Button(action: toggle) { tile }
                     .buttonStyle(.plain)
             } else {
-                NavigationLink {
-                    LocalMediaDetail(store: store, row: row, item: item, openSource: openSource)
-                } label: {
-                    tile
-                }
+                Button { inspecting = item } label: { tile }
                 .buttonStyle(.plain)
             }
         }
@@ -1762,11 +1758,7 @@ private struct ShelfDetail: View {
                 Button(action: toggle) { tile }
                     .buttonStyle(.plain)
             } else {
-                NavigationLink {
-                    CCCLBGridDetail(store: store, grid: grid, openSource: openSource)
-                } label: {
-                    tile
-                }
+                Button { inspectingGrid = grid } label: { tile }
                 .buttonStyle(.plain)
             }
         }

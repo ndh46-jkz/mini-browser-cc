@@ -243,7 +243,7 @@ struct AlbumView: View {
         _ = commitChecked { library in
             guard let livePic = library.pictures.first(where: { $0.mediaID == picture.mediaID }),
                   livePic == picture,
-                  livePic.parent == ownerFolder.id,
+                  library.contains(livePic, in: ownerFolder.id),
                   let folderIndex = library.folders.firstIndex(of: ownerFolder) else {
                 store.message = "Ảnh hoặc thư mục sở hữu đã thay đổi. Vui lòng thử lại."
                 throw ImageLibrary.Issue.missing
@@ -577,6 +577,8 @@ struct AlbumView: View {
                     }
                 }
                 Spacer()
+                Button(store.stopping ? "Đang dừng…" : "Dừng sau ảnh này") { store.stopBatch() }
+                    .disabled(store.stopping)
             }
             .padding(12)
             .background(Color(UIColor.secondarySystemGroupedBackground))
@@ -906,6 +908,10 @@ struct AlbumView: View {
         }
         .disabled(store.busy)
 
+        if let parent, parent != pic.parent {
+            Button("Đặt bìa thư mục đang xem") { setCoverSnapshot(picture: pic, owner: parent) }
+                .disabled(store.busy)
+        }
         if let owner = pic.parent {
             Button {
                 setCoverSnapshot(picture: pic, owner: owner)
@@ -1240,7 +1246,9 @@ private struct AlbumPager: View {
 
             if let pic = currentPicture {
                 let sizeText = ByteCountFormatter.string(fromByteCount: Int64(pic.bytes), countStyle: .file)
-                Text("\(currentIndex + 1)/\(pictures.count) · \(sizeText)")
+                let original = pic.originalBytes.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) }
+                let history = pic.compressionReason.flatMap { VaultMedia.Compression(rawValue: $0)?.label }
+                Text("\(currentIndex + 1)/\(pictures.count) · " + (original.map { $0 + " → " } ?? "") + sizeText + (history.map { " · " + $0 } ?? ""))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.white)
                     .padding(.horizontal, 10)

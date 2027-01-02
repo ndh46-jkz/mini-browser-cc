@@ -69,6 +69,22 @@ struct VaultRegression {
     }
 
     static func main() throws {
+        do {
+            let a = ClipInterval(start: 2, end: 5)
+            let b = ClipInterval(start: 7, end: 11)
+            let c = ClipInterval(start: 14, end: 18)
+            let original = [a, b, c]
+            let right = a.moved(to: 20, duration: 24, among: original)
+            precondition(right.id == a.id && right.end - right.start == 3 && right.start == 20)
+            precondition(right.moved(to: 8, duration: 24, among: original) == right)
+            precondition(right.moved(to: 2, duration: 24, among: original) == a)
+            for removing in [false, true] {
+                let kept = try ClipInterval.timeline([right, b, c], duration: 24, removing: removing)
+                let pair = c.seam(in: kept, removing: removing)!
+                if removing { precondition(pair.0.end == 14 && pair.1.start == 18) }
+                else { precondition(pair.0.id == c.id && pair.1.id == right.id) }
+            }
+        }
         let args = CommandLine.arguments
         if args.count == 4, args[1] == "--txn-child" {
             try txnChild(URL(fileURLWithPath: args[2]), args[3])

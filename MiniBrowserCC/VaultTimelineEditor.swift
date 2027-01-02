@@ -66,6 +66,7 @@ struct VaultTimelineEditor<Footer: View>: View {
 
     enum HandleSide { case start, end }
 
+    @GestureState private var moving: (id: UUID, delta: Double)?
     @State private var selectedID: UUID?
     @State private var activeHandle: HandleSide = .start
     @State private var playhead = 0.0
@@ -165,23 +166,26 @@ struct VaultTimelineEditor<Footer: View>: View {
     }
 
     private func nextAvailableGap() -> ClipInterval? {
-        let ordered = ranges.sorted { $0.start < $1.start }
+        let pivot = playhead > 0 ? playhead : (activeIndex.map { ranges[$0].end } ?? 0)
+        var gaps = [ClipInterval]()
         var cursor = 0.0
-        for r in ordered {
-            if r.start - cursor >= effectiveMinLength {
-                return ClipInterval(start: cursor, end: min(r.start, cursor + max(effectiveMinLength, min(15.0, r.start - cursor))))
-            }
-            cursor = max(cursor, r.end)
+        func addGap(until upper: Double) {
+            guard upper - cursor >= effectiveMinLength else { return }
+            let start = min(max(cursor, pivot), upper - effectiveMinLength)
+            gaps.append(ClipInterval(start: start, end: min(upper, start + max(15, effectiveMinLength))))
         }
-        if duration - cursor >= effectiveMinLength {
-            return ClipInterval(start: cursor, end: duration)
+        for segment in ranges.sorted(by: { $0.start < $1.start }) {
+            addGap(until: segment.start)
+            cursor = segment.end
         }
-        return nil
+        addGap(until: duration)
+        return gaps.min { abs($0.start - pivot) < abs($1.start - pivot) }
     }
 
     private func estimatedBytes(for seconds: Double) -> Double? {
         guard duration.isFinite, duration > 0, seconds.isFinite, seconds >= 0, sourceBytes > 0 else { return nil }
-        return Double(sourceBytes) * seconds / duration
+        let proportional = Double(sourceBytes) * seconds / duration
+        return compress && !high ? min(proportional, VaultEngine.budget(seconds)) : proportional
     }
 
     var body: some View {
@@ -383,8 +387,9 @@ struct VaultTimelineEditor<Footer: View>: View {
                         let seg = ranges[idx]
                         if seg.end > win.lower && seg.start < win.upper {
                             let isSelected = idx == activeIndex
-                            let leftX = xForTime(seg.start)
-                            let rightX = xForTime(seg.end)
+                            let delta = moving?.id == seg.id ? (moving?.delta ?? 0) : 0
+                            let leftX = xForTime(seg.start + delta)
+                            let rightX = xForTime(seg.end + delta)
                             let segWidth = max(rightX - leftX, 4)
                             let segColor: Color = remove ? .red : .green
 
@@ -396,8 +401,10 @@ struct VaultTimelineEditor<Footer: View>: View {
                                         .strokeBorder(isSelected ? segColor : Color.clear,
                                                       lineWidth: isSelected ? 2.5 : 0)
                                 )
-                                .offset(x: leftX)
                                 .contentShape(Rectangle())
+                                .gesture(moveGesture(seg, scale: span / Double(usableWidth)))
+                                .offset(x: leftX)
+                                .zIndex(moving?.id == seg.id ? 2 : 0)
                                 .onTapGesture {
                                     selectedID = seg.id
                                     zoomCenter = (seg.start + seg.end) / 2
@@ -436,7 +443,7 @@ struct VaultTimelineEditor<Footer: View>: View {
                 }
             }
 
-            Text("Kéo nhanh trên thanh để định vị. Giữ dừng ~0,5 giây ở đầu kéo để phóng to chỉnh ~1 giây.")
+            Text("Kéo thân để di chuyển cả đoạn. Thả chồng lên đoạn khác sẽ trở về chỗ cũ. Giữ đầu kéo 0,5 giây để phóng to.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
@@ -471,6 +478,24 @@ struct VaultTimelineEditor<Footer: View>: View {
             )
             .offset(x: x)
             .accessibilityLabel(side == .start ? "Mốc bắt đầu" : "Mốc kết thúc")
+    }
+
+    private func moveGesture(_ segment: ClipInterval, scale: Double) -> some Gesture {
+        DragGesture(minimumDistance: 5, coordinateSpace: .named("clipTrack"))
+            .updating($moving) { value, state, _ in
+                let delta = min(duration - segment.end, max(-segment.start, Double(value.translation.width) * scale))
+                state = (segment.id, delta)
+            }
+            .onChanged { _ in selectedID = segment.id }
+            .onEnded { value in
+                guard let index = ranges.firstIndex(where: { $0.id == segment.id }) else { return }
+                let proposed = segment.start + Double(value.translation.width) * scale
+                let result = segment.moved(to: proposed, duration: duration, among: ranges)
+                ranges[index] = result
+                selectedID = result.id
+                zoomCenter = (result.start + result.end) / 2
+                onSeekExact(result.start)
+            }
     }
 
     private func dragGesture(for index: Int, side: HandleSide, timeForX: @escaping (CGFloat) -> Double) -> some Gesture {
@@ -585,9 +610,9 @@ struct VaultTimelineEditor<Footer: View>: View {
                 }
                 .buttonStyle(.bordered)
 
-                if let parts = keptParts, parts.count >= 2 {
+                if let parts = keptParts, let pair = seg.seam(in: parts, removing: remove) {
                     Button {
-                        onPreviewSeam(parts[0], parts[1])
+                        onPreviewSeam(pair.0, pair.1)
                     } label: {
                         Label("Xem nối", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
                             .font(.subheadline.weight(.semibold))
@@ -705,7 +730,9 @@ struct VaultTimelineEditor<Footer: View>: View {
     }
 
     private func estimateSummaryCard(keptParts: [ClipInterval], keptDuration: Double) -> some View {
-        let totalEstimate = estimatedBytes(for: keptDuration)
+        let totalEstimate: Double? = split && sourceBytes > 0
+            ? keptParts.compactMap { estimatedBytes(for: $0.end - $0.start) }.reduce(0, +)
+            : estimatedBytes(for: keptDuration)
         return HStack(alignment: .top, spacing: 8) {
             Image(systemName: split ? "scissors" : "film.stack")
                 .foregroundStyle(Color.accentColor)
@@ -716,6 +743,7 @@ struct VaultTimelineEditor<Footer: View>: View {
                     .font(.subheadline.weight(.semibold))
 
                 if let totalEstimate {
+                    if compress { Text("Theo ngân sách nén. Dung lượng thực phụ thuộc nội dung và bộ mã hóa.").font(.caption) }
                     Text(String(format: "Tổng ước tính ~%.2f MB", totalEstimate / 1e6))
                         .font(.caption.monospacedDigit())
                 } else {

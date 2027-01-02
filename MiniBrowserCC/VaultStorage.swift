@@ -445,6 +445,29 @@ struct ClipInterval: Identifiable, Equatable {
     var start: Double
     var end: Double
 
+    // Preview translation is transient. Only a valid drop changes the model.
+    func moved(to proposed: Double, duration: Double, among others: [Self]) -> Self {
+        let length = end - start
+        guard proposed.isFinite, length > 0, length <= duration else { return self }
+        var result = self
+        result.start = min(max(0, proposed), duration - length)
+        result.end = min(duration, result.start + length)
+        guard !others.contains(where: { $0.id != id && result.start < $0.end && result.end > $0.start }) else { return self }
+        return result
+    }
+
+    func seam(in kept: [Self], removing: Bool) -> (Self, Self)? {
+        guard kept.count > 1 else { return nil }
+        if removing {
+            guard let left = kept.last(where: { $0.end <= start }),
+                  let right = kept.first(where: { $0.start >= end }) else { return nil }
+            return (left, right)
+        }
+        guard let index = kept.firstIndex(where: { $0.id == id }) else { return nil }
+        let left = min(index, kept.count - 2)
+        return (kept[left], kept[left + 1])
+    }
+
     static func timeline(_ ranges: [Self], duration: Double, removing: Bool) throws -> [Self] {
         var cursor = 0.0
         var kept = [Self]()

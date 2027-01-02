@@ -38,6 +38,7 @@ final class CCCLBSourceReader {
     private struct Response: Decodable {
         let href: String
         let documentURL: String?
+        let reused: Bool?
         let activation: String?
         let status: String?
         let rows: [CCCLBCandidate]?
@@ -75,6 +76,21 @@ final class CCCLBSourceReader {
         self.blockedPatterns = blockedPatterns
         self.mountedView = mountedView
         self.mediaFrame = mediaFrame
+    }
+
+    func compare(previous: String, embedded: Bool, complete: @escaping (String) -> Void) {
+        if savedDirect != nil { complete("same"); return }
+        guard let page = workspace.validatedSource(against: currentSource()),
+              let view = mountedView(page.tabID) else { complete("changed"); return }
+        if previous.isEmpty || page.directMediaType != nil { complete("same"); return }
+        MediaDiscovery.read(in: view, mode: "compare", frame: embedded ? mediaFrame(page.tabID, view) : nil,
+                            blockedPatterns: blockedPatterns(), previousURL: previous) { [weak self, weak view] result in
+            guard let self, let view, view === self.mountedView(page.tabID), page.matches(self.currentSource()) else {
+                complete("changed")
+                return
+            }
+            complete((try? result.get() as? String) ?? "empty")
+        }
     }
 
     func accessProvider(for input: CCCLBInput) -> () async -> MediaAccess {
@@ -345,6 +361,7 @@ final class CCCLBSourceReader {
                 return
             }
             if selection == -1 {
+                if response.reused == true { self.observe?("reuse GetMedia") }
                 let reportedActivation = response.activation ?? ""
                 let activation = ["off", "played", "rejected", "requested", "skipped"].contains(reportedActivation)
                     ? reportedActivation : "unknown"

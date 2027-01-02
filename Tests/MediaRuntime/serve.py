@@ -40,6 +40,10 @@ class Handler(BaseHTTPRequestHandler):
     def respond(self, send_body):
         location = urlsplit(self.path)
         path = location.path
+        params = parse_qs(location.query)
+        if params.get("status") in (["403"], ["410"]):
+            self.send_error(int(params["status"][0]))
+            return
         if path == "/page":
             data, mime = PAGE, "text/html; charset=utf-8"
         elif path == "/embedded":
@@ -81,6 +85,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         size = len(data)
         match = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
+        if params.get("range") == ["ignore"]:
+            match = None
         start, end = 0, size - 1
         if match:
             start = int(match[1])
@@ -98,7 +104,8 @@ class Handler(BaseHTTPRequestHandler):
         if path not in ("/denied.mp4", "/denied.m3u8"):
             self.send_header("Access-Control-Allow-Origin", "*")
         if match:
-            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            reported = start + 1 if params.get("range") == ["wrong"] else start
+            self.send_header("Content-Range", f"bytes {reported}-{end}/{size}")
         self.end_headers()
         if send_body:
             try:

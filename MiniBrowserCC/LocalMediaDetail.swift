@@ -169,6 +169,18 @@ struct LocalMediaDetail: View {
     @State private var moveSnapshot: MediaActionSnapshot?
     @State private var deleteSnapshot: MediaActionSnapshot?
     @State private var showFullscreen = false
+    @State private var transferRate: Float?
+    private func transferPlayback(_ expanded: Bool) {
+        transferRate = player?.rate
+        showFullscreen = expanded
+    }
+
+    private func resumeTransfer() {
+        guard let rate = transferRate, let player else { return }
+        transferRate = nil
+        if rate > 0 { player.playImmediately(atRate: rate) }
+        else { player.pause() }
+    }
     @State private var showFullImage = false
     @State private var showProvenance = false
     @State private var seamTask: Task<Void, Never>?
@@ -465,9 +477,12 @@ struct LocalMediaDetail: View {
     private func inlinePlayer(_ player: AVPlayer) -> some View {
         FullScreenVideoSheet(player: player)
             .background(Color.black)
+            .onChange(of: showFullscreen) { expanded in
+                if !expanded { DispatchQueue.main.async { resumeTransfer() } }
+            }
             .overlay(alignment: .bottomTrailing) {
                 Button {
-                    showFullscreen = true
+                    transferPlayback(true)
                 } label: {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
                         .font(.system(size: 13, weight: .semibold))
@@ -485,9 +500,10 @@ struct LocalMediaDetail: View {
     private var fullscreen: some View {
         if let player {
             FullScreenVideoSheet(player: player)
+                .onAppear { resumeTransfer() }
                 .ignoresSafeArea()
                 .overlay(alignment: .topTrailing) {
-                    Button("Đóng") { showFullscreen = false }
+                    Button("Đóng") { transferPlayback(false) }
                         .buttonStyle(.borderedProminent)
                         .padding()
                 }

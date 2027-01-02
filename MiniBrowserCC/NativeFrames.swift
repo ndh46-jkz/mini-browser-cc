@@ -1,23 +1,38 @@
 import AVFoundation
 import UIKit
 
-// Only the JPEG tiles cross into the offline composer. The movie never
-// enters the Vault and is deleted on success, failure or cancellation.
 enum NativeFrames {
-    static func extract(url: URL, access: MediaAccess, count: Int, operation: Diagnostics.Timing? = nil,
-                        progress: @escaping (String) -> Void = { _ in }) async throws -> String {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let file = dir.appendingPathComponent("capture.mp4")
-        let downloader = DirectDownload(access: access, operation: operation) { label, _ in progress(label) }
-        _ = try await downloader.fetch(url, to: file, allowPlaylist: true)
-        try Task.checkCancellation()
-        return try await sample(file, count: count, progress: progress)
+    static func extract(url: URL, access: MediaAccess, count: Int, sampling: FrameSampling,
+                        seed: String, coalesce: Bool, measured: @escaping (Int, Int) -> Void, report: @escaping (String) -> Void,
+                        progress: @escaping (String) -> Void) async throws -> String {
+        let loader = FrameRanges(url: url, access: access, coalesce: coalesce, report: report)
+        let asset = AVURLAsset(url: URL(string: "ccframe://asset/video.mp4")!,
+                               options: [AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue])
+        asset.resourceLoader.setDelegate(loader, queue: loader.queue)
+        defer {
+            let (requests, bytes) = loader.metrics()
+            measured(requests, bytes)
+            loader.stop()
+        }
+        return try await withTaskCancellationHandler(operation: {
+            do {
+                return try await sample(asset, count: count, sampling: sampling, seed: seed,
+                                        loader: loader, report: report, progress: progress)
+            } catch {
+                if let issue = loader.error { throw issue }
+                throw error
+            }
+        }, onCancel: { loader.stop() })
     }
 
     static func sample(_ file: URL, count: Int, progress: (String) -> Void = { _ in }) async throws -> String {
-        let asset = VaultEngine.localAsset(file)
+        try await sample(VaultEngine.localAsset(file), count: count, sampling: .standard,
+                         seed: "", loader: nil, report: { _ in }, progress: progress)
+    }
+
+    private static func sample(_ asset: AVAsset, count: Int, sampling: FrameSampling, seed: String,
+                               loader: FrameRanges?, report: (String) -> Void,
+                               progress: (String) -> Void) async throws -> String {
         guard try await asset.load(.hasProtectedContent) == false else { throw CCCLBStop.protectedMedia }
         let duration = try await asset.load(.duration).seconds
         guard duration.isFinite, duration > 0 else { throw CCCLBStop.mediaDecode }
@@ -25,13 +40,26 @@ enum NativeFrames {
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 640, height: 640)
         var tiles = [[String: Any]]()
+        report("avMetadata")
+        let object = try? JSONSerialization.jsonObject(with: Data(seed.utf8))
+        let prior = (object as? [String: Any])?["tiles"] as? [[String: Any]]
+        let anchor = prior?.firstIndex { $0["status"] as? String == "valid" }
         var valid = 0
         for i in 0..<count {
             try Task.checkCancellation()
-            let target = (5 + 93 * Double(i) / Double(count - 1)) / 100 * duration
+            let target = sampling.fraction(i, count) * duration
+            // Repair verifies one anchor and reuses all other valid tiles in JS.
+            if let prior, prior.count == count, i != anchor, prior[i]["status"] as? String == "valid" {
+                tiles.append(["status": "missing", "time": target])
+                continue
+            }
             let time = CMTime(seconds: target, preferredTimescale: 60000)
             var tile: [String: Any] = ["time": target, "status": "missing"]
-            for tolerance in [0.0, 0.20] {
+            for tolerance in (loader == nil ? [0.0, 0.20] : [0.20]) {
+                if let failure = loader?.error {
+                    if valid == 0 { throw failure }
+                    break
+                }
                 generator.requestedTimeToleranceBefore = CMTime(seconds: tolerance, preferredTimescale: 600)
                 generator.requestedTimeToleranceAfter = generator.requestedTimeToleranceBefore
                 guard let frame = try? await generator.image(at: time),
@@ -41,6 +69,7 @@ enum NativeFrames {
                     if let data = image.jpegData(compressionQuality: quality), data.count <= 165000 {
                         tile = ["status": "valid", "time": max(0, min(duration, frame.actualTime.seconds)),
                                 "jpeg": "data:image/jpeg;base64," + data.base64EncodedString()]
+                        if valid == 0 { report("avFirstJPEG") }
                         valid += 1
                         break
                     }
@@ -51,6 +80,10 @@ enum NativeFrames {
             progress("AVFoundation · Đã xử lý \(i + 1)/\(count) khung")
         }
         try Task.checkCancellation()
+        if let failure = loader?.error {
+            if valid == 0 { throw failure }
+            report("avPartial " + String(describing: failure))
+        }
         guard valid > 0 else { throw CCCLBStop.noFrames }
         let payload: [String: Any] = ["duration": duration, "tiles": tiles, "box": [0, 0, 1, 1]]
         let data = try JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes])

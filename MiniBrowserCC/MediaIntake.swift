@@ -72,6 +72,7 @@ final class IntakePreview: ObservableObject {
     @Published private(set) var skipped = [Int]()
     @Published private(set) var message = ""
     @Published private(set) var checking = false
+    @Published private(set) var videoKind: String?
     @Published private(set) var videoURL: String?
     private var task: Task<Void, Never>?
     private var generation = UUID()
@@ -83,6 +84,7 @@ final class IntakePreview: ObservableObject {
         items = []
         skipped = []
         videoURL = nil
+        videoKind = nil
         message = ""
         checking = false
     }
@@ -116,9 +118,12 @@ final class IntakePreview: ObservableObject {
                 try await Task.sleep(nanoseconds: 350_000_000)
                 let image = try await DirectDownload.preview(link, access: access)
                 guard let self, generation == self.generation else { return }
-                if let image { items = [image] }
-                else if videos { videoURL = link }
-                else { message = MediaIssue.image.rawValue }
+                switch image {
+                case .image(let item): items = [item]
+                case .movie where videos: videoURL = link; videoKind = "MP4 / MOV"
+                case .playlist where videos: videoURL = link; videoKind = "HLS"
+                default: message = MediaIssue.image.rawValue
+                }
                 checking = false
             } catch {
                 guard let self, generation == self.generation else { return }
@@ -412,7 +417,10 @@ struct ZoomFile: View {
             if let image { ZoomPhoto(image: image) }
             else { Button("Đóng") { dismiss() } }
         }.task(id: url) {
-            let value = await Task.detached { UIImage(contentsOfFile: url.path) }.value
+            image = nil
+            let value = await Task.detached(priority: .userInitiated) {
+                UIImage(contentsOfFile: url.path)?.preparingForDisplay()
+            }.value
             if !Task.isCancelled { image = value }
         }
     }

@@ -100,6 +100,8 @@ final class WebController: ObservableObject {
         let duration: Double?
         let playing: Bool
         let embedded: Bool
+        let width: Int?
+        let height: Int?
     }
 
     func hint(for link: String) -> MediaHint? { evidence[ExactResourceURL(link)]?.hint }
@@ -123,7 +125,9 @@ final class WebController: ObservableObject {
                let playing = response["playing"] as? [Int], playing.indices.contains(index) {
                 let seconds = durations[index]
                 hint = MediaHint(kind: kinds[index], duration: seconds.isFinite && seconds > 0 ? seconds : nil,
-                                 playing: playing[index] == 1, embedded: frame != nil)
+                                 playing: playing[index] == 1, embedded: frame != nil,
+                                 width: (response["widths"] as? [Int]).flatMap { $0.indices.contains(index) ? $0[index] : nil },
+                                 height: (response["heights"] as? [Int]).flatMap { $0.indices.contains(index) ? $0[index] : nil })
             }
             evidence[key] = Evidence(hint: hint, index: index, score: scores[index], frame: frame)
         }
@@ -326,7 +330,7 @@ final class WebController: ObservableObject {
         let now = ProcessInfo.processInfo.systemUptime
         if detailed, !refresh, let stamp = mediaEpoch, stamp.0 == selection.value, stamp.1 == navigation.value,
            stamp.2 == url, mediaRequestView === webView, mediaPatterns == blockedPatterns,
-           now - mediaStarted < 30, [.searching, .found, .empty, .filtered, .partial, .partialTimeout].contains(mediaStatus) { return }
+           now - mediaStarted < 30, [.searching, .found, .partial].contains(mediaStatus) { return }
         let epoch = selection.value
         let page = navigation.value
         let timing = Diagnostics.shared.begin()

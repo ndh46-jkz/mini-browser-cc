@@ -19,7 +19,7 @@ enum MediaDiscovery {
                 continuation.resume(returning: (try? result.get()) as? String)
             }
         }
-        return MediaAccess(page: page, cookies: cookies, patterns: patterns, userAgent: agent)
+        return MediaAccess(page: page, cookies: cookies, patterns: patterns, userAgent: agent ?? view.customUserAgent, confirmedPlayback: true)
     }
 
     static let world = WKContentWorld.world(name: "MiniCC.MediaDiscovery")
@@ -126,6 +126,7 @@ struct MediaAccess {
     var patterns: [String] = []
 
     var userAgent: String?
+    var confirmedPlayback = false
 
     static func sameOrigin(_ a: URL, _ b: URL) -> Bool {
         a.scheme?.lowercased() == "https" && b.scheme?.lowercased() == "https" &&
@@ -143,7 +144,9 @@ struct MediaAccess {
         if let userAgent { result.setValue(userAgent, forHTTPHeaderField: "User-Agent") }
         if let page, page.scheme == "https", page.user == nil, page.password == nil {
             var ref = URLComponents(url: page, resolvingAgainstBaseURL: false)
-            ref?.path = "/"
+            // Keep the verified player path only for its own origin. Never
+            // forward a signed query, fragment or path to a different host.
+            if !confirmedPlayback || !Self.sameOrigin(page, url) { ref?.path = "/" }
             ref?.query = nil
             ref?.fragment = nil
             result.setValue(ref?.string, forHTTPHeaderField: "Referer")
@@ -197,7 +200,7 @@ struct HLSPlaylist {
         }) {
             let pair = field.split(separator: "=", maxSplits: 1)
             if pair.count == 2 {
-                fields[String(pair[0])] = String(pair[1]).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                fields[String(pair[0]).trimmingCharacters(in: .whitespaces)] = String(pair[1]).trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
             }
         }
         return fields
@@ -214,6 +217,7 @@ struct HLSPlaylist {
         }
         var variant: [String: String]?
         var range: String?
+        var initialRange: String?
         var pending = false
         for line in lines.dropFirst() {
             var raw = line
@@ -231,13 +235,14 @@ struct HLSPlaylist {
                 if !parts.isEmpty {
                     // A repeated initialization section does not start a new stream.
                     // Never concatenate a different init section or infer its byte range.
-                    guard fragmented, !pending, range == nil, fields["BYTERANGE"] == nil,
-                          let first = parts.first, first.bytes == nil, let repeated = resolve(uri),
+                    guard fragmented, !pending, range == nil, fields["BYTERANGE"] == initialRange,
+                          let first = parts.first, let repeated = resolve(uri),
                           repeated.absoluteString.utf8.elementsEqual(first.url.absoluteString.utf8) else { return nil }
                     continue
                 }
                 raw = uri
                 range = fields["BYTERANGE"]
+                initialRange = range
                 fragmented = true
             } else if line.hasPrefix("#EXT-X-BYTERANGE:") {
                 range = String(line.dropFirst("#EXT-X-BYTERANGE:".count))
@@ -248,6 +253,9 @@ struct HLSPlaylist {
                 continue
             } else if line.hasPrefix("#EXT-X-KEY:") || line.hasPrefix("#EXT-X-SESSION-KEY:") {
                 guard Self.attributes(line)["METHOD"] == "NONE" else { return nil }
+                continue
+            } else if line == "#EXT-X-DISCONTINUITY", parts.isEmpty && !pending && range == nil {
+                // Before the first segment there is no preceding timeline to join.
                 continue
             } else if line == "#EXT-X-GAP" || line == "#EXT-X-DISCONTINUITY" {
                 return nil

@@ -86,6 +86,10 @@ async function discoveryFixtures() {
     assert.equal(active.rows[0].initial.currentSrc, 0);
     assert(!('rateMilli' in active.rows[0].initial));
     assert(active.rows[0].previous && probe.paused && !probe.muted && !probe.playsInline);
+    assert.equal(await discovery('compare', '', '', -1, [], false, false, chosen), 'same');
+    probe.currentSrc = media + 'next.mp4';
+    assert.equal(await discovery('compare', '', '', -1, [], false, false, chosen), 'changed');
+    probe.currentSrc = chosen;
     const confirmed = await run('confirm', 'active', 0);
     assert.equal(confirmed.documentURL, ready);
     assert.equal(confirmed.url, chosen);

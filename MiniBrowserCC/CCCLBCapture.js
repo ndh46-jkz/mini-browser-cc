@@ -7,6 +7,24 @@
         if (!state.stop) window.webkit.messageHandlers.ccclb.postMessage({ phase, ...fields });
     };
     let lab = {}, fatalReason;
+    let lastProgress = -Infinity, segmentCount = 0, measuredBytes = 0, measuredResponses = 0;
+    // Wake only on a relevant media event. The timer covers omitted WebKit events.
+    let wake;
+    function waitMedia(ms, events = []) {
+        if (!lab.auto) return sleep(ms);
+        const player = video;
+        return new Promise((resolve, reject) => {
+            const finish = () => {
+                clearTimeout(sleepTimer);
+                for (const event of events) player.removeEventListener?.(event, finish);
+                wake = rejectSleep = null;
+                state.stop ? reject(new Error('cancel')) : resolve();
+            };
+            wake = rejectSleep = finish;
+            for (const event of events) player.addEventListener(event, finish, { once: true });
+            sleepTimer = setTimeout(finish, ms);
+        });
+    }
     const mark = (name, a = 0, b = 0, c = 0) => {
         if (lab.trace) emit('lab', { name, a: Math.round(a) || 0, b: Math.round(b) || 0, c: Number.isFinite(c) ? Math.round(c) : 0 });
     };
@@ -86,6 +104,7 @@
     function attachHLS(url, player) {
         const Hls = window.Hls;
         const engine = new Hls({
+            ...(lab.auto && lab.startAt > 0 ? { startPosition: lab.startAt } : {}),
             enableWorker: false, emeEnabled: false,
             maxBufferLength: 1, maxMaxBufferLength: 2, backBufferLength: 0,
             // Use an anonymous fetch where hls.js can use FetchLoader.
@@ -103,9 +122,17 @@
         let fragmentSamples = 0;
         for (const [event, key] of [[Hls.Events.MANIFEST_LOADED, 'manifestTiming'],
             [Hls.Events.FRAG_LOADED, 'segmentTiming'], [Hls.Events.LEVEL_LOADED, 'levelTiming']]) {
-            if (!event || !lab.trace) continue;
+            if (!event) continue;
             engine.on(event, (_, data) => {
                 if (hls !== engine) return;
+                lastProgress = now();
+                if (key === 'segmentTiming') segmentCount++;
+                const size = (data?.stats ?? data?.frag?.stats)?.loaded;
+                if (Number.isSafeInteger(size) && size > 0) {
+                    measuredResponses++;
+                    measuredBytes += size;
+                }
+                if (!lab.trace) return;
                 if (key === 'segmentTiming' && ++fragmentSamples > 32) {
                     if (fragmentSamples === 33) mark('segmentLimit', 32);
                     return;
@@ -146,7 +173,21 @@
             engine.on(event, (_, data) => {
                 if (hls !== engine) return;
                 if (value === 'manifestLoaded') transport(data);
-                if (value === 'manifestParsed') hlsManifestParsed = true;
+                if (value === 'manifestParsed') {
+                    hlsManifestParsed = true;
+                    // Only cap comparable video renditions. Do not force a low
+                    // bitrate start or change audio/codec family to obtain a cap.
+                    const levels = engine.levels || [];
+                    if (lab.auto && levels.length > 1 && levels.every(l => l.width && l.height &&
+                        l.videoCodec === levels[0].videoCodec && l.audioCodec === levels[0].audioCodec &&
+                        l.width * levels[0].height === l.height * levels[0].width)) {
+                        const cap = levels.findIndex(l => Math.max(l.width, l.height) >= 640);
+                        if (cap >= 0) {
+                            engine.autoLevelCapping = cap;
+                            mark('renditionCap', cap, levels[cap].width, levels[cap].height);
+                        }
+                    }
+                }
                 point(value);
             });
         }
@@ -181,7 +222,7 @@
             if (!data.fatal) return;
             fatalReason = { code: phase, http: Number.isInteger(status) && status >= 100 && status <= 599 ? status : null };
             // Scriptable bounds recovery to non-manifest network or media failures.
-            if (!codec && recoveries < 2) {
+            if (!codec && ![401,403,404,410].includes(status) && recoveries < 2) {
                 if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !/^manifest/i.test(detail)) {
                     mark("recovery", ++recoveries);
                     engine.startLoad();
@@ -193,6 +234,7 @@
                     return;
                 }
             }
+            wake?.();
             hlsFailure = codec ? 'unsupportedMedia' :
                 data.type === Hls.ErrorTypes.MEDIA_ERROR ? 'mediaDecode' : 'mediaLoad';
         });
@@ -243,7 +285,10 @@
         }
         video.play().catch(() => {});
         try {
+            const loadStart = now();
             while (true) {
+                if (lab.auto && lastProgress >= loadStart)
+                    end = Math.min(state.deadline, Math.max(end, lastProgress + (lab.loadMs || 10000)));
                 if (video.readyState >= 1) {
                     metadataSeen = true;
                     enter('metadata');
@@ -254,7 +299,7 @@
                     fail('notSeekable');
                 check(end);
                 if (hasVideo && (seekable || (lab.relaxed && Number.isFinite(video.duration) && video.duration > 0))) { mark('seekable', video.readyState, video.networkState, +seekable); break; }
-                await sleep(100);
+                await waitMedia(100, ['loadeddata', 'canplay', 'error']);
             }
         } finally {
             video.pause();
@@ -298,6 +343,7 @@
                     if (first) player.pause();
                     draw();
                     rendered = meta.mediaTime;
+                    wake?.();
                     verifiedFrame = true;
                 } else {
                     if (first && meta.mediaTime > target + 0.25) {
@@ -349,7 +395,7 @@
                     draw();
                     return { time: target, sure: false, sig: signature(canvas) };
                 }
-                await sleep(80);
+                await waitMedia(80);
             }
             return { time: rendered, sure: true, sig };
         } finally {
@@ -391,11 +437,14 @@
         video.pause();
         let seek = target, nudged = false, jumps = 0;
         if (Math.abs(video.currentTime - seek) > 0.01) video.currentTime = seek;
-        await sleep(100);
+        if (!lab.auto) await sleep(100);
         const started = now();
+        const seekLimit = end;
         while (video.seeking || video.readyState < 2 || Math.abs(video.currentTime - seek) > 1.5) {
+            if (lab.auto && lastProgress >= started)
+                end = Math.min(state.deadline, Math.max(seekLimit, lastProgress + 9000));
             check(end);
-            const elapsed = now() - started;
+            const elapsed = now() - Math.max(started, lab.auto ? lastProgress : started);
             if (!nudged && ((elapsed >= 2500 && !video.seeking) || (elapsed >= 4000 && video.readyState < 2))) {
                 nudged = true;
                 recovered('seekNudge');
@@ -413,7 +462,7 @@
                     video.pause();
                 }
             }
-            await sleep(100);
+            await waitMedia(100, ['seeked', 'loadeddata', 'canplay', 'error']);
         }
         check(end);
         const scale = Math.min(1, 640 / Math.max(video.videoWidth, video.videoHeight));
@@ -612,6 +661,7 @@
                 seed.base ??= {width:canvas.width, height:canvas.height};
             }
             state.shots[i] = { ...tile, canvas };
+            if (lab.nativeTiles) emit('lab', { name:'valid', a:i + 1, b:Math.round(tile.time * 1000) });
         }
         if (lab.nativeTiles) lab.seed = JSON.stringify(seed);
     }
@@ -638,6 +688,7 @@
         // Leave time for JPEG encoding, tile transfer and native validation.
         const reserve = lab.retain && budgetMs > 20000 ? 5000 : 2000;
         const deadline = began + Math.min(lab.strict ? 480_000 : 240_000, budgetMs) - reserve;
+        state.deadline = deadline;
         let loading = true;
         const Hls = window.Hls;
         const supportedHLS = kind === 'HLS' && Hls?.isSupported?.() === true;
@@ -695,7 +746,7 @@
             loading = false;
             if (useHLS) runtime();
             emit('capture');
-            const times = Array.from({ length: count }, (_, i) => (5 + 93 * i / (count - 1)) / 100 * duration);
+            const times = Array.from({ length: count }, (_, i) => (lab.fractions?.[i] ?? ((5 + 93 * i / (count - 1)) / 100)) * duration);
             if (seed) await restore(seed, times, deadline);
             for (const [i, target] of times.entries()) {
                 if (state.shots[i]) {
@@ -706,6 +757,10 @@
                 if (state.stop) return false;
                 if (now() >= deadline) { interruption = { code: 'timeout' }; break; }
                 if (failures >= 2 && !playerReloaded) {
+                    if (lab.auto && i === count - 1 && state.shots.some(s => s?.canvas)) {
+                        interruption = { code: lastFrameFailure || 'seekFailed' };
+                        break;
+                    }
                     playerReloaded = true;
                     recovered("reload");
                     try {
@@ -744,6 +799,7 @@
             }
             if (state.stop) return false;
             const captured = now();
+            if (useHLS) emit('network', { segmentCount, measuredResponses, measuredBytes });
             if (state.stop || protectedMedia || video.mediaKeys) fail('protectedMedia');
             const frames = times.map((time, i) => {
                 const shot = state.shots[i] ??= { time, status: 'missing' };
@@ -795,6 +851,7 @@
                 exception.message === 'deadline' ? (loading ? (stage === 'request' ? 'requestTimeout' : 'metadataTimeout') : 'timeout') :
                 ['noFrames', 'seekFailed', 'frameUnavailable', 'sourceChanged'].includes(exception.message) ? exception.message :
                 stage === 'compose' ? 'invalidResult' : 'worker';
+            if (!state.stop && useHLS) emit('network', { segmentCount, measuredResponses, measuredBytes });
             if (!state.stop) runtime();
             emit('failure', { code });
         } finally {

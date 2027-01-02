@@ -3,6 +3,20 @@ import Foundation
 import FoundationNetworking
 #endif
 
+enum FrameSampling: String, CaseIterable {
+    case standard = "Mặc định", offset = "Lệch mốc", middle = "Ưu tiên phần giữa", tail = "Ưu tiên phần cuối"
+
+    func fraction(_ index: Int, _ count: Int) -> Double {
+        let step = Double(index) / Double(count - 1)
+        switch self {
+        case .standard: return (5 + 93 * step) / 100
+        case .offset: return (5 + 93 * (Double(index) + 0.5) / Double(count)) / 100
+        case .middle: return (25 + 50 * step) / 100
+        case .tail: return (55 + 43 * step) / 100
+        }
+    }
+}
+
 enum CCCLBPreset: Int, CaseIterable {
     case twelve = 12, sixteen = 16
 }
@@ -21,7 +35,7 @@ struct CCCLBReport: Decodable {
     var http: Int?
     var issue: String? {
         let causes = ["segment": "Lỗi tải đoạn video", "playlist": "Lỗi tải playlist", "media": "Lỗi phát video",
-                      "mediaLoad": "Không tải được video", "mediaDecode": "Lỗi giải mã", "timeout": "Hết thời gian",
+                      "rangeBudget": "Đã tới giới hạn dữ liệu lấy khung", "mediaLoad": "Không tải được video", "mediaDecode": "Lỗi giải mã", "timeout": "Hết thời gian",
                       "seekFailed": "Không tua được", "frameUnavailable": "Chưa nhận được khung mới",
                       "codec": "Codec không hỗ trợ", "notSeekable": "Không có vùng tua"]
         guard let interruption else { return nil }
@@ -32,8 +46,8 @@ struct CCCLBReport: Decodable {
 
     let duration: Double
     let frames: [Frame]
-    let loadMs: Int
-    let captureMs: Int
+    var loadMs: Int
+    var captureMs: Int
     let composeMs: Int
     let recoveries: Int
 
@@ -54,20 +68,24 @@ struct CCCLBReport: Decodable {
 }
 
 enum CCCLBStop: Error, Equatable {
+    case rangeBudget, accessDenied, expiredURL
     case user, dismissed, background, memory, timeout, terminated
     case staleSource, sourcePending, sourceUnanchored, sourceHTTPFailure, unsupported, busy, canvasAccess, protectedMedia, unsupportedPlayer, workerInit, mediaRequestTimeout, mediaMetadataTimeout, notSeekable, mediaLoad, mediaDecode, seekFailed, frameUnavailable, noFrames, noImprovement, invalidResult, worker
 
     var message: String {
         switch self {
+        case .rangeBudget: return "Đã dừng để tránh tải cả video. Có thể dùng bản đã tải trong Kho."
+        case .accessDenied: return "Máy chủ từ chối quyền truy cập. Kiểm tra phiên đăng nhập."
+        case .expiredURL: return "Liên kết hết hạn. Hãy dò lại."
         case .user: return "Đã hủy lấy khung."
         case .dismissed: return "Đã đóng công cụ."
         case .background: return "Tác vụ đã dừng khi ứng dụng vào nền."
         case .memory: return "Tác vụ đã dừng để giải phóng bộ nhớ."
         case .timeout: return "Đã hết thời gian xử lý."
         case .terminated: return "WebKit đã dừng trình lấy khung."
-        case .staleSource: return "Trang hoặc video nguồn đã thay đổi. Mở lại CCCLB từ trang hiện tại."
+        case .staleSource: return "Trang hoặc video nguồn đã thay đổi. Bấm Dò lại để chuyển nguồn."
         case .sourcePending: return "Trang nguồn chưa sẵn sàng. Chờ trang tải rồi bấm Dò lại."
-        case .sourceUnanchored: return "Chưa xác định được trang nguồn. Chờ trang hiện rồi mở lại Công cụ cá nhân."
+        case .sourceUnanchored: return "Chưa xác định được trang nguồn. Chờ trang hiện rồi bấm Dò lại."
         case .sourceHTTPFailure: return "Trang nguồn trả lỗi HTTP. Kiểm tra trang rồi thử lại."
         case .unsupported: return "Chưa tìm được nguồn MP4 hoặc HLS phù hợp để lấy khung."
         case .busy: return "CCCLB đang dọn một tác vụ khác. Hãy thử lại."

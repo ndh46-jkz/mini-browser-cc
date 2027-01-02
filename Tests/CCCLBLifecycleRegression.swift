@@ -11,6 +11,17 @@ import UniformTypeIdentifiers
 @main
 struct CCCLBLifecycleRegression {
     static func main() throws {
+        for count in [12,16] {
+            for rule in FrameSampling.allCases {
+                let samples = (0..<count).map { rule.fraction($0, count) }
+                precondition(samples == samples.sorted() && Set(samples).count == count)
+                precondition(samples.first! >= 0.05 && samples.last! <= 0.98)
+            }
+            precondition(FrameSampling.standard.fraction(0, count) == 0.05)
+            precondition(FrameSampling.standard.fraction(count - 1, count) == 0.98)
+            precondition(FrameSampling.middle.fraction(0, count) == 0.25)
+            precondition(FrameSampling.tail.fraction(0, count) == 0.55)
+        }
         let page = "https://media.example:443/view?key=short-lived#exact"
         let matching = "https://media.example/flower.mp4?key=short-lived#t=0"
         let origin = CCCLBPlaybackContext.sameOriginBase(page: page, media: matching, kind: "MP4")

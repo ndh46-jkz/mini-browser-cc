@@ -60,6 +60,7 @@ struct PersonalToolsSheetHost: View {
                 VaultJobs.shared.backgroundAt = nil
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                session.controller?.memoryWarning()
                 if session.controller?.preview == nil { session.controller?.cancel(.memory) }
             }
             .onReceive(VaultJobs.shared.$interrupted) { interrupted in
@@ -270,7 +271,6 @@ private struct PersonalToolsSheet: View {
     @State private var vaultSummary: BrowserStore.DataSummary?
 
     private func capture(_ source: PersonalToolsWorkspace.Source?, saved: BrowserStore.Shelf?) -> CCCLBController {
-        if let old = session.controller, old.pinned { return old }
         let binding = PersonalToolsPresentation()
         binding.open(source: source, stopSourceWatch: source.flatMap { watch($0.tabID) })
         let scope = binding.workspace!
@@ -283,6 +283,9 @@ private struct PersonalToolsSheet: View {
         next.parking = session.parking
         next.mode = session.controller?.mode ?? .auto
         next.preset = session.controller?.preset ?? .sixteen
+        next.layout = session.controller?.layout ?? "auto"
+        next.activeScan = session.controller?.activeScan ?? false
+        next.detailed = session.controller?.detailed ?? true
         next.onInterruption = { [weak session] in session?.report(.capture) }
         session.controller = next
         return next
@@ -565,7 +568,15 @@ struct MediaDestination: View {
     var body: some View {
         Group {
             if let controller {
-                CCCLBWorkspaceView(controller: controller, done: { dismiss() })
+                CCCLBWorkspaceView(controller: controller, done: { dismiss() }, switchSource: {
+                    controller.relinquish {
+                        guard session.controller === controller else { return }
+                        self.controller = nil
+                        resolve(force: true)
+                    }
+                }, differentResource: resource.map { $0.url != controller.sessionPage } ??
+                    (controller.savedLink && routes?.current()?.pageURL != controller.sessionPage))
+                .id(controller.session)
             } else {
                 List {
                     if !capture { VaultJobStatus(store: store) }
@@ -630,10 +641,10 @@ struct MediaDestination: View {
         .onDisappear { stop?(); stop = nil }
     }
 
-    private func resolve(_ selection: BrowserStore.Shelf? = nil) {
+    private func resolve(_ selection: BrowserStore.Shelf? = nil, force: Bool = false) {
         let row = selection ?? resource
         guard let routes else { return }
-        if capture, let old = session.controller, old.pinned { controller = old; return }
+        if capture, !force, let old = session.controller, old.pinned { controller = old; return }
         stop?()
         stop = nil
         bound = nil

@@ -242,6 +242,17 @@ function inspect(match, job) {
     return [...found.values()].sort((a, b) => b.score - a.score).slice(0, maxRows);
 }
 
+// A read-only comparison must not replace either tool's live selection ticket.
+if (mode === 'compare') {
+    const rows = inspect().filter(entry => entry.capture);
+    const playing = rows.find(entry => entry.playing);
+    const active = playing || rows.find(entry => entry.evidence === 'currentSrc' && entry.strong);
+    if (active && !rows.some(entry => entry.evidence === 'currentSrc' && entry.url === previousURL))
+        return active.url === previousURL ? 'same' : 'changed';
+    if (playing) return playing.url === previousURL ? 'same' : 'changed';
+    if (rows.some(entry => entry.url === previousURL)) return 'same';
+    return rows.length ? 'changed' : 'empty';
+}
 // QUICK_PLAYBACK_HOOK
 if (mode === 'locator') {
     const job = root.mediaDiscoveryJob;
@@ -287,14 +298,10 @@ if (mode === 'capture' && !(typeof activeScan !== 'undefined' && activeScan) && 
     const rows = links.entries.filter(entry => entry.capture && entry.doc.deref() &&
         !blockedPatterns.some(pattern => pattern && entry.url.toLowerCase().includes(pattern.toLowerCase())) &&
         (!entry.node || (entry.node.deref()?.currentSrc || '') === entry.playerSource));
-    if (links === root.mediaLinkJob && links.counts && rows.length === links.entries.filter(entry => entry.capture).length) {
-        if (!rows.length) {
-            clear(snapshot);
-            return {href, counts:links.counts, activation:'off', status:document.readyState === 'loading' ? 'pending' : 'unsupported'};
-        }
+    if (links === root.mediaLinkJob && links.counts && rows.length > 0 && rows.length === links.entries.filter(entry => entry.capture).length) {
         snapshot.entries = rows;
         snapshot.cancelWait = null;
-        return {href, activation:'off', counts:links.counts, rows:rows.map((entry, index) => {
+        return {href, reused:true, activation:'off', counts:links.counts, rows:rows.map((entry, index) => {
             const {kind, duration, width, height, evidence, url, chain, playing} = entry;
             const node = entry.node?.deref();
             if (node) remember(node, entry.doc.deref());
@@ -324,7 +331,8 @@ if (mode === 'capture' && typeof activeScan !== 'undefined' && activeScan) {
         catch { activation = 'rejected'; }
     }
 }
-if (snapshot.restore || !entries.some(entry => entry.evidence === 'direct' && entry.capture)) {
+if (snapshot.restore || !entries.some(entry => entry.capture &&
+    (entry.evidence === 'direct' || (entry.playing && entry.evidence === 'currentSrc' && entry.strong)))) {
     // Give the existing player a short settle window, even if a preliminary
     // candidate exists. Only weak or empty results need the later retry.
     for (const delay of [snapshot.restore ? 550 : 350, 1_250]) {
@@ -353,6 +361,7 @@ if (mode === 'links') {
     snapshot.counts = counts;
     snapshot.done();
     return { href, counts, urls: entries.map(entry => entry.url),
+        widths: entries.map(entry => entry.width), heights: entries.map(entry => entry.height),
         durations: entries.map(entry => entry.duration), kinds: entries.map(entry => entry.kind || ""),
         scores: entries.map(entry => Math.round(entry.score)), playing: entries.map(entry => +entry.playing) };
 }

@@ -24,6 +24,9 @@ final class VaultJobs: ObservableObject {
     static let shared = VaultJobs()
     var librarySeed = UUID()
     final class Activity: ObservableObject {
+        enum Kind { case image, video, batch, edit }
+        @Published var jobID: UUID?
+        @Published var kind: Kind?
         @Published var phase = VaultEngine.Phase.preparing
         @Published var transfer: TransferSample?
         @Published var status = ""
@@ -340,6 +343,12 @@ final class VaultJobs: ObservableObject {
         guard store.beginProduction(row.id) else { status = VaultError.busy.message; return }
         let id = UUID()
         operation = id
+        activity.jobID = id
+        switch input {
+        case .web(_, let movie, _, _): activity.kind = movie ? .video : .image
+        case .edit: activity.kind = .edit
+        case .files, .staged: activity.kind = .batch
+        }
         activeOwner = row.id
         status = "Đang chuẩn bị…"
         run(store: store, draft: row.url) { [self] timing in
@@ -351,7 +360,10 @@ final class VaultJobs: ObservableObject {
             let engine = VaultEngine(folder: folder, row: row, operation: timing, phase: { [weak self] phase in
                 Task { @MainActor in
                     guard self?.operation == id else { return }
-                    self?.activity.phase = phase
+                    if self?.activity.phase != phase {
+                        self?.progress = 0
+                        self?.activity.phase = phase
+                    }
                 }
             }, transferUpdate: { [weak self] sample in
                 Task { @MainActor in
@@ -528,7 +540,10 @@ struct VaultJobStatus: View {
         case .preparing: return "Chuẩn bị tác vụ"
         case .downloading: return "Đang tải xuống"
         case .verifying: return "Đang xác minh media"
-        case .compressing: return "Đang nén media"
+        case .compressing:
+            if activity.kind == .image { return "Đang nén ảnh" }
+            if activity.kind == .video || activity.kind == .edit { return "Đang nén video" }
+            return "Đang nén media"
         case .committing: return "Đang lưu vào Kho"
         case .editing, .exporting: return "Đang xử lý video"
         default: return "Đang xử lý"
@@ -994,15 +1009,15 @@ struct VaultImportView: View {
                     sourceTab = .detected
                 }
             }
-            if manualRaw.isEmpty && directMovie {
+            if manualRaw.isEmpty && directMovie && directType != nil && canScan() {
                 detected = row.url
                 manualRaw = row.url.rawValue
-            } else if manualRaw.isEmpty && row.directImage {
+            } else if manualRaw.isEmpty && (row.directImage || directMovie) {
                 manualLink.wrappedValue = row.url.rawValue
             }
         }
         .onChange(of: directType) { _ in
-            if manualRaw.isEmpty && directMovie {
+            if manualRaw.isEmpty && directType != nil && canScan() {
                 sourceTab = .direct
                 detected = row.url
                 manualRaw = row.url.rawValue
@@ -1158,7 +1173,7 @@ struct VaultImportView: View {
                         .frame(width: 36, height: 36)
                         .background(Color(UIColor.secondarySystemFill), in: RoundedRectangle(cornerRadius: 8))
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(info.isHLS ? "HLS" : (info.ext.isEmpty ? "Video trực tiếp" : info.ext))
+                        Text(intake.videoKind ?? (info.isHLS ? "HLS" : (info.ext.isEmpty ? "Liên kết đã lưu" : info.ext)))
                             .font(.subheadline.weight(.semibold))
                         Text(info.host)
                             .font(.caption)
@@ -1387,7 +1402,15 @@ private struct VaultDiscoveryPicker: View {
             guard canScan(), !active else { return }
             active = true
             controller.scanMedia(directType: directType, blockedPatterns: store.blockedMediaPatterns, detailed: true)
+            fillCandidate()
         }
+        .onChange(of: controller.detectedMediaURLs) { _ in fillCandidate() }
+    }
+
+    private func fillCandidate() {
+        guard canScan() else { return }
+        if let selectedLink, controller.detectedMediaURLs.contains(selectedLink) { return }
+        selectedLink = orderedCandidates.first?.link
     }
 
     @ViewBuilder
@@ -1533,6 +1556,7 @@ private struct VaultDiscoveryPicker: View {
         } else {
             parts.append("MEDIA")
         }
+        if let w = hint?.width, let h = hint?.height, w > 0, h > 0 { parts.append("\(w)×\(h)") }
         if let duration = hint?.duration, duration.isFinite, duration > 0 {
             parts.append(VaultFormat.clock(duration))
         }

@@ -293,6 +293,11 @@ struct PersonalToolsRegression {
         let repeated = vod.replacingOccurrences(of: "#EXT-X-ENDLIST",
             with: "#EXT-X-MAP:URI=\"start.mp4\"\n#EXTINF:2,\ntwo.m4s\n#EXT-X-ENDLIST")
         precondition(HLSPlaylist(repeated, base: origin)?.parts.count == 3)
+        let sameRange = repeated.replacingOccurrences(of: "URI=\"start.mp4\"", with: "URI=\"start.mp4\", BYTERANGE=\"64@0\"")
+        precondition(HLSPlaylist(sameRange, base: origin)?.parts.count == 3)
+        let confirmedAccess = MediaAccess(page: origin, confirmedPlayback: true)
+        precondition(confirmedAccess.request(signed)?.value(forHTTPHeaderField: "Referer") == "https://example.test/secret")
+        precondition(confirmedAccess.request(foreign)?.value(forHTTPHeaderField: "Referer") == "https://example.test/")
         let changedInit = repeated.replacingOccurrences(of: "start.mp4", with: "new.mp4", options: .backwards,
                                                         range: repeated.range(of: "start.mp4", options: .backwards))
         precondition(HLSPlaylist(changedInit, base: origin) == nil)

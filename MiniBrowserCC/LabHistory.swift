@@ -56,6 +56,7 @@ final class LabHistory {
                         recoveredInterruption = true
                         archive.runs[i].interrupted = true
                         archive.runs[i].outcome = "interrupted"
+                        archive.runs[i].interruptionReason = "previousLaunchUnfinished"
                         changed = true
                     }
                     if archive.runs[i].save == "saving" { archive.runs[i].save = "unknown"; changed = true }

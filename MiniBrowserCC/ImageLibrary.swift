@@ -16,6 +16,9 @@ struct ImageLibrary: Codable {
         // Old readers still open the inode named by id. logicalID survives replacement.
         var logicalID: UUID? = nil
         var compressed: Bool? = nil
+        var originalBytes: Int? = nil
+        var compressionReason: String? = nil
+        var compressionCount: Int? = nil
         var mediaID: UUID { logicalID ?? id }
     }
     var folders = [Folder]()
@@ -48,6 +51,21 @@ struct ImageLibrary: Codable {
     }
 
     // Run once per catalog revision. Input is newest first. No disk reads.
+    func contains(_ picture: Picture, in folder: UUID) -> Bool {
+        let parents = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.parent) })
+        return Self.contains(picture, in: folder, parents: parents)
+    }
+
+    private static func contains(_ picture: Picture, in folder: UUID, parents: [UUID: UUID?]) -> Bool {
+        var cursor = picture.parent
+        for _ in 0..<64 {
+            guard let id = cursor else { break }
+            if id == folder { return true }
+            cursor = parents[id] ?? nil
+        }
+        return false
+    }
+
     func summaries() -> [UUID: FolderSummary] {
         let parents = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.parent) })
         var result = [UUID: FolderSummary]()
@@ -63,7 +81,7 @@ struct ImageLibrary: Codable {
             }
         }
         for folder in folders {
-            if let id = folder.cover, let cover = picturesByID[id], cover.parent == folder.id {
+            if let id = folder.cover, let cover = picturesByID[id], Self.contains(cover, in: folder.id, parents: parents) {
                 result[folder.id]?.covers = [cover]
             }
         }
@@ -71,9 +89,12 @@ struct ImageLibrary: Codable {
     }
 
     mutating func normalizeCovers() {
-        let owners = Dictionary(uniqueKeysWithValues: pictures.map { ($0.mediaID, $0.parent) })
+        let owners = Dictionary(uniqueKeysWithValues: pictures.map { ($0.mediaID, $0) })
+        let parents = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0.parent) })
         for i in folders.indices {
-            if let cover = folders[i].cover, (owners[cover] ?? nil) != folders[i].id { folders[i].cover = nil }
+            guard let cover = folders[i].cover else { continue }
+            let folder = folders[i].id
+            if owners[cover].map({ Self.contains($0, in: folder, parents: parents) }) != true { folders[i].cover = nil }
         }
     }
 
@@ -249,6 +270,10 @@ final class AlbumStore: ObservableObject {
     @Published private(set) var total = 0
     @Published var message = ""
     @Published private(set) var busy = false
+    enum ItemResult { case compressed, original, failed }
+    private(set) var results = [Int: ItemResult]()
+    @Published private(set) var stopping = false
+    func stopBatch() { if busy { stopping = true } }
     private var ready = false
 
     init() {
@@ -319,42 +344,56 @@ final class AlbumStore: ObservableObject {
     private func process(_ items: [(URL, ImageLibrary.Picture?)], skipped: Int, folder: UUID?,
                          original: Bool, leases: [StagedAsset]) {
         guard ready, !busy, !items.isEmpty else { return }
+        results.removeAll()
+        stopping = false
         busy = true
         processed = 0
         total = items.count + skipped
         Task {
-            defer { withExtendedLifetime(leases) {}; busy = false }
+            defer { withExtendedLifetime(leases) {}; busy = false; stopping = false }
             var failed = skipped, kept = 0
             for (i, input) in items.enumerated() {
+                if stopping { break }
                 message = "Đang xử lý \(i + 1)/\(items.count)"
                 let id = UUID(), dest = file(id)
                 do {
-                    let (reason, bytes) = try await Task.detached(priority: .utility) {
+                    let (reason, bytes, originalSize) = try await Task.detached(priority: .utility) {
+                        let originalSize = try VaultEngine.size(input.0)
                         let reason = try AlbumCodec.write(input.0, to: dest, original: original, vault: false)
-                        return (reason, try VaultEngine.size(dest))
+                        return (reason, try VaultEngine.size(dest), originalSize)
                     }.value
                     var next = library
                     if let prior = input.1 {
                         guard let index = next.pictures.firstIndex(of: prior) else { throw ImageLibrary.Issue.missing }
                         if reason != .compressed {
                             try FileManager.default.removeItem(at: dest)
+                            results[i + 1] = reason == .failed ? .failed : .original
                             if reason == .failed { failed += 1 } else { kept += 1 }
                             processed = i + 1
                             continue
                         }
-                        next.pictures[index] = .init(id: id, parent: prior.parent, bytes: bytes, logicalID: prior.mediaID, compressed: true)
+                        next.pictures[index] = .init(id: id, parent: prior.parent, bytes: bytes, logicalID: prior.mediaID, compressed: true,
+                            originalBytes: prior.originalBytes ?? (prior.compressed == false ? prior.bytes : nil),
+                            compressionReason: reason.rawValue, compressionCount: (prior.compressionCount ?? 0) + 1)
                     } else {
-                        next.pictures.insert(.init(id: id, parent: folder, bytes: bytes, compressed: reason == .compressed), at: 0)
+                        next.pictures.insert(.init(id: id, parent: folder, bytes: bytes, compressed: reason == .compressed,
+                            originalBytes: originalSize, compressionReason: reason.rawValue,
+                            compressionCount: reason == .compressed ? 1 : 0), at: 0)
                         if reason != .compressed && !original { kept += 1 }
                     }
                     try commit(next)
+                    results[i + 1] = reason == .compressed ? .compressed : .original
                 } catch {
+                    results[i + 1] = .failed
                     try? FileManager.default.removeItem(at: dest)
                     failed += 1
                 }
                 processed = i + 1
             }
-            message = "Hoàn tất \(total - failed)/\(total) · Giữ gốc \(kept) · Lỗi \(failed)"
+            let failures = results.compactMap { $0.value == .failed ? $0.key : nil }.sorted()
+            let state = processed < items.count ? "Đã dừng" : "Hoàn tất"
+            message = "\(state) \(processed + skipped - failed)/\(total) · Giữ gốc \(kept) · Lỗi \(failed)"
+            if !failures.isEmpty { message += " · Ảnh " + failures.prefix(12).map { String($0) }.joined(separator: ", ") }
         }
     }
 }

@@ -20,6 +20,10 @@ import Foundation
         let order = selection(flat)
         precondition(order.count == 2 && selection(flat, recursive: false) == [library.pictures[1].id])
         precondition(flat.summaries()[a.id]?.bytes == 28 && flat.summaries()[a.id]?.covers.count == 2)
+        flat.folders[0].cover = child
+        flat.normalizeCovers()
+        precondition(flat.summaries()[a.id]?.covers.count == 1)
+        precondition(flat.pictures[0].originalBytes == nil)
         flat.folders[1].cover = child
         flat.pictures[0] = .init(id: UUID(), parent: b.id, bytes: 5, logicalID: child, compressed: true)
         flat.pictures[1].compressed = false

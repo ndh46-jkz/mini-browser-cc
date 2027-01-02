@@ -6,6 +6,21 @@ import XCTest
 @testable import MiniBrowserCC
 
 final class MediaRuntimeTests: XCTestCase {
+    func testRangeHeadersBeforeAcceptingBody() throws {
+        let url = try XCTUnwrap(URL(string: "https://fixture.example/video.mp4"))
+        func check(_ status: Int, _ range: String, _ tag: String = "v1", _ encoding: String = "identity") throws -> Int64? {
+            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: [
+                "Content-Range": range, "Content-Length": "2", "ETag": tag, "Content-Encoding": encoding
+            ]))
+            return FrameRanges.validatedSize(response, start: 0, end: 1, total: 200, validator: "v1")
+        }
+        XCTAssertEqual(try check(206, "bytes 0-1/200"), 200)
+        for code in [200, 403, 410, 416] { XCTAssertNil(try check(code, "bytes 0-1/200")) }
+        for value in ["", "bytes 1-2/200", "bytes 0-1/201", "bytes 0-1/*"] { XCTAssertNil(try check(206, value)) }
+        XCTAssertNil(try check(206, "bytes 0-1/200", "v2"))
+        XCTAssertNil(try check(206, "bytes 0-1/200", "v1", "gzip"))
+    }
+
     private let fixture = "http://127.0.0.1:8765"
 
     @MainActor
@@ -302,7 +317,9 @@ final class MediaRuntimeTests: XCTestCase {
         XCTAssertEqual(controller.run?.parent, previousID)
         XCTAssertNotEqual(controller.run?.id, previousID)
         controller.cancel()
-        try await waitForPhase(.stopped(.user), from: controller, stage: "cancel replay")
+        try await waitForPhase(.previewReady, from: controller, stage: "restore original after cancelling replay")
+        XCTAssertEqual(controller.preview?.jobID, previousID)
+        XCTAssertEqual(controller.archive.runs.first?.outcome, "user")
         XCTAssertTrue(controller.run?.cleanup == true)
         let data = harness.store.dataSummary()
         XCTAssertEqual(data.resources + data.assets + data.reservations, 0)
@@ -343,12 +360,19 @@ final class MediaRuntimeTests: XCTestCase {
         XCTAssertEqual(original.report.frames.map(\.time), cropped.report.frames.map(\.time))
         XCTAssertEqual(original.report.frames.map(\.status), cropped.report.frames.map(\.status))
         XCTAssertFalse(controller.run?.effective.contains { $0.contains("engine ") } ?? true)
+        XCTAssertEqual(controller.gridCount, 2)
+        controller.selectGrid(0)
+        XCTAssertEqual(controller.preview?.jobID, original.jobID)
+        controller.selectGrid(1)
         controller.savePreview(jobID: original.jobID)
         XCTAssertEqual(controller.saveState, .ready)
         XCTAssertTrue(harness.store.vaultRows().isEmpty)
         controller.savePreview(jobID: cropped.jobID)
         try await waitFor("explicit save") { controller.saveState != .saving }
         XCTAssertEqual(controller.saveState, .saved)
+        XCTAssertFalse(controller.pinned)
+        XCTAssertEqual(controller.gridCount, 0)
+        XCTAssertFalse(controller.canRetry)
         let asset = try XCTUnwrap(harness.store.vaultRows().first?.asset)
         XCTAssertEqual(asset.capture.id, cropped.jobID)
         XCTAssertEqual(asset.capture.source.rawValue, fixture + "/page")

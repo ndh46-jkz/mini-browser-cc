@@ -18,13 +18,15 @@ final class CCCLBController: ObservableObject {
     @Published private(set) var notice: String?
     @Published private(set) var hasTiles = false
     @Published var layout = "auto"
+    @Published var sampling = FrameSampling.standard
+    private var hintedDuration = 0.0
     @Published var preset: CCCLBPreset = .sixteen
     @Published private(set) var captureRun: LabRun?
     @Published private(set) var captureReport: CCCLBReport?
     @Published private(set) var firstImage = false
     @Published private(set) var stage = "Đang kết nối…"
     weak var parking: UIView?
-    var pinned: Bool { worker != nil || preview != nil || confirming || saveState == .saving }
+    var pinned: Bool { !grids.isEmpty || worker != nil || preview != nil || confirming || saveState == .saving }
     var sessionPage: ExactResourceURL? { workspace.source?.pageURL ?? source.savedDirect?.url }
     var onInterruption: (() -> Void)?
     var backgroundAt: TimeInterval?
@@ -39,21 +41,136 @@ final class CCCLBController: ObservableObject {
     private var jobTiming: Diagnostics.Timing?
     private struct Draft {
         let input: CCCLBInput
-        let tiles: String
+        var tiles: String
         let preview: CCCLBPreview
         let intent: BrowserStore.VaultIntent?
         let save: SaveState
-        let run: LabRun
+        var run: LabRun
         let timing: Diagnostics.Timing?
         let layout: String
         let inset: Double
     }
     private var draft: Draft?
+    private struct Grid {
+        var draft: Draft
+        let sampling: FrameSampling
+        let original: LabRun?
+        let report: CCCLBReport?
+    }
+    private var grids = [Grid]()
+    private func trimTiles(underPressure: Bool = false) {
+        // Keep every saveable JPEG. Older auxiliary tiles can account for
+        // another 4 MB per crop. They are expendable under memory pressure.
+        var remaining = underPressure ? 0 : 12_000_000
+        for index in grids.indices.reversed() {
+            let size = grids[index].draft.tiles.utf8.count
+            if size <= remaining { remaining -= size }
+            else if grids[index].draft.run.id != draft?.run.id { grids[index].draft.tiles = "" }
+        }
+    }
+
+    func memoryWarning() {
+        trimTiles(underPressure: true)
+    }
+
+    var gridCount: Int { grids.count }
+    var currentGrid: Int? { grids.firstIndex { $0.draft.preview.jobID == preview?.jobID } }
+    var currentKind: String? { draft?.input.kind }
+    var savedLink: Bool { source.savedDirect != nil }
+    func selectGrid(_ index: Int) {
+        guard grids.indices.contains(index), lifecycle.ticket == nil, saveState != .saving else { return }
+        let grid = grids[index]
+        let item = grid.draft
+        draft = item
+        run = item.run
+        preview = item.preview
+        previousJob = item.run.id
+        jobTiming = item.timing
+        layout = item.layout
+        cropInset = item.inset
+        preset = item.input.preset
+        sampling = grid.sampling
+        captureRun = grid.original
+        captureReport = grid.report
+        vaultIntent = item.intent
+        saveState = .ready
+        hasTiles = !item.tiles.isEmpty
+        phase = .previewReady
+        notice = hasTiles ? item.preview.report.issue : "Đã giải phóng khung phụ. Vẫn xem và lưu được lưới này."
+    }
+
+    @Published private(set) var invalidSource = false
+    private var comparison = UUID()
+    private var afterCleanup: (() -> Void)?
+
+    func compareSource(manual: Bool, completion: @escaping (Bool) -> Void) {
+        guard saveState != .saving else { return }
+        let key = UUID()
+        comparison = key
+        let previous = confirmedURL
+        source.compare(previous: previous, embedded: previousFrame) { [weak self] result in
+            guard let self, self.visible, self.comparison == key, self.confirmedURL == previous,
+                  self.saveState != .saving, self.saveState != .saved else { return }
+            self.invalidSource = result != "same"
+            if result == "empty" { self.notice = "Chưa thấy video hiện tại. Có thể giữ ảnh hoặc dò lại." }
+            if manual && result == "same" { self.notice = "Video hiện tại vẫn khớp với lưới đã lấy." }
+            if result == "changed" || (manual && result == "same") { completion(result != "same") }
+        }
+    }
+
+    func relinquish(_ then: @escaping () -> Void) {
+        guard saveState != .saving else { return }
+        comparison = UUID()
+        source.releaseAuthority()
+        let release = { [weak self] in
+            guard let self else { return }
+            self.grids.removeAll()
+            self.preview = nil
+            self.vaultIntent = nil
+            self.draft = nil
+            self.backup = nil
+            self.source.previousURL = ""
+            then()
+        }
+        if lifecycle.ticket != nil {
+            afterCleanup = release
+            cancel(.user)
+        } else { release() }
+    }
+
     private var backup: Draft?
     private var repair = false
     private var local = false
     private var pendingTiles = ""
     private var pendingInput: CCCLBInput?
+    private var routeGroup: String?
+    func resetLearning() {
+        UserDefaults.standard.removeObject(forKey: CaptureLearning.key)
+        notice = "Đã xóa lịch sử tự học Auto."
+    }
+
+    private func train(_ preview: CCCLBPreview?, reason: CCCLBStop?) {
+        guard let worker, let record = run, let group = routeGroup, record.action == "capture",
+              let family = record.sourceIDs?["family"], record.mode == .auto,
+              reason == nil || reason == .unsupportedPlayer || reason == .canvasAccess else { return }
+        var history = CaptureLearning.read()
+        func add(_ mode: LabMode, _ result: String, _ cost: Int) {
+            history.record(.init(group: group, family: family, mode: mode, date: Date(), result: result,
+                                 msPerFrame: cost, loadedBytes: worker.loadedBytes, segments: worker.segments,
+                                 requests: worker.rangeRequests))
+            run?.learning = result
+        }
+        for item in worker.incompatible { add(item, "incompatible", 0) }
+        if let report = preview?.report {
+            let cost = max(0, record.elapsedMs - (record.confirmedAtMs ?? 0)) / max(1, record.frames)
+            let costly = (worker.segments ?? 0) > 2 * record.frames || report.recoveries > 1 ||
+                (worker.loadedBytes ?? 0) > record.frames * 4_000_000
+            let verdict = record.valid < record.frames ? "partial" : costly ? "excess" : cost > 4000 ? "slow" : "efficient"
+            add(group.contains("/MP4/") ? .auto : worker.effectiveMode, verdict, cost)
+        }
+        if let data = try? JSONEncoder().encode(history) { UserDefaults.standard.set(data, forKey: CaptureLearning.key) }
+    }
+
     private var lastFailure: String?
     private var historyRevision = 0
 
@@ -85,6 +202,8 @@ final class CCCLBController: ObservableObject {
     func discard() {
         guard lifecycle.ticket == nil, saveState != .saving else { return }
         interaction(.labDiscard)
+        grids.removeAll()
+        sampling = .standard
         draft = nil
         backup = nil
         hasTiles = false
@@ -97,15 +216,13 @@ final class CCCLBController: ObservableObject {
     func edit(recompose: Bool) {
         guard let draft, !draft.tiles.isEmpty, lifecycle.ticket == nil, saveState != .saving else { return }
         if !recompose {
+            guard !invalidSource else { return }
             guard let document = draft.input.playbackDocument, !document.isEmpty else {
                 notice = "Không xác minh được tài liệu nguồn. Hãy chạy lại toàn bộ."
                 return
             }
-            if draft.input.kind != "HLS" && mode.requiresHLS {
-                notice = "Hãy chọn mode hỗ trợ MP4 trước khi sửa ảnh."
-                return
-            }
         }
+        if let current = grids.last(where: { $0.draft.run.id == draft.run.id }) { sampling = current.sampling }
         local = recompose
         repair = !recompose
         if repair { retryPreset = draft.input.preset }
@@ -120,6 +237,9 @@ final class CCCLBController: ObservableObject {
         Diagnostics.shared.end(.ccclbPreviewWait, intentTiming)
         intentTiming = nil
         interaction(.labPreview)
+        if let run, let index = grids.firstIndex(where: { $0.draft.run.id == run.id }) {
+            grids[index].draft.run = run
+        }
     }
 
     private var previousDocument: String?
@@ -137,7 +257,7 @@ final class CCCLBController: ObservableObject {
             Diagnostics.shared.end(.ccclbFirstValid, initializationToFrame)
         }
         if event.hasPrefix("engine ") || event.hasPrefix("avFallback ") {
-            let backend: UInt64 = event.hasPrefix("avFallback ") ? 3 : event.lowercased().contains("hls") ? 2 : 1
+            let backend: UInt64 = (event.hasPrefix("avFallback ") || event.hasPrefix("engine AVFoundation")) ? 3 : event.lowercased().contains("hls") ? 2 : 1
             Diagnostics.shared.quantity(.ccclbEngine, backend, in: totalTiming)
         }
         run?.add(event)
@@ -171,20 +291,25 @@ final class CCCLBController: ObservableObject {
     }
 
     func unavailable(_ row: CCCLBCandidate) -> String? {
-        if row.kind != "HLS" && mode.requiresHLS {
-            return "Mode này cần HLS."
-        }
+        if !row.available { return "Nguồn này không hỗ trợ lấy khung." }
         return nil
     }
 
     func retry(preset: CCCLBPreset) {
-        guard !source.previousURL.isEmpty else { return }
+        guard canRetry else { return }
+        if let draft, draft.input.preset == preset, draft.layout == layout,
+           draft.input.playbackDocument?.isEmpty == false, !draft.tiles.isEmpty,
+           draft.preview.report.frames.contains(where: { $0.status != .valid }),
+           grids.last(where: { $0.draft.run.id == draft.run.id })?.sampling == sampling {
+            edit(recompose: false)
+            return
+        }
         retryPreset = preset
         start()
     }
 
     var confirmedURL: String { source.previousURL }
-    var canRetry: Bool { !source.previousURL.isEmpty }
+    var canRetry: Bool { !invalidSource && !source.previousURL.isEmpty }
 
     enum SaveState: Equatable {
         case ready, saving, saved, failed(VaultError)
@@ -240,6 +365,7 @@ final class CCCLBController: ObservableObject {
     func disappeared() {
         if visible { interaction(.labExit) }
         visible = false
+        comparison = UUID()
         if !pinned {
             cancel(.dismissed)
             if phase != .previewReady { source.releaseAuthority() }
@@ -266,6 +392,16 @@ final class CCCLBController: ObservableObject {
             }
             self.note("saveFinished")
             self.persist()
+            if self.saveState == .saved {
+                self.grids.removeAll()
+                self.preview = nil
+                self.draft = nil
+                self.hasTiles = false
+                self.vaultIntent = nil
+                self.source.previousURL = ""
+                self.source.releaseAuthority()
+                self.phase = .idle
+            }
         }
     }
 
@@ -286,6 +422,8 @@ final class CCCLBController: ObservableObject {
             return
         }
         Self.owner = self
+        comparison = UUID()
+        invalidSource = false
         source.forceRefresh = refresh
         notice = nil
         if (repair || local), let old = draft, let run {
@@ -306,6 +444,8 @@ final class CCCLBController: ObservableObject {
         run?.launch = LabRun.launchID
         run?.startedUTC = Date().timeIntervalSince1970
         run?.session = session
+        routeGroup = nil
+        run?.sampling = sampling.rawValue
         run?.action = local ? "crop" : repair ? "repair" : retryPreset != nil ? "retry" : "capture"
         run?.priorValid = backup?.run.valid
         if retryPreset != nil { run?.mode = mode; run?.frames = retryPreset?.rawValue ?? 0 }
@@ -358,7 +498,7 @@ final class CCCLBController: ObservableObject {
                     }), self.unavailable(row) == nil {
                         self.exactRetry = true
                         self.confirm(candidate: row.index, preset: preset)
-                    } else if self.repair {
+                    } else if self.repair || !self.grids.isEmpty {
                         self.finish(ticket, reason: .staleSource)
                     } else {
                         self.notice = "Không khớp nguồn hoặc mode. Chọn lại."
@@ -384,6 +524,7 @@ final class CCCLBController: ObservableObject {
         guard UIApplication.shared.applicationState == .active else { return }
         guard unavailable(candidate) == nil else { return }
         interaction(.labConfirm)
+        hintedDuration = candidate.duration.isFinite && candidate.duration > 0 && candidate.evidence == "currentSrc" ? candidate.duration : 0
         run?.selectedRow = index
         run?.initialPlayer = candidate.initial?.filter {
             ["paused","currentSrc","timeMs","rateMilli","ready","network","buffered","seekable","pip"].contains($0.key)
@@ -417,7 +558,16 @@ final class CCCLBController: ObservableObject {
     private func launch(_ input: CCCLBInput) {
         let ticket = input.ticket
         guard !graceExpired else { finish(ticket, reason: .background); return }
-        let selected: LabMode = local ? .nativeOpaque : (run?.mode ?? mode)
+        // Network MP4 has only one bounded transport. Keep the chosen HLS
+        // configuration intact. Local HTTP fixture playback has no credentials.
+        let address = URL(string: input.mediaURL)
+        let loopback = address?.host == "127.0.0.1" && address?.scheme == "http" &&
+            CCCLBPlaybackContext.httpsOrigin(input.sourcePage.rawValue) == nil &&
+            URL(string: input.sourcePage.rawValue)?.host == "127.0.0.1"
+        let selected: LabMode
+        if local { selected = .nativeOpaque }
+        else if input.kind == "MP4" { selected = loopback ? .control : .auto }
+        else { selected = run?.mode ?? mode }
         run?.sourceIDs = identity?.identifiers(page: input.sourcePage.rawValue, document: input.playbackDocument,
                                               media: input.mediaURL, kind: input.kind)
         if !source.previousURL.isEmpty {
@@ -461,7 +611,8 @@ final class CCCLBController: ObservableObject {
             guard vaultIntent != nil else { finish(ticket, reason: .staleSource); return }
         }
         // Keep the location watch until dismissal. Every replay obtains a fresh ticket.
-        let access = source.accessProvider(for: input)
+        // The isolated HLS player never consumes native cookies.
+        let access = !local && input.kind == "MP4" ? source.accessProvider(for: input) : nil
         source.discardDiscovery(ticket: ticket)
         self.input = input
         candidates = nil
@@ -479,6 +630,13 @@ final class CCCLBController: ObservableObject {
         }) { [weak self] worker, result in
             self?.receive(result, from: worker, ticket: ticket)
         }
+        if !local, let site = run?.sourceIDs?["site"], let host = run?.sourceIDs?["mediaHost"] {
+            let group = [site, host, input.kind, doc == nil ? "opaque" : "document", previousFrame ? "embedded" : "top"].joined(separator: "/")
+            run?.routeReason = worker?.applyLearning(group: group)
+            if !loopback { routeGroup = group }
+        }
+        worker?.sampling = sampling
+        worker?.startAt = hintedDuration * sampling.fraction(0, input.preset.rawValue)
         worker?.operation = totalTiming
         worker?.nativeProgress = { [weak self] label in
             guard let self, self.lifecycle.ticket == ticket, self.stage != label else { return }
@@ -547,11 +705,16 @@ final class CCCLBController: ObservableObject {
             finalizeBegan = ProcessInfo.processInfo.systemUptime
             phase = lifecycle.phase
         case .result(var report, let base64):
+            guard lifecycle.accepts(ticket, phase: .finalizing, worker: worker.id), let input else { return }
+            if !local {
+                report.loadMs = run?.nativeLoadMs ?? report.loadMs
+                report.captureMs = run?.nativeSampleMs ?? report.captureMs
+                report.interruption = report.interruption ?? run?.interruptionReason
+            }
             if local {
                 report.interruption = backup?.preview.report.interruption
                 report.http = backup?.preview.report.http
             }
-            guard lifecycle.accepts(ticket, phase: .finalizing, worker: worker.id), let input else { return }
             let received = ProcessInfo.processInfo.systemUptime
             let decode = Diagnostics.shared.begin(in: totalTiming)
             guard let preview = CCCLBPreview(input: input, report: report, base64: base64) else {
@@ -614,7 +777,9 @@ final class CCCLBController: ObservableObject {
             lifecycle.discardPendingPreview(reason: reason)
         }
         if let ticket = lifecycle.ticket { finish(ticket, reason: reason) }
-        if reason == .memory, preview != nil {
+        if reason == .memory && !grids.isEmpty && lifecycle.ticket == nil {
+            selectGrid(grids.count - 1)
+        } else if reason == .memory, preview != nil {
             vaultIntent = nil
             preview = nil
             phase = .stopped(reason)
@@ -622,7 +787,7 @@ final class CCCLBController: ObservableObject {
     }
 
     private func canRead(_ ticket: CCCLBLifecycle.Ticket, at phase: CCCLBLifecycle.Phase) -> Bool {
-        guard (visible || confirming), lifecycle.accepts(ticket, phase: phase) else { return false }
+        guard (visible || confirming || (retryPreset != nil && !grids.isEmpty)), lifecycle.accepts(ticket, phase: phase) else { return false }
         guard !graceExpired else {
             finish(ticket, reason: .background)
             return false
@@ -649,6 +814,9 @@ final class CCCLBController: ObservableObject {
 
     private func finish(_ ticket: CCCLBLifecycle.Ticket, reason: CCCLBStop?, preview: CCCLBPreview? = nil) {
         guard lifecycle.finish(ticket, reason: reason) else { return }
+        if let reason { run?.interruptionReason = String(describing: reason) }
+        if reason == .staleSource || reason == .unsupported || reason == .expiredURL ||
+            reason == .sourcePending || reason == .sourceHTTPFailure || reason == .accessDenied { invalidSource = true }
         phase = lifecycle.phase
         retryPreset = nil
         run?.outcome = reason.map { String(describing: $0) } ?? "preview"
@@ -693,6 +861,11 @@ final class CCCLBController: ObservableObject {
             }
             self.note("cleaned thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
             self.run?.cleanup = true
+            self.run?.rangeRequests = self.worker?.rangeRequests
+            self.run?.loadedBytes = self.worker?.loadedBytes
+            self.run?.measuredResponses = self.worker?.measuredResponses
+            self.run?.segments = self.worker?.segments
+            self.train(preview, reason: reason)
             self.persist()
             self.totalTiming = nil
             self.worker = nil
@@ -712,6 +885,10 @@ final class CCCLBController: ObservableObject {
                     self.cropInset = inset
                     self.draft = Draft(input: input, tiles: self.pendingTiles, preview: preview, intent: self.vaultIntent,
                                        save: .ready, run: run, timing: self.jobTiming, layout: self.layout, inset: inset)
+                    if let draft = self.draft {
+                        self.grids.append(Grid(draft: draft, sampling: self.sampling, original: self.captureRun, report: self.captureReport))
+                    }
+                    self.trimTiles()
                     self.hasTiles = !self.pendingTiles.isEmpty
                     self.notice = preview.report.issue
                 } else if let old = self.backup {
@@ -729,6 +906,10 @@ final class CCCLBController: ObservableObject {
                     self.phase = .previewReady
                 }
             }
+            if self.preview == nil, !self.grids.isEmpty, reason != .dismissed {
+                self.selectGrid(self.grids.count - 1)
+                self.notice = reason?.message
+            }
             if reason == .background || (self.graceExpired && reason != nil && reason != .user) {
                 self.onInterruption?()
             }
@@ -737,6 +918,9 @@ final class CCCLBController: ObservableObject {
             self.local = false
             self.pendingInput = nil
             self.pendingTiles = ""
+            let continuation = self.afterCleanup
+            self.afterCleanup = nil
+            continuation?()
         }
         if let worker { worker.stop(completion: cleaned) }
         else { cleaned() }

@@ -12,10 +12,11 @@ struct CCCLBWorkspaceView: View {
     @State private var discard = false
     @State private var stopping = false
     @State private var replacing = false
-    @State private var repeatSource = false
     @State private var zoom = false
     @State private var copiedField: String?
     let done: () -> Void
+    let switchSource: () -> Void
+    let differentResource: Bool
 
     private var preset: CCCLBPreset { controller.preset }
 
@@ -32,6 +33,16 @@ struct CCCLBWorkspaceView: View {
                         onStop: { stopping = true }
                     )
                 } else if let preview = controller.preview, controller.phase == .previewReady {
+                    if controller.gridCount > 1 {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack {
+                                ForEach(0..<controller.gridCount, id: \.self) { i in
+                                    Button("Lưới \(i + 1)") { controller.selectGrid(i) }.buttonStyle(.bordered)
+                                        .tint(controller.currentGrid == i ? Color.accentColor : Color.secondary)
+                                }
+                            }
+                        }.disabled(controller.saveState == .saving)
+                    }
                     CCCLBResultSection(
                         controller: controller,
                         preview: preview,
@@ -51,12 +62,15 @@ struct CCCLBWorkspaceView: View {
                             captureReport: controller.captureReport,
                             preview: preview,
                             actualAction: controller.run?.action,
-                            streamURL: controller.canRetry ? controller.confirmedURL : "",
+                            streamURL: preview.locator?.rawValue ?? "",
                             webURL: preview.sourcePage?.rawValue,
                             isExpanded: $expanded,
                             copiedField: $copiedField
                         )
                     }
+                    Picker("Mốc lấy lại", selection: $controller.sampling) {
+                        ForEach(FrameSampling.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }.disabled(controller.saveState == .saving)
                     CCCLBResultOptionsSection(
                         controller: controller,
                         onRetrySame: { restart(same: true) },
@@ -87,8 +101,8 @@ struct CCCLBWorkspaceView: View {
             Button("Dừng lấy khung", role: .destructive) { stop() }
             Button("Tiếp tục", role: .cancel) {}
         }
-        .confirmationDialog("Lượt mới sẽ thay ảnh chưa lưu. Tiếp tục?", isPresented: $replacing, titleVisibility: .visible) {
-            Button("Thay ảnh", role: .destructive) { restart(same: repeatSource, confirmed: true) }
+        .confirmationDialog("Dùng nguồn video hiện tại? Lượt đang chạy sẽ dừng và các lưới chưa lưu sẽ bị bỏ.", isPresented: $replacing, titleVisibility: .visible) {
+            Button("Dùng nguồn mới", role: .destructive, action: switchSource)
             Button("Giữ ảnh hiện tại", role: .cancel) {}
         }
         .confirmationDialog("Bỏ ảnh tạm và các khung đã giữ?", isPresented: $discard, titleVisibility: .visible) {
@@ -106,7 +120,10 @@ struct CCCLBWorkspaceView: View {
         .onAppear {
             controller.appear()
             if controller.phase == .idle { controller.start() }
+            else if differentResource { replacing = true }
+            else if controller.pinned { controller.compareSource(manual: false) { _ in replacing = true } }
         }
+        .onChange(of: controller.saveState) { if $0 == .saved { done() } }
         .onDisappear { controller.disappeared() }
     }
 
@@ -184,6 +201,7 @@ struct CCCLBWorkspaceView: View {
             return row.index
         }
         let availableRows = rows.filter(\.available)
+        if let playing = availableRows.first(where: { $0.playing == true }) { return playing.index }
         if availableRows.count == 1 {
             return availableRows[0].index
         }
@@ -200,12 +218,16 @@ struct CCCLBWorkspaceView: View {
         return controller.unavailable(row)
     }
 
-    private func restart(same: Bool, confirmed: Bool = false) {
-        if !confirmed && controller.preview != nil && controller.saveState != .saved {
-            repeatSource = same
-            replacing = true
+    private func restart(same: Bool) {
+        if controller.preview != nil {
+            if differentResource { replacing = true; return }
+            controller.compareSource(manual: true) { changed in
+                if changed { replacing = true }
+                else if same { controller.retry(preset: preset) }
+            }
             return
         }
+        if controller.invalidSource { switchSource(); return }
         candidate = nil
         showCandidates = false
         if same {
@@ -263,6 +285,13 @@ private enum CCCLBFormat {
     }
 
     static func attemptTitle(_ attempt: LabRun.Attempt, in run: LabRun) -> String {
+        if let actual = run.actual?.first(where: { $0.attempt == attempt.id }) {
+            switch actual.engine {
+            case .avFoundation: return "AVFoundation · Range"
+            case .native: return "Native"
+            case .hls: return "HLS " + (actual.version ?? "—")
+            }
+        }
         let samples = run.events.filter { $0.attempt == attempt.id }
         if samples.first?.event.hasPrefix("avFallback ") == true {
             return "AVFoundation"
@@ -589,7 +618,9 @@ private struct CCCLBPrepareControls: View {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    optionsMenu
+                    if controller.candidates?.rows.first(where: { $0.index == selectedIndex })?.kind == "MP4" {
+                        Text("MP4 · HTTP Range").font(.caption)
+                    } else { optionsMenu }
                 }
                 Picker("Bố cục", selection: layoutSegmentBinding) {
                     Text("Auto").tag("auto")
@@ -613,7 +644,7 @@ private struct CCCLBPrepareControls: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
-                .disabled(selectedIndex == nil || problem != nil)
+                .disabled(selectedIndex == nil || problem != nil || controller.invalidSource)
 
                 Text("Bấm Hủy để đổi phương án engine hoặc cách dò.")
                     .font(.caption)
@@ -650,6 +681,7 @@ private struct CCCLBPrepareControls: View {
     private var optionsMenu: some View {
         Menu {
             Menu("Phương án engine: \(controller.mode.rawValue)") {
+                Button("Đặt lại tự học Auto", action: controller.resetLearning)
                 Section("Thường dùng") {
                     ForEach(CCCLBFormat.commonModes, id: \.self) { mode in
                         Button {
@@ -940,6 +972,7 @@ private struct CCCLBResultSection: View {
             if validCount < frames.count {
                 VStack(alignment: .leading, spacing: 6) {
                     Button("Thử lại \(frames.count - validCount) khung · \(controller.mode.rawValue)", action: onRepair)
+                        .disabled(controller.invalidSource)
                         .buttonStyle(.borderedProminent)
                     Text("Kiểm tra lại nguồn và một mốc cũ trước khi ghép.")
                         .font(.caption)
@@ -1179,6 +1212,9 @@ private struct CCCLBResultOptionsSection: View {
                 }
                 .pickerStyle(.segmented)
 
+                if controller.currentKind == "MP4" {
+                    Text("MP4 · AVFoundation qua HTTP Range")
+                } else {
                 Picker("Phương án engine", selection: $controller.mode) {
                     Section("Thường dùng") {
                         ForEach(CCCLBFormat.commonModes, id: \.self) { mode in
@@ -1192,6 +1228,7 @@ private struct CCCLBResultOptionsSection: View {
                     }
                 }
                 .pickerStyle(.menu)
+                }
 
                 Toggle("Dò chủ động lần tới", isOn: $controller.activeScan)
                     .font(.subheadline)
