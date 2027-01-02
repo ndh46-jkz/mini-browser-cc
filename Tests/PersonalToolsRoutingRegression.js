@@ -74,9 +74,9 @@ assert.match(vault, /struct MergePreviewSheet:/);
 assert.match(vault, /VaultQuickMetadataSheet\(/);
 assert.match(vault, /showSourceInfo = false/);
 assert.match(vault, /showManagePage = false/);
-assert.match(vault, /\.fullScreenCover\(item: \$deleting\)/);
-assert.match(vault, /\.fullScreenCover\(item: \$erasingRow\)/);
-assert.match(vault, /\.fullScreenCover\(item: \$action\.deleting\)/);
+assert.match(vault, /\.fullScreenCover\(item: \$deleting, onDismiss:/);
+assert.match(vault, /\.fullScreenCover\(item: \$erasingRow, onDismiss:/);
+assert.match(vault, /\.fullScreenCover\(item: \$action\.deleting, onDismiss:/);
 assert.match(vault, /store\.mergePreview\(snapshot, into: target\)/);
 assert.match(vault, /alreadyInDetail: true/);
 console.log('GE-03 detail, merge preview and unified erase confirmation checks passed');
@@ -275,3 +275,25 @@ assert.match(albumView, /AlbumPager\(pictures: state\.pictures, current: state\.
 assert.doesNotMatch(albumView, /regularMaterial|ultraThinMaterial|UIImage\(contentsOfFile: store\.file\(pic\.id\)\.path\)/);
 assert.match(imageLibrary, /\(!uncompressed \|\| \$0\.compressed == false\)/);
 console.log('GE-07 Ảnh riêng native UI, paste/busy, exact snapshot, density and cache checks passed');
+
+// 2.6.1: no value destination below the hub's view push, one viewer binding.
+assert.doesNotMatch(vault, /NavigationLink\(value: row.id\)|navigationDestination\(for: ResourceID/);
+assert.match(vault, /Button \{ openDetail\(row.id\) \}/);
+assert.match(vault, /navigationDestination\(isPresented: Binding\([\s\S]*viewer: \$route.viewer/);
+assert.equal((vault.match(/\.sheet\(item: \$viewer\)/g) || []).length, 1);
+for (const route of ['.media(item)', '.grid(grid)']) {
+    assert(vault.includes('Button { viewer = ' + route + ' }'));
+    assert(vault.includes('Button("Xem và xuất") { viewer = ' + route + ' }'));
+}
+assert.match(vault, /case \.media\(let item\):\s*LocalMediaDetail\(store: store, row: row, item: item, openSource: openSource\)/);
+assert.match(vault, /case \.grid\(let grid\):\s*CCCLBGridDetail\(store: store, grid: grid, openSource: openSource\)/);
+assert.match(vaultImage, /if maxDimension >= 4096 \{\s*picture.onTapGesture/);
+assert.match(vault, /visibleRows.removeAll \{ !live.contains\(\$0.id\) \}/);
+assert.match(vault, /if let id = route.detailID, !live.contains\(id\) \{ route.close\(\) \}/);
+const restart = ccclbView.split('private func restart(same: Bool)')[1].split('private func stop()')[0];
+assert.doesNotMatch(restart, /compareSource/);
+assert.match(restart, /controller.cancel\(\.user\)[\s\S]*controller.start\(refresh: true\)/);
+assert.match(sheet, /request == generation, waiting/);
+assert.match(sheet, /if !force \{ routes.prepare\(row.url\) \}/);
+assert.match(vaultJobs, /guard canScan\(\) else \{ rebind\?\(\); return \}/);
+console.log('261 Vault URL, media, CCCLB route and manual scan source contracts passed');

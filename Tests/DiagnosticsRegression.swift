@@ -118,12 +118,28 @@ struct DiagnosticsRegression {
         let limit = 6_144
         let log = Diagnostics(directory: directory, fileLimit: limit, scheduleBatch: { _, _ in })
         log.setMode(.trace)
-        for _ in 0..<45 {
+        let previous = file(directory, "Trace.previous")
+        var lastSequence: Int?
+        for i in 0..<45 {
+            if i == 2 {
+                try FileManager.default.moveItem(at: file(directory, "Trace"), to: previous)
+            }
             for _ in 0..<35 { log.count(.listBuild) }
             flush(log, "ROTATION.flush")
+            let trace = read(directory, "Trace")
+            check(!FileManager.default.fileExists(atPath: previous.path), "TRACE.previousFolded")
+            check(trace.utf8.count <= limit && complete(trace), "TRACE.totalQuota")
+            let begins = trace.split(separator: "\n").filter { $0.hasPrefix("BEGIN ") }
+            let seqs = begins.flatMap { tokens(String($0), key: "seq=") }.compactMap(Int.init)
+            check(seqs.count == sessions(trace).count && !seqs.isEmpty, "TRACE.sessionPerBatch")
+            if let lastSequence {
+                check(seqs.last == lastSequence + 1, "TRACE.latest")
+            }
+            check(zip(seqs, seqs.dropFirst()).allSatisfy { $0.1 == $0.0 + 1 }, "TRACE.fifo")
+            lastSequence = seqs.last
         }
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey])
-        check(files.count == 6, "ROTATION.twoGenerations", "\(files.count)")
+        check(files.count == 5, "ROTATION.twoLightTwoHealthOneTrace", "\(files.count)")
         for url in files {
             let length = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize
             check((length ?? 0) <= limit, "ROTATION.byteLimit")

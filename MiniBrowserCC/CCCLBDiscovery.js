@@ -23,7 +23,8 @@ if (mode === 'clear') {
 if ((window !== window.top) !== (typeof embedded !== "undefined" && embedded)) return null;
 const stamp = () => [location.href, history.length, window.navigation?.currentEntry?.key ?? null];
 const identity = stamp();
-const current = () => stamp().every((value, index) => value === identity[index]);
+const initialDocument = document;
+const current = () => document === initialDocument && stamp().every((value, index) => value === identity[index]);
 const href = identity[0];
 const maxRows = 16;
 const maxCandidates = 32;
@@ -257,14 +258,14 @@ if (mode === 'compare') {
 if (mode === 'locator') {
     const job = root.mediaDiscoveryJob;
     const entry = job?.entries[selection];
-    if (!entry || job.token !== token || !job.identity.every((v,i) => v === identity[i])) return null;
+    if (!entry || job.document.deref() !== document || job.token !== token || !job.identity.every((v,i) => v === identity[i])) return null;
     return entry.url;
 }
 if (mode === 'confirm' || mode === 'download') {
     const snapshot = mode === 'download' ? root.mediaLinkJob : root.mediaDiscoveryJob;
     if (!snapshot || snapshot.token !== token) return null;
     const entry = snapshot.entries[selection];
-    const valid = snapshot.identity.every((value, index) => value === identity[index]);
+    const valid = snapshot.document.deref() === document && snapshot.identity.every((value, index) => value === identity[index]);
     if (mode === 'confirm') clear(snapshot);
     if (!valid || !entry || !(mode === 'download' ? entry.downloadable : entry.capture)) return null;
     const [candidate] = inspect(entry);
@@ -293,8 +294,19 @@ if (mode === 'links') snapshot.ready = new Promise(resolve => { snapshot.done = 
 const links = root.mediaLinkJob;
 if (mode === 'capture' && !(typeof activeScan !== 'undefined' && activeScan) && links && (typeof allowReuse === 'undefined' || allowReuse) && Date.now() - links.created < 30000 &&
     links.document.deref() === document && links.filters === JSON.stringify(blockedPatterns) && links.identity.every((value, i) => value === identity[i])) {
-    await links.ready;
-    if (!current() || root[slot] !== snapshot) return null;
+    // A stalled or thrown links probe must not pin a capture ticket.
+    // Cancellation wakes this waiter without revoking Downloader's ticket.
+    await new Promise(resolve => {
+        const timer = setTimeout(resolve, 2000);
+        const resume = () => { clearTimeout(timer); resolve(); };
+        snapshot.cancelWait = resume;
+        links.ready.then(resume, resume);
+    });
+    snapshot.cancelWait = null;
+    if (!current() || root[slot] !== snapshot) {
+        clear(snapshot);
+        return null;
+    }
     const rows = links.entries.filter(entry => entry.capture && entry.doc.deref() &&
         !blockedPatterns.some(pattern => pattern && entry.url.toLowerCase().includes(pattern.toLowerCase())) &&
         (!entry.node || (entry.node.deref()?.currentSrc || '') === entry.playerSource));

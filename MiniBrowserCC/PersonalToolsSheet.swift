@@ -499,7 +499,9 @@ private struct ObservedCaptureTileSubtitle: View {
                     .lineLimit(2)
             } else if let total = controller.run?.frames, total > 0 {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("\(controller.progress)/\(total) khung")
+                    let label = controller.run?.offlineAtMs != nil ? "Dựng lưới" :
+                        controller.run?.actual?.last?.engine == .avFoundation ? "Range" : "Khung"
+                    Text("\(label) · \(controller.progress)/\(total)")
                         .font(.subheadline.weight(.medium))
                         .foregroundColor(Color.white.opacity(0.92))
                         .lineLimit(1)
@@ -561,6 +563,8 @@ struct MediaDestination: View {
     @State private var bound: PersonalToolsWorkspace.Source?
     @State private var stop: (() -> Void)?
     @State private var waiting = false
+    @State private var generation = UUID()
+    @State private var forceScan = false
     @State private var choosing = false
     @State private var chosen: BrowserStore.Shelf?
     private var resource: BrowserStore.Shelf? { row ?? chosen }
@@ -588,13 +592,15 @@ struct MediaDestination: View {
                         VaultImportView(store: store, row: target, authorized: {
                             !target.isDraft || bound?.matches(routes.current()) == true
                         }, discovery: routes.discovery, canScan: { bound?.matches(routes.current()) == true },
-                           directType: bound?.directMediaType)
+                           directType: bound?.directMediaType, rebind: { resolve(force: true) })
                             .id(target.id)
                     }
-                    if waiting { ProgressView("Đang chuẩn bị trang nguồn…") }
-                    else if bound == nil && !(target?.directImage == true || target?.directKind != nil) {
-                        Text("Mở trang nguồn để phát hoặc đăng nhập rồi dò lại.")
-                        Button("Dò lại") { resolve() }
+                    if waiting {
+                        ProgressView("Đang chuẩn bị trang nguồn…")
+                        Button("Hủy") { stopWaiting() }
+                    } else if bound == nil && target == nil {
+                        Text("Trang nguồn chưa sẵn sàng hoặc đã thay đổi.")
+                        Button("Dò lại") { resolve(force: true) }
                     }
                 }
                 .navigationTitle(capture ? "CCCLB" : "Tải media")
@@ -618,55 +624,73 @@ struct MediaDestination: View {
             session.acknowledge(capture ? .capture : .download)
             resolve()
         }
-        .background {
-            if waiting, let routes {
-                SourceReadiness(discovery: routes.discovery) {
-                    guard waiting, let current = routes.current(),
-                          resource == nil || resource?.url == current.pageURL else { return }
-                    if stop == nil { stop = routes.watch(current.tabID) }
-                    guard let page = routes.current(), page.document != nil else { return }
-                    let shelf = resource ?? store.shelves().first { $0.url == page.pageURL }
-                        ?? store.newShelf(for: page.tabID, url: page.pageURL)
-                    guard shelf != nil || capture else { waiting = false; return }
-                    waiting = false
-                    bound = page
-                    if capture { controller = routes.capture(page, nil) }
-                    else { target = shelf }
-                }.task {
-                    try? await Task.sleep(nanoseconds: 10_000_000_000)
-                    if !Task.isCancelled { waiting = false }
+        .task(id: generation) { @MainActor [request = generation] in
+            // Navigation completion and store projection need not publish
+            // another WebController change. Watch only during this bounded wait.
+            guard waiting, let routes else { return }
+            var watched: TabID?
+            for _ in 0..<40 {
+                guard !Task.isCancelled, request == generation, waiting else { return }
+                if let current = routes.current(), resource == nil || resource?.url == current.pageURL {
+                    if watched != current.tabID || stop == nil {
+                        stop?()
+                        watched = current.tabID
+                        stop = routes.watch(current.tabID)
+                    }
+                    if let page = routes.current(), page.tabID == current.tabID,
+                       page.pageURL == current.pageURL, page.document != nil {
+                        let shelf = resource ?? store.shelves().first { $0.url == page.pageURL }
+                            ?? store.newShelf(for: page.tabID, url: page.pageURL)
+                        guard shelf != nil || capture else { stopWaiting(); return }
+                        waiting = false
+                        bound = page
+                        if capture {
+                            let next = routes.capture(page, nil)
+                            next.refreshOnOpen = forceScan
+                            controller = next
+                        } else {
+                            if forceScan {
+                                routes.discovery.scanMedia(directType: page.directMediaType,
+                                    blockedPatterns: store.blockedMediaPatterns, detailed: true, refresh: true)
+                            }
+                            target = shelf
+                        }
+                        return
+                    }
                 }
+                do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
             }
+            if request == generation { stopWaiting() }
         }
-        .onDisappear { stop?(); stop = nil }
+        .onDisappear { stopWaiting() }
+    }
+
+    private func stopWaiting() {
+        generation = UUID()
+        if waiting && !capture { target = resource }
+        waiting = false
+        stop?()
+        stop = nil
     }
 
     private func resolve(_ selection: BrowserStore.Shelf? = nil, force: Bool = false) {
         let row = selection ?? resource
         guard let routes else { return }
         if capture, !force, let old = session.controller, old.pinned { controller = old; return }
-        stop?()
-        stop = nil
+        stopWaiting()
+        forceScan = force
         bound = nil
-        target = row
+        target = nil
         if let row, row.url != routes.current()?.pageURL {
             if row.directKind != nil {
                 if capture { controller = routes.capture(nil, row) }
+                else { target = row }
                 return
             }
-            if !capture && row.directImage { return }
-            routes.prepare(row.url)
+            if !capture && row.directImage { target = row; return }
+            if !force { routes.prepare(row.url) }
         }
         waiting = row != nil || routes.current() != nil
-    }
-}
-
-private struct SourceReadiness: View {
-    @ObservedObject var discovery: WebController
-    let check: () -> Void
-    var body: some View {
-        Color.clear.onAppear(perform: check)
-            .onReceive(discovery.objectWillChange) { _ in DispatchQueue.main.async(execute: check) }
     }
 }
 

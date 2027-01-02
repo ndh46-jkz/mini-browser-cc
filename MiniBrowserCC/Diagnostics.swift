@@ -819,7 +819,7 @@ final class Diagnostics {
         var byteLimit: Int {
             switch self {
             case .light: return 2 * 1024 * 1024
-            case .trace: return 16 * 1024 * 1024
+            case .trace: return 5_000_000
             case .health: return 1024 * 1024
             }
         }
@@ -927,8 +927,56 @@ final class Diagnostics {
             lines.append("END \(target.generation) \(first) \(stamp) \(target.records + records.count) \(firstUs) \(batch.endUs)")
             return Data((lines.joined(separator: "\n") + "\n").utf8)
         }
+        let append = payload(tail ?? Tail())
+        if stream == .trace {
+            // Pre-261 files may have two 16 MiB generations. Fold the newest
+            // complete batches into one atomic file, then use normal appends
+            // until the next overflow. Leave headroom for many small batches.
+            let olderSize = try regularFileSize(previous) ?? 0
+            let currentSize = tail?.validBytes ?? size
+            if olderSize > 0 || tail == nil || currentSize > limit - append.count {
+                let start = DispatchTime.now().uptimeNanoseconds
+                defer { writerStats.rotationUs += (DispatchTime.now().uptimeNanoseconds - start) / 1000 }
+                let older = olderSize > 0 ? try opened(previous) : nil
+                defer { try? older?.close() }
+                let olderValid = try older.flatMap { try inspect($0, size: olderSize)?.validBytes } ?? 0
+                let total = olderSize + currentSize
+                let marker = "ROTATION retained_bytes=\(total) lost_bytes=\(total) lost_records=unavailable lost_first=- lost_last=- lost_first_us=- lost_last_us=-"
+                let reserve = payload(Tail(), rotation: marker).count
+                guard reserve <= limit else { throw CocoaError(.fileWriteOutOfSpace) }
+                let budget = limit - reserve
+                let keep = total <= budget ? total : max(0, budget - limit / 10)
+
+                func suffix(_ file: FileHandle?, _ length: Int, upTo bytes: Int) throws -> Data {
+                    guard let file, length > 0, bytes > 0 else { return Data() }
+                    // Read at most one quota plus the preceding newline.
+                    let offset = max(0, length - bytes - 1)
+                    try file.seek(toOffset: UInt64(offset))
+                    let data = try file.read(upToCount: length - offset) ?? Data()
+                    guard data.count == length - offset else { throw CocoaError(.fileReadUnknown) }
+                    if length <= bytes { return data }
+                    guard let boundary = data.range(of: Data("\nBEGIN stream=Trace ".utf8)) else { return Data() }
+                    return Data(data[(boundary.lowerBound + 1)...])
+                }
+
+                let newer = try suffix(handle, tail?.validBytes ?? 0, upTo: keep)
+                var output = try suffix(older, olderValid, upTo: newer.count == currentSize ? keep - newer.count : 0)
+                output.append(newer)
+                let lost = total - output.count
+                let rotation = "ROTATION retained_bytes=\(output.count) lost_bytes=\(lost) lost_records=unavailable lost_first=- lost_last=- lost_first_us=- lost_last_us=-"
+                output.append(payload(Tail(), rotation: rotation))
+                guard output.count <= limit else { throw CocoaError(.fileWriteOutOfSpace) }
+                try output.write(to: url, options: .atomic)
+                if older != nil { try files.removeItem(at: previous) }
+                writerStats.rotations += 1
+                writerStats.rotatedBytes += lost
+                writerStats.bytes += output.count
+                writerStats.writes += 1
+                return
+            }
+        }
         if let tail, let handle, tail.validBytes > 0 {
-            let data = payload(tail)
+            let data = append
             if tail.validBytes <= limit - data.count {
                 try handle.seek(toOffset: UInt64(tail.validBytes))
                 do { try handle.write(contentsOf: data) }
@@ -967,7 +1015,7 @@ final class Diagnostics {
             try data.write(to: url, options: .atomic)
             writerStats.bytes += data.count
         } else {
-            let data = payload(Tail())
+            let data = append
             guard data.count <= limit else { throw CocoaError(.fileWriteOutOfSpace) }
             try data.write(to: url, options: .atomic)
             writerStats.bytes += data.count

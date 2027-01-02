@@ -78,6 +78,10 @@ final class CCCLBSourceReader {
         self.mediaFrame = mediaFrame
     }
 
+    var hasCurrentDocument: Bool {
+        savedDirect != nil || workspace.validatedSource(against: currentSource()) != nil
+    }
+
     func compare(previous: String, embedded: Bool, complete: @escaping (String) -> Void) {
         if savedDirect != nil { complete("same"); return }
         guard let page = workspace.validatedSource(against: currentSource()),

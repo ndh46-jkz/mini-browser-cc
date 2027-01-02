@@ -472,7 +472,7 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
 
     private var nativeTask: Task<Void, Never>?
     var operation: Diagnostics.Timing?
-    var nativeProgress: ((String) -> Void)?
+    var nativeProgress: ((NativeFrames.Update) -> Void)?
     var sessionAccess: (() async -> MediaAccess)?
 
     private func startRanges() {
@@ -500,11 +500,13 @@ final class CCCLBWorker: NSObject, WKNavigationDelegate {
                             guard let self, self.event != nil else { return }
                             self.observe(label)
                         }
-                    }, progress: { [weak self] label in
-                        Task { @MainActor in
-                            guard let self, !self.local, self.event != nil else { return }
-                            self.nativeProgress?(label)
+                    }, progress: { [weak self] update in
+                        guard let self, !self.local, self.event != nil else { return }
+                        if let (requests, bytes) = update.metrics {
+                            self.rangeRequests = requests
+                            self.loadedBytes = bytes
                         }
+                        self.nativeProgress?(update)
                     })
                 try Task.checkCancellation()
                 guard let container = self.host, container.window != nil, self.event != nil else { throw CCCLBStop.dismissed }

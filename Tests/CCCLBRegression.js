@@ -46,7 +46,7 @@ assert.doesNotMatch(swift('CCCLBWorkspaceView'), /cancel\(\.background\)|Xuất 
 assert.match(workerSource, /"loadMs": 10000/);
 assert.match(read('CCCLBCapture'), /capture\(target, Math.min\(deadline, now\(\) \+ 9_000\)/);
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const discovery = new AsyncFunction('mode', 'directType', 'token', 'selection', 'blockedPatterns', 'embedded', 'activeScan', 'previousURL', read('CCCLBDiscovery'));
+const discovery = new AsyncFunction('mode', 'directType', 'token', 'selection', 'blockedPatterns', 'embedded', 'activeScan', 'previousURL', 'allowReuse', read('CCCLBDiscovery'));
 const ready = 'https://source.example/Page?v=%2f&z=1#Exact';
 const media = 'https://media.example/';
 function video(raw, options = {}) {
@@ -232,6 +232,30 @@ async function discoveryFixtures() {
     assert.equal(global.mediaDiscoveryJob, null);
     assert.equal(await run('confirm', 'scrub', 0), null);
 
+    const fresh = key => discovery('capture', '', key, -1, [], false, false, main.currentSrc, false);
+    showDocument(doc(ready, { videos: [main] }));
+    await run('links', 'shared');
+    assert.equal((await run('capture', 'cached')).reused, true);
+    const same = await fresh('fresh-same');
+    assert.equal(same.reused, undefined);
+    assert.equal(same.rows[0].previous, true);
+    assert.equal(await run('confirm', 'cached', 0), null);
+    assert.equal((await run('download', 'shared', 0)).url, main.currentSrc);
+    global.mediaLinkJob.ready = new Promise(() => {});
+    const stuck = run('capture', 'stuck');
+    const next = fresh('replacement');
+    assert.equal(await stuck, null);
+    assert.equal((await next).rows[0].previous, true);
+    showDocument(doc(ready, { videos: [main] }));
+    assert.equal(await run('locator', 'replacement', 0), null);
+    assert.equal((await run('capture', 'new-doc')).reused, undefined);
+    assert.equal(await run('download', 'shared', 0), null);
+    await run('clear', 'shared');
+    showDocument(doc(ready));
+    assert.equal(await discovery('compare', '', '', -1, [], false, false, main.currentSrc), 'empty');
+    assert.equal((await fresh('fresh-empty')).status, 'unsupported');
+    assert.equal(global.mediaDiscoveryJob, null);
+
     const late = [ads[0]];
     showDocument(doc(ready, { videos: late }));
     const waiting = run('capture', 'late');
@@ -361,6 +385,13 @@ async function fixture(options = {}) {
         },
         clearTimeout(id) { timers.delete(id); }
     };
+    if (options.offline) {
+        world.Image = class {
+            naturalWidth = 640;
+            naturalHeight = 360;
+            async decode() { this.tone = Number(this.src); }
+        };
+    }
     world.window.origin = origin;
     if (mms) world.window.ManagedMediaSource = class {};
     if (hls) {
@@ -391,7 +422,7 @@ async function fixture(options = {}) {
     vm.runInNewContext(read('CCCLBCapture'), world);
     api = world.window.ccclbCapture;
     const run = api.start(`https://media.example/fixture.${kind}?token=short-lived#t=0`,
-        kind === 'm3u8' ? 'HLS' : 'MP4', count, budget, bundledOnly);
+        kind === 'm3u8' ? 'HLS' : 'MP4', count, budget, bundledOnly, options.offline);
     const duplicate = api.start('https://media.example/other.mp4', 'MP4', count, budget);
     assert.equal(await duplicate, false);
     run.then(() => { resolved = true; });
@@ -425,6 +456,30 @@ async function fixture(options = {}) {
 }
 
 (async () => {
+    // NativeFrames hands compressed tiles to this exact offline entry point.
+    const tiles = Array.from({length: 16}, (_, i) => ({
+        status: 'valid', jpeg: String(35 + 12 * i), time: 180 + i * 223.2
+    }));
+    const seed = JSON.stringify({duration: 3600, box: [0, 0, 1, 1], tiles});
+    const offline = {local: true, nativeTiles: true, seed, retain: true, strict: true};
+    const composed = await fixture({count: 16, offline});
+    const result = composed.messages.at(-1);
+    assert.equal(result.phase, 'result');
+    assert.equal(result.report.frames.filter(f => f.status === 'valid').length, 16);
+    assert.equal(composed.messages.filter(m => m.phase === 'lab' && m.name === 'valid').length, 16);
+    assert(!composed.messages.some(m => m.phase === 'engine'));
+    const crop = await fixture({count: 16, offline: {...offline, seed: result.tiles, nativeTiles: false, inset: 0.06}});
+    assert.deepEqual(crop.messages.at(-1).report.frames, result.report.frames);
+    assert(!crop.messages.some(m => m.phase === 'engine'));
+    tiles[14].jpeg = tiles[0].jpeg;
+    tiles[15].status = 'missing';
+    const partialSeed = JSON.stringify({duration: 3600, box: [0, 0, 1, 1], tiles});
+    const partialGrid = await fixture({count: 16, offline: {...offline, seed: partialSeed}});
+    assert.equal(partialGrid.messages.at(-1).report.frames.filter(f => f.status === 'valid').length, 14);
+    const failedGrid = await fixture({count: 16, offline: {...offline, seed}, badJPEG: true});
+    assert.equal(failedGrid.messages.at(-1).phase, 'failure');
+    assert(!failedGrid.messages.some(m => m.phase === 'engine'));
+    console.log('Offline MP4 16/16, crop, duplicate/missing, compose failure PASS');
     await discoveryFixtures();
     for (const [kind, count] of [['mp4', 12], ['m3u8', 16]]) {
         const { messages, canvasDraws } = await fixture({ kind, count, portrait: count === 16, seekableAfter: 350 });

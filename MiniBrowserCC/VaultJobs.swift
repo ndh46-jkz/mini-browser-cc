@@ -918,6 +918,7 @@ struct VaultImportView: View {
     let canScan: () -> Bool
 
     var directType: String? = nil
+    var rebind: (() -> Void)? = nil
     private var directMovie: Bool { row.directKind != nil || (directType != nil && canScan()) }
     private var manualLink: Binding<String> {
         Binding(get: { manualRaw }, set: { value in
@@ -1050,9 +1051,9 @@ struct VaultImportView: View {
                     Text("Nguồn media")
                         .font(.headline)
                     Spacer()
-                    if let discovery, canScan() {
+                    if let discovery, canScan() || rebind != nil {
                         Button("Dò lại") {
-                            guard canScan() else { return }
+                            guard canScan() else { rebind?(); return }
                             detected = nil
                             discovery.scanMedia(
                                 directType: directType,

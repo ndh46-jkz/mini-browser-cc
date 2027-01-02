@@ -121,7 +121,7 @@ struct CCCLBWorkspaceView: View {
             controller.appear()
             if controller.phase == .idle { controller.start() }
             else if differentResource { replacing = true }
-            else if controller.pinned { controller.compareSource(manual: false) { _ in replacing = true } }
+            else if controller.pinned { controller.compareSource { replacing = true } }
         }
         .onChange(of: controller.saveState) { if $0 == .saved { done() } }
         .onDisappear { controller.disappeared() }
@@ -219,23 +219,21 @@ struct CCCLBWorkspaceView: View {
     }
 
     private func restart(same: Bool) {
-        if controller.preview != nil {
-            if differentResource { replacing = true; return }
-            controller.compareSource(manual: true) { changed in
-                if changed { replacing = true }
-                else if same { controller.retry(preset: preset) }
-            }
+        if differentResource || !controller.hasCurrentDocument {
+            if controller.gridCount > 0 { replacing = true }
+            else { switchSource() }
             return
         }
-        if controller.invalidSource { switchSource(); return }
         candidate = nil
+        displayURL = nil
         showCandidates = false
-        if same {
+        if controller.phase == .selecting || controller.phase == .acquiringSource {
+            // No worker yet. Cleanup synchronously revokes the previous ticket.
+            controller.cancel(.user)
+        }
+        if same && controller.canRetry {
             controller.retry(preset: preset)
         } else {
-            if controller.phase == .selecting {
-                controller.cancel(.user)
-            }
             controller.start(refresh: true)
         }
     }
@@ -319,7 +317,7 @@ private enum CCCLBFormat {
 
     static func attemptSucceeded(_ attempt: LabRun.Attempt) -> Bool {
         let outcome = attempt.outcome ?? ""
-        return outcome == "preview" || outcome == "partial"
+        return outcome == "preview" || outcome == "partial" || outcome == "sampled"
     }
 
     static func attemptFailed(_ attempt: LabRun.Attempt) -> Bool {
@@ -332,6 +330,7 @@ private enum CCCLBFormat {
     static func attemptOutcomeCaption(_ attempt: LabRun.Attempt) -> String? {
         guard let outcome = attempt.outcome, !outcome.isEmpty else { return nil }
         if outcome == "preview" { return nil }
+        if outcome == "sampled" { return "Đã lấy khung · Dựng lưới bị dừng" }
         if outcome == "partial" { return "Kết quả một phần" }
         if outcome == "chuyển" { return "Đã chuyển phương án" }
         if outcome.hasPrefix("fallback ") { return String(outcome.dropFirst("fallback ".count)) }
@@ -406,7 +405,7 @@ private struct CCCLBSourceCard: View {
                 Spacer()
                 Button("Dò lại", action: onRescan)
                     .font(.subheadline.weight(.medium))
-                    .disabled(controller.phase == .acquiringSource || controller.confirming || controller.saveState == .saving)
+                    .disabled(controller.confirming || controller.saveState == .saving)
             }
 
             if controller.phase == .acquiringSource {
@@ -749,7 +748,11 @@ private struct CCCLBCaptureSection: View {
 
     private var frameTotal: Int { max(1, controller.run?.frames ?? preset.rawValue) }
 
+    private var isRange: Bool { controller.run?.actual?.last?.engine == .avFoundation }
+
     private var statusTitle: String {
+        if controller.run?.offlineAtMs != nil { return "Đang dựng lưới…" }
+        if isRange { return "Khung đã lấy" }
         switch controller.phase {
         case .finalizing: return "Đang ghép ảnh…"
         case .capturing: return "Đang lấy khung"
@@ -759,6 +762,9 @@ private struct CCCLBCaptureSection: View {
 
     private var modeLabel: String {
         if controller.run?.action == "crop" { return "Ghép lại" }
+        if let run = controller.run, let attempt = run.attempts.last, run.actual?.last?.attempt == attempt.id {
+            return CCCLBFormat.attemptTitle(attempt, in: run)
+        }
         return controller.run?.mode?.rawValue ?? controller.mode.rawValue
     }
 
@@ -770,7 +776,11 @@ private struct CCCLBCaptureSection: View {
                 .background(Color.black)
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay {
-                    if !controller.firstImage && (controller.progress == 0 || controller.stage != "Đang chờ khung đầu…") {
+                    if let image = controller.nativePreview {
+                        Image(uiImage: image).resizable().scaledToFit()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color.black)
+                    } else if !controller.firstImage && (controller.progress == 0 || controller.stage != "Đang chờ khung đầu…") {
                         ZStack {
                             Color.black
                             VStack(spacing: 10) {
@@ -798,7 +808,11 @@ private struct CCCLBCaptureSection: View {
                         .foregroundStyle(.primary)
                 }
 
-                if controller.phase == .capturing {
+                if isRange, let requests = controller.run?.rangeRequests, let bytes = controller.run?.loadedBytes {
+                    Text("Range · \(requests) yêu cầu · \(CCCLBFormat.bytes(bytes)) dữ liệu nhận")
+                        .font(.caption.monospacedDigit())
+                }
+                if controller.phase == .capturing || isRange {
                     ProgressView(value: Double(min(controller.progress, frameTotal)), total: Double(frameTotal))
                 } else {
                     ProgressView()
@@ -1106,6 +1120,9 @@ private struct CCCLBActualConfigSection: View {
 
     private var timingBlock: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let requests = measured.rangeRequests, let bytes = measured.loadedBytes {
+                metricRow("Range · \(requests) yêu cầu", value: CCCLBFormat.bytes(bytes))
+            }
             if let report = captureReport {
                 metricRow("Nạp nguồn (lượt đạt)", value: CCCLBFormat.duration(ms: report.loadMs))
                 metricRow("Lấy khung (lượt đạt)", value: CCCLBFormat.duration(ms: report.captureMs))

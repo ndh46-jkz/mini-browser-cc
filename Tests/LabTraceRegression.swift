@@ -26,6 +26,29 @@ struct LabTraceRegression {
             result: "incompatible", msPerFrame: 0, loadedBytes: nil, segments: nil))
         precondition(!history.order(routes, group: "fixture", now: date).contains(.loopRecent))
         precondition(history.order(routes, group: "fixture", now: date.addingTimeInterval(90000)) == routes)
+        var mp4 = LabRun(id: UUID(), parent: nil, testCase: 1, active: false, detailed: true)
+        mp4.add("boot range context=session loader=206")
+        mp4.add("engine AVFoundation range")
+        mp4.add("avMetadata")
+        mp4.nativeSamples = 16
+        mp4.add("avTiles")
+        mp4.add("boot offline inset=-1")
+        for i in 1...16 { mp4.add("valid \(i)") }
+        precondition(mp4.valid == 16)
+        mp4.add("compose")
+        mp4.cleanup = true
+        mp4.outcome = "preview"
+        precondition(mp4.attempt == 1 && mp4.attempts.first?.engine == "AVFoundation")
+        precondition(mp4.offlineAtMs != nil && mp4.attempts.first?.outcome == "preview")
+        mp4.outcome = "partial"
+        precondition(mp4.attempts.first?.outcome == "partial")
+        mp4.outcome = "workerInit"
+        mp4.composeFailure = mp4.outcome
+        precondition(mp4.attempts.first?.outcome == "sampled")
+        var crop = LabRun(id: UUID(), parent: mp4.id, testCase: 1, active: false, detailed: false)
+        crop.action = "crop"
+        crop.add("boot offline inset=0.06")
+        precondition(crop.attempts.isEmpty && crop.actual == nil && crop.offlineAtMs != nil)
         var run = LabRun(id: UUID(), parent: nil, testCase: 1, active: true, detailed: true)
         run.mode = .auto
         run.add("selection")

@@ -23,6 +23,77 @@ final class MediaRuntimeTests: XCTestCase {
 
     private let fixture = "http://127.0.0.1:8765"
 
+    // Mount the real VaultView below a hub destination and drive the same
+    // selection bindings as the grid. The UI tests still need physical taps.
+    @MainActor
+    private func exerciseVault(_ store: BrowserStore, row: BrowserStore.Shelf,
+                               eraseURL: BrowserStore.Shelf? = nil) async throws {
+        let window = try Harness.makeWindow()
+        defer { window.isHidden = true }
+        let route = VaultRoute()
+        let host = UIHostingController(rootView: VaultFixture(store: store, route: route))
+        window.rootViewController = host
+        func shows(_ title: String, in view: UIView) -> Bool {
+            if let bar = view as? UINavigationBar, bar.topItem?.title == title { return true }
+            return view.subviews.contains { shows(title, in: $0) }
+        }
+        try await waitFor("Kho mounted") { shows("Kho", in: window) }
+        if let eraseURL {
+            XCTAssertTrue(eraseURL.ids.isEmpty)
+            route.detailID = eraseURL.id
+            try await waitFor("URL-only detail") { shows("Chi tiết", in: window) }
+            let deletion: Result<Void, VaultError> = await withCheckedContinuation { continuation in
+                store.changeShelf(eraseURL, .erase) { continuation.resume(returning: $0) }
+            }
+            try deletion.get()
+            VaultJobs.shared.revision += 1
+            try await waitFor("return to Kho after commit") {
+                route.detailID == nil && shows("Kho", in: window)
+            }
+            XCTAssertEqual(store.shelves().first(where: { $0.id == row.id }), row)
+            XCTAssertNil(store.shelves().first(where: { $0.id == eraseURL.id }))
+        }
+        route.detailID = row.id
+        try await waitFor("resource detail") { shows("Chi tiết", in: window) }
+        var selections = [(VaultRoute.Viewer, String)]()
+        if let photo = row.media.first(where: { !$0.video }) { selections.append((.media(photo), "Ảnh")) }
+        if let video = row.media.first(where: { $0.video }) { selections.append((.media(video), "Video")) }
+        if let grid = row.grids.first { selections.append((.grid(grid), "Lưới CCCLB")) }
+        XCTAssertFalse(selections.isEmpty)
+        for (selection, title) in selections {
+            route.viewer = selection
+            try await waitFor("Viewer " + title) {
+                guard let sheet = host.presentedViewController, !sheet.isBeingPresented else { return false }
+                return shows(title, in: sheet.view)
+            }
+            VaultJobs.shared.revision += 1
+            try await Task.sleep(nanoseconds: 300_000_000)
+            XCTAssertEqual(route.detailID, row.id)
+            XCTAssertEqual(route.viewer?.id, selection.id)
+            XCTAssertNotNil(host.presentedViewController)
+            route.viewer = nil
+            try await waitFor("back to resource") { host.presentedViewController == nil }
+        }
+        route.close()
+        try await waitFor("back to Kho") { shows("Kho", in: window) }
+    }
+
+    private struct VaultFixture: View {
+        let store: BrowserStore
+        let route: VaultRoute
+        @State private var open = false
+        var body: some View {
+            NavigationStack {
+                Text("Media")
+                    .navigationDestination(isPresented: $open) {
+                        VaultView(store: store, page: { nil }, vaultDiscovery: WebController(),
+                                  openSource: { _ in }, route: route)
+                    }
+                    .onAppear { open = true }
+            }
+        }
+    }
+
     @MainActor
     func testVaultLocalMediaRoundTrip() async throws {
         let fm = FileManager.default
@@ -113,6 +184,23 @@ final class MediaRuntimeTests: XCTestCase {
             _ = try await engine.download("https://example.invalid/list.m3u8", video: true, original: false, patterns: [])
             XCTFail("HLS must never be treated as a movie file")
         } catch MediaIssue.source {}
+
+        let saved = try XCTUnwrap(store.shelves().first)
+        let addition: Result<Void, VaultError> = await withCheckedContinuation { continuation in
+            store.changeShelf(saved, .add([(item, movie)], replacing: nil)) { continuation.resume(returning: $0) }
+        }
+        try addition.get()
+        let mediaRow = try XCTUnwrap(store.shelves().first)
+        XCTAssertTrue(mediaRow.ids.contains(item.id))
+        let plain = store.openNewTab(urlString: "https://fixture.example/url-only")
+        store.flushSaveState()
+        let intent = try XCTUnwrap(store.resourceSaveIntent(for: plain.id))
+        let ref: ResourceReference = try await withCheckedThrowingContinuation { continuation in
+            store.saveResource(intent) { continuation.resume(with: $0) }
+        }
+        let urlOnly = try XCTUnwrap(store.shelves().first(where: { $0.id == ref.id }))
+        try await exerciseVault(store, row: mediaRow, eraseURL: urlOnly)
+        XCTAssertNotNil(store.tab(withID: plain.id))
     }
 
     @MainActor
@@ -321,6 +409,12 @@ final class MediaRuntimeTests: XCTestCase {
         XCTAssertEqual(controller.preview?.jobID, previousID)
         XCTAssertEqual(controller.archive.runs.first?.outcome, "user")
         XCTAssertTrue(controller.run?.cleanup == true)
+        controller.start(refresh: true)
+        try await waitForPhase(.selecting, from: controller, stage: "manual scan from matching preview")
+        XCTAssertNotEqual(controller.run?.id, previousID)
+        controller.cancel()
+        try await waitForPhase(.previewReady, from: controller, stage: "restore after cancelling scan")
+        XCTAssertEqual(controller.preview?.jobID, previousID)
         let data = harness.store.dataSummary()
         XCTAssertEqual(data.resources + data.assets + data.reservations, 0)
         XCTAssertTrue(harness.store.acquireCCCLBDataLease())
@@ -360,6 +454,8 @@ final class MediaRuntimeTests: XCTestCase {
         XCTAssertEqual(original.report.frames.map(\.time), cropped.report.frames.map(\.time))
         XCTAssertEqual(original.report.frames.map(\.status), cropped.report.frames.map(\.status))
         XCTAssertFalse(controller.run?.effective.contains { $0.contains("engine ") } ?? true)
+        XCTAssertEqual(controller.run?.attempt, 0)
+        XCTAssertNotNil(controller.run?.offlineAtMs)
         XCTAssertEqual(controller.gridCount, 2)
         controller.selectGrid(0)
         XCTAssertEqual(controller.preview?.jobID, original.jobID)
@@ -382,6 +478,7 @@ final class MediaRuntimeTests: XCTestCase {
         XCTAssertFalse(controller.hasTiles)
         XCTAssertNil(controller.preview)
         XCTAssertEqual(harness.store.vaultRows().count, 1)
+        try await exerciseVault(harness.store, row: XCTUnwrap(harness.store.shelves().first))
     }
 
     @MainActor
@@ -439,6 +536,7 @@ final class MediaRuntimeTests: XCTestCase {
     }
 
     // Exercise the production sampler and bundled TS bridge on local fixtures.
+    @MainActor
     func testAVFoundationLocalMP4Feasibility() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForResource = 8
@@ -452,10 +550,16 @@ final class MediaRuntimeTests: XCTestCase {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
         try bytes.write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
-        let payload = try await NativeFrames.sample(file, count: 16)
+        var updates = [NativeFrames.Update]()
+        let payload = try await NativeFrames.sample(file, count: 16) { updates.append($0) }
+        XCTAssertEqual(updates.map(\.processed), Array(1...16))
+        XCTAssertEqual(updates.map(\.valid), updates.map(\.valid).sorted())
+        XCTAssertEqual(updates.compactMap(\.firstJPEG).count, 1)
+        XCTAssertNotNil(UIImage(data: try XCTUnwrap(updates.first?.firstJPEG)))
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any])
         let tiles = try XCTUnwrap(object["tiles"] as? [[String: Any]])
         XCTAssertEqual(tiles.count, 16)
+        XCTAssertEqual(updates.last?.valid, tiles.filter { $0["status"] as? String == "valid" }.count)
         XCTAssertEqual(tiles.first?["status"] as? String, "valid")
         let target = try XCTUnwrap(object["duration"] as? Double) * 0.05
         XCTAssertEqual(try XCTUnwrap(tiles.first?["time"] as? Double), target, accuracy: 0.25)

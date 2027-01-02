@@ -6,7 +6,13 @@ import UIKit
 final class CCCLBController: ObservableObject {
     @Published private(set) var phase: CCCLBLifecycle.Phase = .idle
     @Published private(set) var candidates: CCCLBSourceList?
-    @Published private(set) var progress = 0
+    @Published private var processed = 0
+    @Published private(set) var nativePreview: UIImage?
+    // Offline JS replays the sample slots. Its index is not network progress.
+    var progress: Int {
+        guard let run, let sampled = run.nativeSamples else { return processed }
+        return run.cleanup || phase == .finalizing ? run.valid : sampled
+    }
     @Published private(set) var preview: CCCLBPreview?
     @Published var mode: LabMode = .auto
     @Published var detailed = true
@@ -56,7 +62,10 @@ final class CCCLBController: ObservableObject {
         let sampling: FrameSampling
         let original: LabRun?
         let report: CCCLBReport?
+        let embedded: Bool
+        let nested: Bool
     }
+    private var restoreIndex: Int?
     private var grids = [Grid]()
     private func trimTiles(underPressure: Bool = false) {
         // Keep every saveable JPEG. Older auxiliary tiles can account for
@@ -84,7 +93,12 @@ final class CCCLBController: ObservableObject {
         draft = item
         run = item.run
         preview = item.preview
+        comparison = UUID()
         previousJob = item.run.id
+        source.previousURL = item.input.mediaURL
+        previousDocument = item.input.playbackDocument
+        previousFrame = grid.embedded
+        previousNested = grid.nested
         jobTiming = item.timing
         layout = item.layout
         cropInset = item.inset
@@ -103,7 +117,11 @@ final class CCCLBController: ObservableObject {
     private var comparison = UUID()
     private var afterCleanup: (() -> Void)?
 
-    func compareSource(manual: Bool, completion: @escaping (Bool) -> Void) {
+    var hasCurrentDocument: Bool { source.hasCurrentDocument }
+    var refreshOnOpen = false
+
+    // Advisory only. Explicit scans always acquire a new discovery ticket.
+    func compareSource(onChange: @escaping () -> Void) {
         guard saveState != .saving else { return }
         let key = UUID()
         comparison = key
@@ -113,17 +131,17 @@ final class CCCLBController: ObservableObject {
                   self.saveState != .saving, self.saveState != .saved else { return }
             self.invalidSource = result != "same"
             if result == "empty" { self.notice = "Chưa thấy video hiện tại. Có thể giữ ảnh hoặc dò lại." }
-            if manual && result == "same" { self.notice = "Video hiện tại vẫn khớp với lưới đã lấy." }
-            if result == "changed" || (manual && result == "same") { completion(result != "same") }
+            if result == "changed" { onChange() }
         }
     }
 
     func relinquish(_ then: @escaping () -> Void) {
         guard saveState != .saving else { return }
         comparison = UUID()
-        source.releaseAuthority()
         let release = { [weak self] in
             guard let self else { return }
+            // discardDiscovery needs the inspected view until the ticket is revoked.
+            self.source.releaseAuthority()
             self.grids.removeAll()
             self.preview = nil
             self.vaultIntent = nil
@@ -150,7 +168,7 @@ final class CCCLBController: ObservableObject {
     }
 
     private func train(_ preview: CCCLBPreview?, reason: CCCLBStop?) {
-        guard let worker, let record = run, let group = routeGroup, record.action == "capture",
+        guard let worker, let record = run, record.composeFailure == nil, let group = routeGroup, record.action == "capture",
               let family = record.sourceIDs?["family"], record.mode == .auto,
               reason == nil || reason == .unsupportedPlayer || reason == .canvasAccess else { return }
         var history = CaptureLearning.read()
@@ -250,7 +268,8 @@ final class CCCLBController: ObservableObject {
     private var previousJob: UUID?
 
     private func note(_ event: String) {
-        if event.hasPrefix("boot ") { firstImage = false; lastFailure = nil; stage = "Đang nạp video…" }
+        if event.hasPrefix("boot offline") { stage = "Đang dựng lưới…" }
+        else if event.hasPrefix("boot ") { firstImage = false; lastFailure = nil; stage = "Đang nạp video…" }
         if event.hasPrefix("fallback ") || event.hasPrefix("avFallback ") { firstImage = false; stage = "Đang đổi phương án…" }
         if event.hasPrefix("valid ") { firstImage = true }
         if event.hasPrefix("valid "), run?.firstValidMs == nil {
@@ -366,7 +385,9 @@ final class CCCLBController: ObservableObject {
         if visible { interaction(.labExit) }
         visible = false
         comparison = UUID()
-        if !pinned {
+        if pinned, !confirming, retryPreset == nil, phase == .acquiringSource || phase == .selecting {
+            cancel(.user)
+        } else if !pinned {
             cancel(.dismissed)
             if phase != .previewReady { source.releaseAuthority() }
         } else if let parking { worker?.mount(in: parking) }
@@ -422,9 +443,11 @@ final class CCCLBController: ObservableObject {
             return
         }
         Self.owner = self
+        restoreIndex = currentGrid
         comparison = UUID()
         invalidSource = false
-        source.forceRefresh = refresh
+        source.forceRefresh = refresh || refreshOnOpen
+        refreshOnOpen = false
         notice = nil
         if (repair || local), let old = draft, let run {
             backup = Draft(input: old.input, tiles: old.tiles, preview: old.preview, intent: old.intent,
@@ -453,7 +476,8 @@ final class CCCLBController: ObservableObject {
         saveState = .ready
         vaultIntent = nil
         preview = nil
-        progress = 0
+        processed = 0
+        nativePreview = nil
         phase = lifecycle.phase
         totalTiming = Diagnostics.shared.begin(operation: true)
         jobTiming = totalTiming
@@ -638,9 +662,17 @@ final class CCCLBController: ObservableObject {
         worker?.sampling = sampling
         worker?.startAt = hintedDuration * sampling.fraction(0, input.preset.rawValue)
         worker?.operation = totalTiming
-        worker?.nativeProgress = { [weak self] label in
-            guard let self, self.lifecycle.ticket == ticket, self.stage != label else { return }
-            self.stage = label
+        worker?.nativeProgress = { [weak self] update in
+            guard let self, self.lifecycle.accepts(ticket, phase: .loading, worker: id) else { return }
+            if let jpeg = update.firstJPEG {
+                self.nativePreview = UIImage(data: jpeg)
+                self.firstImage = self.nativePreview != nil
+            }
+            self.stage = "AVFoundation · Đã xử lý \(update.processed)/\(input.preset.rawValue) khung"
+            self.run?.nativeSamples = update.valid
+            self.run?.rangeRequests = update.metrics?.0
+            self.run?.loadedBytes = update.metrics?.1
+            self.note("avProgress processed=\(update.processed) valid=\(update.valid)")
         }
         worker?.sessionAccess = access
         worker?.seed = backup?.tiles ?? ""
@@ -696,8 +728,8 @@ final class CCCLBController: ObservableObject {
             phase = lifecycle.phase
         case .progress(let finished):
             guard lifecycle.accepts(ticket, phase: .capturing, worker: worker.id),
-                  let input, finished == progress + 1, finished <= input.preset.rawValue else { return }
-            progress = finished
+                  let input, finished == processed + 1, finished <= input.preset.rawValue else { return }
+            processed = finished
             if finished.isMultiple(of: 4) { checkpoint() }
         case .finalize:
             note("compose")
@@ -814,7 +846,14 @@ final class CCCLBController: ObservableObject {
 
     private func finish(_ ticket: CCCLBLifecycle.Ticket, reason: CCCLBStop?, preview: CCCLBPreview? = nil) {
         guard lifecycle.finish(ticket, reason: reason) else { return }
-        if let reason { run?.interruptionReason = String(describing: reason) }
+        if let reason {
+            run?.interruptionReason = String(describing: reason)
+            if run?.offlineAtMs != nil {
+                run?.composeFailure = String(describing: reason)
+                note("composeStopped \(reason)")
+                lastFailure = "Dựng lưới dừng. " + reason.message
+            }
+        }
         if reason == .staleSource || reason == .unsupported || reason == .expiredURL ||
             reason == .sourcePending || reason == .sourceHTTPFailure || reason == .accessDenied { invalidSource = true }
         phase = lifecycle.phase
@@ -869,6 +908,7 @@ final class CCCLBController: ObservableObject {
             self.persist()
             self.totalTiming = nil
             self.worker = nil
+            self.nativePreview = nil
             if self.lifecycle.phase != .previewReady { self.vaultIntent = nil }
             self.store.releaseCCCLBDataLease()
             Self.owner = nil
@@ -886,7 +926,8 @@ final class CCCLBController: ObservableObject {
                     self.draft = Draft(input: input, tiles: self.pendingTiles, preview: preview, intent: self.vaultIntent,
                                        save: .ready, run: run, timing: self.jobTiming, layout: self.layout, inset: inset)
                     if let draft = self.draft {
-                        self.grids.append(Grid(draft: draft, sampling: self.sampling, original: self.captureRun, report: self.captureReport))
+                        self.grids.append(Grid(draft: draft, sampling: self.sampling, original: self.captureRun, report: self.captureReport,
+                                               embedded: self.previousFrame, nested: self.previousNested))
                     }
                     self.trimTiles()
                     self.hasTiles = !self.pendingTiles.isEmpty
@@ -907,8 +948,8 @@ final class CCCLBController: ObservableObject {
                 }
             }
             if self.preview == nil, !self.grids.isEmpty, reason != .dismissed {
-                self.selectGrid(self.grids.count - 1)
-                self.notice = reason?.message
+                self.selectGrid(self.restoreIndex ?? (self.grids.count - 1))
+                self.notice = self.lastFailure ?? reason?.message
             }
             if reason == .background || (self.graceExpired && reason != nil && reason != .user) {
                 self.onInterruption?()

@@ -149,7 +149,7 @@ final class WebController: ObservableObject {
     }
 
     private var mediaPatterns = [String]()
-    private var mediaEpoch: (UUID, UUID, ExactResourceURL)?
+    private var mediaEpoch: (UUID, UUID, ExactResourceURL, String?)?
     private var mediaStarted: TimeInterval = 0
     private var mediaResults = GetVideoResults()
     private var mediaRequestFrame: WKFrameInfo?
@@ -329,7 +329,7 @@ final class WebController: ObservableObject {
         }
         let now = ProcessInfo.processInfo.systemUptime
         if detailed, !refresh, let stamp = mediaEpoch, stamp.0 == selection.value, stamp.1 == navigation.value,
-           stamp.2 == url, mediaRequestView === webView, mediaPatterns == blockedPatterns,
+           stamp.2 == url, stamp.3 == directType, mediaRequestView === webView, mediaPatterns == blockedPatterns,
            now - mediaStarted < 30, [.searching, .found, .partial].contains(mediaStatus) { return }
         let epoch = selection.value
         let page = navigation.value
@@ -355,7 +355,7 @@ final class WebController: ObservableObject {
 
         endMediaDiscovery()
         let request = UUID()
-        mediaEpoch = (epoch, page, url)
+        mediaEpoch = (epoch, page, url, directType)
         mediaStarted = now
         mediaPatterns = blockedPatterns
         mediaRequestID = request

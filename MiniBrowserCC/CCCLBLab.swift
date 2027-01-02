@@ -48,6 +48,9 @@ struct LabRun: Codable, Identifiable {
         let version: String?
     }
     var actual: [Actual]?
+    var nativeSamples: Int?
+    var offlineAtMs: Int?
+    var composeFailure: String?
     var nativeLoadMs: Int?
     var nativeSampleMs: Int?
     var firstJPEGMs: Int?
@@ -138,10 +141,15 @@ struct LabRun: Codable, Identifiable {
             attempt += 1
             effective.append("A\(attempt) AVFoundation")
         }
+        let offline = event.hasPrefix("boot offline")
         if event.hasPrefix("boot ") {
             if workerAtMs == nil { workerAtMs = ms }
-            attempt += 1
-            engineStarted = false
+            if offline {
+                offlineAtMs = ms
+            } else {
+                attempt += 1
+                engineStarted = false
+            }
         }
         if event.hasPrefix("engine ") {
             if engineStarted { attempt += 1 }
@@ -152,7 +160,7 @@ struct LabRun: Codable, Identifiable {
             if actual == nil { actual = [] }
             actual?.append(Actual(attempt: attempt, engine: kind, version: version))
         }
-        if effective.count < 20 && (event.hasPrefix("boot ") || event.hasPrefix("engine ")) {
+        if !offline && effective.count < 20 && (event.hasPrefix("boot ") || event.hasPrefix("engine ")) {
             effective.append("A\(attempt) " + event)
         }
         if !cleanup && outcome == "running" { last = event }
@@ -178,11 +186,11 @@ struct LabRun: Codable, Identifiable {
             let engine = samples.first(where: { $0.event.hasPrefix("engine ") })?.event.dropFirst(7)
             let native = samples.first?.event.hasPrefix("avFallback ") == true
             let label = native ? "AVFoundation" : String((engine ?? "—").prefix { $0 != " " })
-            let end = groups[n + 1]?.first?.ms ?? (cleanup && n == attempt ? elapsedMs : nil)
+            let end = groups[n + 1]?.first?.ms ?? offlineAtMs ?? (cleanup && n == attempt ? elapsedMs : nil)
             let duration = samples.first.flatMap { start in end.map { max(0, $0 - start.ms) } }
             let failure = samples.last(where: { $0.event.hasPrefix("fallback ") || $0.event.hasPrefix("avFailed ") })?.event
-            return Attempt(id: n, engine: label, milliseconds: duration,
-                           outcome: failure ?? (n < attempt ? "chuyển" : outcome))
+            let result = n < attempt ? "chuyển" : composeFailure == nil ? outcome : "sampled"
+            return Attempt(id: n, engine: label, milliseconds: duration, outcome: failure ?? result)
         }
     }
 

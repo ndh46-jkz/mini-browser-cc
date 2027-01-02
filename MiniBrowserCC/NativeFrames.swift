@@ -2,9 +2,16 @@ import AVFoundation
 import UIKit
 
 enum NativeFrames {
+    struct Update {
+        let processed: Int
+        let valid: Int
+        let firstJPEG: Data?
+        let metrics: (Int, Int)?
+    }
+
     static func extract(url: URL, access: MediaAccess, count: Int, sampling: FrameSampling,
                         seed: String, coalesce: Bool, measured: @escaping (Int, Int) -> Void, report: @escaping (String) -> Void,
-                        progress: @escaping (String) -> Void) async throws -> String {
+                        progress: @escaping @MainActor (Update) -> Void) async throws -> String {
         let loader = FrameRanges(url: url, access: access, coalesce: coalesce, report: report)
         let asset = AVURLAsset(url: URL(string: "ccframe://asset/video.mp4")!,
                                options: [AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue])
@@ -25,14 +32,14 @@ enum NativeFrames {
         }, onCancel: { loader.stop() })
     }
 
-    static func sample(_ file: URL, count: Int, progress: (String) -> Void = { _ in }) async throws -> String {
+    static func sample(_ file: URL, count: Int, progress: @MainActor (Update) -> Void = { _ in }) async throws -> String {
         try await sample(VaultEngine.localAsset(file), count: count, sampling: .standard,
                          seed: "", loader: nil, report: { _ in }, progress: progress)
     }
 
     private static func sample(_ asset: AVAsset, count: Int, sampling: FrameSampling, seed: String,
                                loader: FrameRanges?, report: (String) -> Void,
-                               progress: (String) -> Void) async throws -> String {
+                               progress: @MainActor (Update) -> Void) async throws -> String {
         guard try await asset.load(.hasProtectedContent) == false else { throw CCCLBStop.protectedMedia }
         let duration = try await asset.load(.duration).seconds
         guard duration.isFinite, duration > 0 else { throw CCCLBStop.mediaDecode }
@@ -47,6 +54,7 @@ enum NativeFrames {
         var valid = 0
         for i in 0..<count {
             try Task.checkCancellation()
+            var firstJPEG: Data?
             let target = sampling.fraction(i, count) * duration
             // Repair verifies one anchor and reuses all other valid tiles in JS.
             if let prior, prior.count == count, i != anchor, prior[i]["status"] as? String == "valid" {
@@ -69,7 +77,10 @@ enum NativeFrames {
                     if let data = image.jpegData(compressionQuality: quality), data.count <= 165000 {
                         tile = ["status": "valid", "time": max(0, min(duration, frame.actualTime.seconds)),
                                 "jpeg": "data:image/jpeg;base64," + data.base64EncodedString()]
-                        if valid == 0 { report("avFirstJPEG") }
+                        if valid == 0 {
+                            firstJPEG = data
+                            report("avFirstJPEG")
+                        }
                         valid += 1
                         break
                     }
@@ -77,7 +88,8 @@ enum NativeFrames {
                 break
             }
             tiles.append(tile)
-            progress("AVFoundation · Đã xử lý \(i + 1)/\(count) khung")
+            let update = Update(processed: i + 1, valid: valid, firstJPEG: firstJPEG, metrics: loader?.metrics())
+            await progress(update)
         }
         try Task.checkCancellation()
         if let failure = loader?.error {

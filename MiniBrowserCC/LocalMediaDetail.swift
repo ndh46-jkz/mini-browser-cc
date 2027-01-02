@@ -97,7 +97,9 @@ struct MediaThumb: View {
     var cornerRadius: CGFloat = 8
     var showPlayOverlay: Bool = true
     var maxPixelSize: Int = 192
-    @State private var image: UIImage?
+    @State private var thumbnail: (key: String, image: UIImage)?
+    private var thumbnailKey: String { "\(item.id.uuidString)_\(maxPixelSize)" }
+    private var image: UIImage? { thumbnail?.key == thumbnailKey ? thumbnail?.image : nil }
 
     var body: some View {
         ZStack {
@@ -130,11 +132,12 @@ struct MediaThumb: View {
         }
         .frame(width: size.width, height: size.height)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
-        .task(id: "\(item.id.uuidString)_\(maxPixelSize)") {
-            image = nil
+        .task(id: thumbnailKey) {
+            guard image == nil else { return }
+            let key = thumbnailKey
             guard let storage = try? store.previewStorage(item) else { return }
             let result = try? await VaultThumbnails.shared.image(item, storage: storage, maxPixelSize: maxPixelSize)
-            if !Task.isCancelled { image = result }
+            if !Task.isCancelled, let result { thumbnail = (key, result) }
         }
     }
 }

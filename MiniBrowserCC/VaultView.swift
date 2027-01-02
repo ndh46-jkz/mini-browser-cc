@@ -18,7 +18,42 @@ final class VaultBackgroundActivity {
     }
 }
 
+// The route belongs to the vault, independent of lazy cell and query lifetimes.
+final class VaultRoute: ObservableObject {
+    enum Viewer: Identifiable {
+        case media(VaultMedia)
+        case grid(VaultAsset)
+
+        var id: UUID {
+            switch self {
+            case .media(let item): return item.id
+            case .grid(let grid): return grid.id
+            }
+        }
+    }
+
+    @Published var detailID: ResourceID?
+    @Published var viewer: Viewer?
+
+    func close() {
+        viewer = nil
+        detailID = nil
+    }
+}
+
 struct VaultView: View {
+    @StateObject private var route: VaultRoute
+
+    init(store: BrowserStore, page: @escaping () -> PersonalToolsWorkspace.Source?,
+         vaultDiscovery: WebController, openSource: @escaping (ExactResourceURL) -> Void,
+         route: VaultRoute = VaultRoute()) {
+        self.store = store
+        self.page = page
+        self.vaultDiscovery = vaultDiscovery
+        self.openSource = openSource
+        _route = StateObject(wrappedValue: route)
+    }
+
     let store: BrowserStore
     let page: () -> PersonalToolsWorkspace.Source?
     let vaultDiscovery: WebController
@@ -59,7 +94,7 @@ struct VaultView: View {
 
     @State private var importing: DraftImport?
     @State private var quickEditing: QuickEditTarget?
-    @State private var reviewing: BrowserStore.Shelf?
+    @State private var pendingReview: ResourceID?
     @State private var deleting: BrowserStore.Shelf?
     @State private var showFilterSheet = false
     @State private var showTagManager = false
@@ -183,17 +218,23 @@ struct VaultView: View {
         }
         .navigationTitle("Kho")
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: ResourceID.self) { id in
-            if let row = rows.first(where: { $0.id == id }) ?? store.shelves().first(where: { $0.id == id }) {
+        // The hub already pushes a view destination. A value push here can
+        // unwind that destination and take its registration with it.
+        .navigationDestination(isPresented: Binding(
+            get: { route.detailID != nil },
+            set: { if !$0 { route.close() } }
+        )) {
+            if let id = route.detailID, let row = rows.first(where: { $0.id == id }) {
                 ShelfDetail(
                     store: store,
                     row: row,
                     discovery: source?.pageURL == row.url ? vaultDiscovery : nil,
                     canScan: { source?.pageURL == row.url && source?.matches(page()) == true },
                     openSource: openSource,
-                    changed: reload
+                    changed: reload,
+                    viewer: $route.viewer
                 )
-                .onAppear { recordAnchor(for: id) }
+                .id(id)
             } else {
                 Text("Mục này không còn trong Kho.")
                     .font(.subheadline)
@@ -213,19 +254,25 @@ struct VaultView: View {
         .onChange(of: jobs.revision) { _ in reload() }
         .onDisappear { queryTask?.cancel() }
         .onAppear { if loading { refresh() } else { reload() } }
-        .fullScreenCover(item: $deleting) { row in
+        .fullScreenCover(item: $deleting, onDismiss: {
+            if let id = pendingReview {
+                pendingReview = nil
+                openDetail(id)
+            }
+        }) { row in
             ResourceEraseConfirmSheet(
                 row: row,
                 isLocked: jobs.activeOwner == row.id,
                 alreadyInDetail: false,
                 onReview: {
                     deleting = nil
-                    reviewing = row
+                    pendingReview = row.id
                 },
                 onConfirm: {
                     deleting = nil
                     store.changeShelf(row, .erase) { result in
                         if case .failure(let failure) = result { error = failure }
+                        else { jobs.revision += 1 }
                         reload()
                     }
                 }
@@ -275,14 +322,6 @@ struct VaultView: View {
         }
         .sheet(isPresented: $showStatsSheet) {
             VaultStatsSheet(stats: stats, isFiltering: isFiltering)
-        }
-        .sheet(item: $reviewing) { row in
-            NavigationStack {
-                ShelfDetail(store: store, row: row, discovery: vaultDiscovery,
-                            canScan: { source?.pageURL == row.url && source?.matches(page()) == true },
-                            openSource: openSource, changed: reload)
-                    .toolbar { Button("Xong") { reviewing = nil } }
-            }
         }
         .sheet(item: $importing) { item in
             let draft = item.row
@@ -403,8 +442,8 @@ struct VaultView: View {
                         }
                         .buttonStyle(.plain)
                     } else {
-                        NavigationLink(value: row.id) {
-                            cell
+                        Button { openDetail(row.id) } label: {
+                            cell.contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -664,8 +703,15 @@ struct VaultView: View {
         }
         store.saveResource(intent) { result in
             if case .failure = result { error = .catalog }
+            else { jobs.revision += 1 }
             reload()
         }
+    }
+
+    private func openDetail(_ id: ResourceID) {
+        guard route.detailID == nil, store.shelves().contains(where: { $0.id == id }) else { return }
+        recordAnchor(for: id)
+        route.detailID = id
     }
 
     private func toggleSelection(_ id: ResourceID) {
@@ -697,6 +743,7 @@ struct VaultView: View {
             else {
                 chosen.removeAll()
                 isSelecting = false
+                jobs.revision += 1
             }
             reload()
         }
@@ -746,7 +793,16 @@ struct VaultView: View {
     }
 
     private func reload() {
-        rows = store.shelves()
+        let current = store.shelves()
+        if rows != current {
+            rows = current
+            // Remove retired IDs immediately, even under a debounced search.
+            let live = Set(current.map(\.id))
+            visibleRows.removeAll { !live.contains($0.id) }
+            chosen.formIntersection(live)
+            if chosen.isEmpty && current.isEmpty { isSelecting = false }
+            if let id = route.detailID, !live.contains(id) { route.close() }
+        }
         source = page()
         draft = source.flatMap { page in
             rows.first { $0.url == page.pageURL } ?? store.newShelf(for: page.tabID, url: page.pageURL)
@@ -1345,8 +1401,9 @@ private struct ShelfDetail: View {
     @State private var showSourceInfo = false
     @State private var showManagePage = false
     @State private var showMetadataEditor = false
-    @State private var inspecting: VaultMedia?
-    @State private var inspectingGrid: VaultAsset?
+    @Binding var viewer: VaultRoute.Viewer?
+    var presentedByShortcut = false
+    @State private var confirmedErase: BrowserStore.Shelf?
     @Environment(\.mediaRoutes) private var routes
     @State private var showImportSheet = false
     @State private var showCapture = false
@@ -1469,15 +1526,19 @@ private struct ShelfDetail: View {
         .task { if address.isEmpty { reset() } }
         .onChange(of: jobs.revision) { _ in
             let current = store.shelves()
-            guard let fresh = current.first(where: { $0.id == row.id }) else { dismiss(); return }
+            guard let fresh = current.first(where: { $0.id == row.id }) else {
+                if presentedByShortcut { dismiss() } else { changed() }
+                return
+            }
             targets = current.filter { $0.id != row.id }
+            if let viewer, !fresh.ids.contains(viewer.id) { self.viewer = nil }
+            guard fresh != row else { return }
             if fresh.metadata == row.metadata && fresh.url == row.url {
                 row = fresh
                 selected.formIntersection(fresh.ids)
             } else {
                 problem = .stale
             }
-            changed()
         }
         .sheet(isPresented: $showMetadataEditor) {
             VaultQuickMetadataSheet(
@@ -1488,16 +1549,17 @@ private struct ShelfDetail: View {
                 reload()
             }
         }
-        .sheet(item: $inspecting) { item in
+        .sheet(item: $viewer) { selection in
             NavigationStack {
-                LocalMediaDetail(store: store, row: row, item: item, openSource: openSource)
-                    .toolbar { Button("Xong") { inspecting = nil } }
-            }
-        }
-        .sheet(item: $inspectingGrid) { grid in
-            NavigationStack {
-                CCCLBGridDetail(store: store, grid: grid, openSource: openSource)
-                    .toolbar { Button("Xong") { inspectingGrid = nil } }
+                Group {
+                    switch selection {
+                    case .media(let item):
+                        LocalMediaDetail(store: store, row: row, item: item, openSource: openSource)
+                    case .grid(let grid):
+                        CCCLBGridDetail(store: store, grid: grid, openSource: openSource)
+                    }
+                }
+                .toolbar { Button("Xong") { viewer = nil } }
             }
         }
         .sheet(isPresented: $showCapture) {
@@ -1551,15 +1613,20 @@ private struct ShelfDetail: View {
                 apply(.merge(proposal.target), on: proposal.source)
             }
         }
-        .fullScreenCover(item: $erasingRow) { targetRow in
+        .fullScreenCover(item: $erasingRow, onDismiss: {
+            if let targetRow = confirmedErase {
+                confirmedErase = nil
+                apply(.erase, on: targetRow)
+            }
+        }) { targetRow in
             ResourceEraseConfirmSheet(
                 row: targetRow,
                 isLocked: jobs.activeOwner == targetRow.id,
                 alreadyInDetail: true,
                 onReview: { erasingRow = nil },
                 onConfirm: {
+                    confirmedErase = targetRow
                     erasingRow = nil
-                    apply(.erase, on: targetRow)
                 }
             )
         }
@@ -1712,12 +1779,12 @@ private struct ShelfDetail: View {
                 Button(action: toggle) { tile }
                     .buttonStyle(.plain)
             } else {
-                Button { inspecting = item } label: { tile }
-                .buttonStyle(.plain)
+                Button { viewer = .media(item) } label: { tile.contentShape(Rectangle()) }
+                    .buttonStyle(.plain)
             }
         }
         .contextMenu {
-            Button("Xem và xuất") { inspecting = item }
+            Button("Xem và xuất") { viewer = .media(item) }
             Button("Chuyển đến trang khác…") {
                 selected = [item.id]
                 pickerMode = .move
@@ -1758,12 +1825,12 @@ private struct ShelfDetail: View {
                 Button(action: toggle) { tile }
                     .buttonStyle(.plain)
             } else {
-                Button { inspectingGrid = grid } label: { tile }
-                .buttonStyle(.plain)
+                Button { viewer = .grid(grid) } label: { tile.contentShape(Rectangle()) }
+                    .buttonStyle(.plain)
             }
         }
         .contextMenu {
-            Button("Xem và xuất") { inspectingGrid = grid }
+            Button("Xem và xuất") { viewer = .grid(grid) }
             Button("Chuyển đến trang khác…") {
                 selected = [grid.id]
                 pickerMode = .move
@@ -1989,9 +2056,14 @@ private struct ShelfDetail: View {
 
     private func reload() {
         changed()
-        guard let fresh = store.shelves().first(where: { $0.id == row.id }) else { dismiss(); return }
+        guard let fresh = store.shelves().first(where: { $0.id == row.id }) else {
+            if presentedByShortcut { dismiss() }
+            return
+        }
+        targets = store.shelves().filter { $0.id != row.id }
+        if row.url != fresh.url { address = fresh.url.rawValue }
         row = fresh
-        reset()
+        selected.formIntersection(fresh.ids)
     }
 
     private func apply(_ change: BrowserStore.ShelfAction, on targetRow: BrowserStore.Shelf? = nil) {
@@ -2000,6 +2072,7 @@ private struct ShelfDetail: View {
         problem = nil
         store.changeShelf(snapshot, change) { result in
             busy = false
+            if case .success = result { jobs.revision += 1 }
             if case .failure(let error) = result {
                 problem = error
                 if error == .invalid { return }
@@ -2140,10 +2213,14 @@ struct VaultImage: View {
         let key = Key(assetID: asset.id, maxDimension: maxDimension)
         ZStack {
             if let (loadedKey, image) = loaded, loadedKey == key {
-                Image(uiImage: image).resizable().scaledToFit()
+                let picture = Image(uiImage: image).resizable().scaledToFit()
                     .accessibilityLabel("Ảnh lưới khung hình video")
-                    .onTapGesture { if maxDimension >= 4096 { zoom = true } }
-                    .fullScreenCover(isPresented: $zoom) { ZoomPhoto(image: image) }
+                if maxDimension >= 4096 {
+                    picture.onTapGesture { zoom = true }
+                        .fullScreenCover(isPresented: $zoom) { ZoomPhoto(image: image) }
+                } else {
+                    picture.allowsHitTesting(false)
+                }
             } else if let (failedKey, error) = failed, failedKey == key {
                 if maxDimension > 192 {
                     Label(error.message, systemImage: "exclamationmark.triangle")
@@ -2245,6 +2322,7 @@ private actor VaultImageDecoder {
 // catalog snapshot for compare-and-swap, even if the tab later navigates.
 final class ShelfShortcut: ObservableObject {
     @Published var deleting: BrowserStore.Shelf?
+    var pendingReview: ResourceID?
     @Published var reviewing: BrowserStore.Shelf?
     @Published var error: String?
 
@@ -2269,6 +2347,8 @@ struct ShelfShortcutPresenter: ViewModifier {
     let store: BrowserStore
     @ObservedObject private var jobs = VaultJobs.shared
 
+    @State private var viewer: VaultRoute.Viewer?
+
     init(action: ShelfShortcut, store: BrowserStore) {
         self.action = action
         self.store = store
@@ -2276,19 +2356,25 @@ struct ShelfShortcutPresenter: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .fullScreenCover(item: $action.deleting) { row in
+            .fullScreenCover(item: $action.deleting, onDismiss: {
+                if let id = action.pendingReview {
+                    action.pendingReview = nil
+                    action.reviewing = store.shelves().first { $0.id == id }
+                }
+            }) { row in
                 ResourceEraseConfirmSheet(
                     row: row,
                     isLocked: jobs.activeOwner == row.id,
                     alreadyInDetail: false,
                     onReview: {
                         action.deleting = nil
-                        action.reviewing = row
+                        action.pendingReview = row.id
                     },
                     onConfirm: {
                         action.deleting = nil
                         store.changeShelf(row, .erase) { result in
                             if case .failure(let error) = result { action.error = error.message }
+                            jobs.revision += 1
                         }
                     }
                 )
@@ -2296,12 +2382,12 @@ struct ShelfShortcutPresenter: ViewModifier {
             .alert("Kho", isPresented: Binding(get: { action.error != nil }, set: { if !$0 { action.error = nil } })) {
                 Button("Đóng") {}
             } message: { Text(action.error ?? "") }
-            .sheet(item: $action.reviewing) { row in
+            .sheet(item: $action.reviewing, onDismiss: { viewer = nil }) { row in
                 NavigationStack {
                     ShelfDetail(store: store, row: row, discovery: nil, canScan: { false },
                                 openSource: { url in
                                     if store.openVaultSource(url) { action.reviewing = nil }
-                                }, changed: {})
+                                }, changed: {}, viewer: $viewer, presentedByShortcut: true)
                         .toolbar { Button("Xong") { action.reviewing = nil } }
                 }
             }
