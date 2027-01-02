@@ -23,6 +23,16 @@ test "$(xcrun --sdk iphoneos --show-sdk-version)" = 18.5
 xcrun swiftc --version | tee "$BITRISE_DEPLOY_DIR/swift-version"
 grep -E '^Apple Swift version 6\.1\.2 ' "$BITRISE_DEPLOY_DIR/swift-version"
 printf 'sha=%s\ntree=%s\nparent=%s\n' "$MINICC_EXPECTED_SHA" "$TREE" "$PARENT" > "$BITRISE_DEPLOY_DIR/provenance.txt"
+echo '=== BUILD TOOL PREFLIGHT ==='
+if ! command -v xcodegen || ! xcodegen --version | grep -Fq '2.44.1'; then
+  curl --fail --silent --show-error --location https://github.com/yonaskolb/XcodeGen/releases/download/2.44.1/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip"
+  unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+  export PATH="$RUNNER_TEMP/xcodegen/bin:$PATH"
+fi
+hash -r
+xcodegen --version | tee "$BITRISE_DEPLOY_DIR/xcodegen-version"
+grep -F '2.44.1' "$BITRISE_DEPLOY_DIR/xcodegen-version"
+command -v ffmpeg
 echo "=== JS REGRESSIONS ==="
 bash Tests/HostedGateRegression.sh
 for f in Tests/*.js; do echo "TEST $f"; node "$f"; done
@@ -64,13 +74,6 @@ swiftc -O MiniBrowserCC/CCCLBJob.swift MiniBrowserCC/CCCLBImage.swift Tests/CCCL
 swiftc -O MiniBrowserCC/ImageLibrary.swift Tests/AlbumRegression.swift -o "$RUNNER_TEMP/album-tests"
 "$RUNNER_TEMP/album-tests" | tee "$BITRISE_DEPLOY_DIR/album.log"
 echo "=== APPLE HOSTED QA ==="
-if ! command -v xcodegen; then
-  curl --fail --silent --show-error --location https://github.com/yonaskolb/XcodeGen/releases/download/2.44.1/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip"
-  unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
-  export PATH="$RUNNER_TEMP/xcodegen/bin:$PATH"
-fi
-xcodegen --version | grep -F '2.44.1'
-command -v ffmpeg
 FIXTURES="$RUNNER_TEMP/media-fixtures"; mkdir -p "$FIXTURES"
 curl --fail --silent --show-error --location https://raw.githubusercontent.com/mdn/interactive-examples/13024db581b08fae11a0ca229497198b9b0534e7/live-examples/media/cc0-videos/flower.mp4 -o "$FIXTURES/flower.mp4"
 test "$(shasum -a 256 "$FIXTURES/flower.mp4" | awk '{print $1}')" = 0cd83d944a6ca7822b4a8306cecc60a36e859b041f6702c6a1ad9ead78924451
