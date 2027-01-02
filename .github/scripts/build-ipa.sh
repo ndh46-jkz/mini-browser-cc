@@ -3,7 +3,7 @@ set -euo pipefail
 
 flags=(
   -project MiniBrowserCC.xcodeproj -scheme MiniBrowserCC -configuration Release
-  -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build
+  LAB_SOURCE_SHA="$GITHUB_SHA" -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build
   ARCHS=arm64 ONLY_ACTIVE_ARCH=NO DEBUG_INFORMATION_FORMAT=dwarf
   ENABLE_BITCODE=NO COMPILER_INDEX_STORE_ENABLE=NO SWIFT_COMPILATION_MODE=singlefile
   SWIFT_OPTIMIZATION_LEVEL=-O CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO

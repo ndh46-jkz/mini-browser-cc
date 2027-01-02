@@ -60,7 +60,8 @@ def validate(directory, sha):
         require(archive.testzip() is None, "Corrupt IPA")
         app = "Payload/MiniBrowserCC.app/"
         info = plistlib.loads(archive.read(app + "Info.plist"))
-        require(info["CFBundleIdentifier"] == "local.minibrowser.cc"
+        expected_bundle = "local.minibrowser.cc.astra2" if manifest["version"].startswith("2.") else "local.minibrowser.cc"
+        require(info["CFBundleIdentifier"] == expected_bundle
                 and info["MinimumOSVersion"] == "16.0"
                 and info["CFBundleShortVersionString"] == manifest["version"]
                 and info["CFBundleVersion"] == manifest["build"]

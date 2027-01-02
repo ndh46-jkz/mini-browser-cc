@@ -80,152 +80,21 @@ jobs:
           xcrun swiftc --version | tee "$RUNNER_TEMP/swift-version"
           grep -E '^Apple Swift version 6\.1\.2 ' "$RUNNER_TEMP/swift-version"
           xcrun swiftc --version
-      - name: Test callback lifetimes and Keychain status handling
-        run: |
-          swiftc -O MiniBrowserCC/CallbackEpoch.swift Tests/CallbackEpochRegression.swift -o "$RUNNER_TEMP/callback-tests"
-          "$RUNNER_TEMP/callback-tests"
-          swiftc -O MiniBrowserCC/KeychainStore.swift Tests/KeychainRegression.swift -o "$RUNNER_TEMP/keychain-tests"
-          "$RUNNER_TEMP/keychain-tests"
-
-      - name: Test extension origin grants
-        run: |
-          swiftc -O MiniBrowserCC/ExtensionOrigin.swift Tests/ExtensionTrustRegression.swift -o "$RUNNER_TEMP/extension-trust-tests"
-          "$RUNNER_TEMP/extension-trust-tests"
-
-      - name: Test browser state
-        run: |
-          swiftc -O MiniBrowserCC/Diagnostics.swift MiniBrowserCC/Models.swift MiniBrowserCC/VaultStorage.swift MiniBrowserCC/DataBackup.swift MiniBrowserCC/CCCLBImage.swift Tests/StateRegression.swift -o "$RUNNER_TEMP/state-tests"
-          "$RUNNER_TEMP/state-tests" "$RUNNER_TEMP/state.json"
-
-      - name: Test Personal Tools workspace
-        run: |
-          swiftc -O MiniBrowserCC/Diagnostics.swift MiniBrowserCC/Models.swift MiniBrowserCC/VaultStorage.swift MiniBrowserCC/DataBackup.swift MiniBrowserCC/CCCLBImage.swift MiniBrowserCC/PersonalToolsWorkspace.swift MiniBrowserCC/MediaDiscovery.swift Tests/PersonalToolsRegression.swift -o "$RUNNER_TEMP/personal-tools-tests"
-          "$RUNNER_TEMP/personal-tools-tests"
-          node Tests/PersonalToolsRoutingRegression.js
-
-      - name: Test CCCLB lifecycle, discovery and capture
-        run: |
-          swiftc -O MiniBrowserCC/CCCLBJob.swift MiniBrowserCC/CCCLBImage.swift Tests/CCCLBLifecycleRegression.swift -o "$RUNNER_TEMP/ccclb-tests"
-          "$RUNNER_TEMP/ccclb-tests"
-          node Tests/CCCLBRegression.js
-
-      - name: Test Vault transaction and recovery
-        run: |
-          swiftc -O MiniBrowserCC/Diagnostics.swift MiniBrowserCC/Models.swift MiniBrowserCC/VaultStorage.swift MiniBrowserCC/DataBackup.swift MiniBrowserCC/CCCLBImage.swift Tests/VaultRegression.swift -o "$RUNNER_TEMP/vault-tests"
-          "$RUNNER_TEMP/vault-tests" "$RUNNER_TEMP/vault-fixtures"
-
-      - name: Check out exact Phase 02 rollback reader
-        uses: actions/checkout@v5
-        with:
-          ref: 039cc7bca72cb424140c07389724869e1fe3fe67
-          path: phase02
-          persist-credentials: false
-          sparse-checkout: MiniBrowserCC
-
-      - name: Check out exact Phase 03 rollback reader
-        uses: actions/checkout@v5
-        with:
-          ref: d39bc497c2001bfc4579fe8d082a4510ac2bba76
-          path: phase03
-          persist-credentials: false
-          sparse-checkout: MiniBrowserCC
-
-      - name: Verify older Resource and Catalog readers
-        run: |
-          mkdir -p "$RUNNER_TEMP/resource-fixtures" "$RUNNER_TEMP/catalog-fixtures"
-          "$RUNNER_TEMP/state-tests" --resource-fixtures "$RUNNER_TEMP/resource-fixtures"
-          "$RUNNER_TEMP/state-tests" --catalog-fixtures "$RUNNER_TEMP/catalog-fixtures"
-          swiftc -O phase02/MiniBrowserCC/{Diagnostics,Models}.swift Tests/ResourceRollbackReader.swift -o "$RUNNER_TEMP/resource-rollback"
-          "$RUNNER_TEMP/resource-rollback" "$RUNNER_TEMP/resource-fixtures"
-          swiftc -O phase03/MiniBrowserCC/{Diagnostics,Models}.swift Tests/CatalogRollbackReader.swift -o "$RUNNER_TEMP/catalog-rollback"
-          "$RUNNER_TEMP/catalog-rollback" "$RUNNER_TEMP/catalog-fixtures"
-
-      - name: Check out exact Phase 06 Vault rollback reader
-        uses: actions/checkout@v5
-        with:
-          ref: 0edb701e639c6728947821ccc4b165752a0bd22c
-          path: phase06
-          persist-credentials: false
-          sparse-checkout: MiniBrowserCC
-
-      - name: Verify Phase 06 rejects Vault primary and fallback
-        run: |
-          swiftc -O phase06/MiniBrowserCC/Diagnostics.swift phase06/MiniBrowserCC/Models.swift Tests/VaultRollbackReader.swift -o "$RUNNER_TEMP/vault-rollback"
-          "$RUNNER_TEMP/vault-rollback" "$RUNNER_TEMP/vault-fixtures"
-
-      - name: Check out rejected Phase 07 v4 rollback reader
-        uses: actions/checkout@v5
-        with:
-          ref: 89947e4d787bc8ce6e3feba3246088e0dca47b91
-          path: phase07-v4
-          persist-credentials: false
-          sparse-checkout: MiniBrowserCC
-
-      - name: Verify Phase 07 v4 rejects Vault v5 primary and fallback
-        run: |
-          swiftc -O phase07-v4/MiniBrowserCC/{Diagnostics,Models,VaultStorage,CCCLBImage}.swift Tests/VaultRollbackReader.swift -o "$RUNNER_TEMP/v4-rollback"
-          "$RUNNER_TEMP/v4-rollback" "$RUNNER_TEMP/vault-fixtures"
-
-      - name: Check out exact final Phase 07 v5 reader
-        uses: actions/checkout@v5
-        with:
-          ref: 04c86d5b718ac8375241cbdc2fb41a72cdb329b7
-          path: phase07-final
-          persist-credentials: false
-          sparse-checkout: MiniBrowserCC
-
-      - name: Verify final Phase 07 reader reads portable P08 state and MCV2
-        run: |
-          swiftc -O phase07-final/MiniBrowserCC/{Diagnostics,Models,VaultStorage,CCCLBImage}.swift Tests/Phase07Reader.swift -o "$RUNNER_TEMP/v5-reader"
-          "$RUNNER_TEMP/v5-reader" "$RUNNER_TEMP/vault-fixtures"
-
-      - name: Check out exact MiniCC 1.4.0.5 writer and reader
-        uses: actions/checkout@v5
-        with:
-          ref: 52880ce476f9cbdc13f93ad5c892d56b26d7aba2
-          path: stable-1405
-          persist-credentials: false
-          sparse-checkout: MiniBrowserCC
-
-      - name: Verify historical writer migration, downgrade and portable MCV2 decoder
-        run: |
-          swiftc -O stable-1405/MiniBrowserCC/{Models,Diagnostics}.swift Tests/Historical1405.swift -o "$RUNNER_TEMP/stable-1405"
-          "$RUNNER_TEMP/stable-1405" fixture "$RUNNER_TEMP/historical"
-          "$RUNNER_TEMP/vault-tests" --historical "$RUNNER_TEMP/historical"
-          "$RUNNER_TEMP/stable-1405" downgrade "$RUNNER_TEMP/downgrade" "$RUNNER_TEMP/vault-fixtures/v5.json"
-          python3 Tools/decode_mcv2.py "$RUNNER_TEMP/vault-fixtures/portable.mcv" "$RUNNER_TEMP/decoded.jpg"
-          cmp "$RUNNER_TEMP/decoded.jpg" "$RUNNER_TEMP/vault-fixtures/expected.jpg"
-          if python3 Tools/decode_mcv2.py "$RUNNER_TEMP/vault-fixtures/portable.mcv" "$RUNNER_TEMP/decoded.jpg"; then exit 1; fi
-
-      - name: Test diagnostics bounds and WebView scripts
-        run: |
-          swiftc -O MiniBrowserCC/Diagnostics.swift Tests/DiagnosticsRegression.swift -o "$RUNNER_TEMP/diagnostics-tests"
-          "$RUNNER_TEMP/diagnostics-tests"
-          node Tests/MediaScriptRegression.js
-          node Tests/ImageGestureRegression.js
-
-      - name: Check out v0.3.5 for rollback test
-        uses: actions/checkout@v5
-        with:
-          ref: 2cc94aeb29e7c99eaa5f15d6655a589b2b309ae9
-          path: baseline
-          persist-credentials: false
-          sparse-checkout: MiniBrowserCC
-
-      - name: Verify saved state with v0.3.5 decoder
-        run: |
-          cat baseline/MiniBrowserCC/Models.swift Tests/LegacySnapshotReader.swift > "$RUNNER_TEMP/Legacy.swift"
-          swiftc -parse-as-library "$RUNNER_TEMP/Legacy.swift" baseline/MiniBrowserCC/BrowserStore+Branch.swift -o "$RUNNER_TEMP/read-state"
-          "$RUNNER_TEMP/read-state" "$RUNNER_TEMP/state.json"
-
       - name: Install XcodeGen 2.44.1
         run: |
           curl --fail --silent --show-error --location https://github.com/yonaskolb/XcodeGen/releases/download/2.44.1/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip"
           unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
           sudo "$RUNNER_TEMP/xcodegen/install.sh"
 
-      - name: Generate Xcode project
-        run: xcodegen generate
+      - name: Run affected native and hosted Viewer regressions
+        run: bash .github/scripts/qa-2x.sh
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: MiniBrowserCC-qa-${{ github.run_attempt }}
+          path: qa-evidence/
+          if-no-files-found: warn
 
       - name: Build and record unsigned IPA
         run: bash .github/scripts/build-ipa.sh
