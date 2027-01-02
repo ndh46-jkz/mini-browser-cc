@@ -1226,36 +1226,49 @@ private struct AlbumPager: View {
         pictures.first(where: { $0.mediaID == current })
     }
 
+    private var pages: some View {
+        TabView(selection: $current) {
+            ForEach(pictures, id: \.mediaID) { picture in
+                Group {
+                    if current == picture.mediaID {
+                        ZoomFile(url: root.appendingPathComponent(picture.id.uuidString))
+                    } else {
+                        Color.black
+                    }
+                }
+                .tag(picture.mediaID)
+            }
+        }
+        .tabViewStyle(.page(indexDisplayMode: .never))
+        .ignoresSafeArea()
+    }
+
+    private func caption(_ pic: ImageLibrary.Picture) -> String {
+        let sizeText = ByteCountFormatter.string(fromByteCount: Int64(pic.bytes), countStyle: .file)
+        let original = pic.originalBytes.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) }
+        let history = pic.compressionReason.flatMap { VaultMedia.Compression(rawValue: $0)?.label }
+        let prefix = original.map { $0 + " → " } ?? ""
+        let suffix = history.map { " · " + $0 } ?? ""
+        return "\(currentIndex + 1)/\(pictures.count) · \(prefix)\(sizeText)\(suffix)"
+    }
+
+    private func captionView(_ pic: ImageLibrary.Picture) -> some View {
+        Text(caption(pic))
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.black.opacity(0.6))
+            .clipShape(Capsule())
+            .padding()
+    }
+
     var body: some View {
         ZStack(alignment: .topLeading) {
             Color.black.ignoresSafeArea()
-            TabView(selection: $current) {
-                ForEach(pictures, id: \.mediaID) { picture in
-                    Group {
-                        if current == picture.mediaID {
-                            ZoomFile(url: root.appendingPathComponent(picture.id.uuidString))
-                        } else {
-                            Color.black
-                        }
-                    }
-                    .tag(picture.mediaID)
-                }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            .ignoresSafeArea()
-
+            pages
             if let pic = currentPicture {
-                let sizeText = ByteCountFormatter.string(fromByteCount: Int64(pic.bytes), countStyle: .file)
-                let original = pic.originalBytes.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) }
-                let history = pic.compressionReason.flatMap { VaultMedia.Compression(rawValue: $0)?.label }
-                Text("\(currentIndex + 1)/\(pictures.count) · " + (original.map { $0 + " → " } ?? "") + sizeText + (history.map { " · " + $0 } ?? ""))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.black.opacity(0.6))
-                    .clipShape(Capsule())
-                    .padding()
+                captionView(pic)
             }
         }
     }
