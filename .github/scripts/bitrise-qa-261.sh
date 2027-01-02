@@ -8,7 +8,7 @@ PARENT=5f39c8f473318ed7e40ec5c6174bac94c53c7ccf
 cd "$BITRISE_SOURCE_DIR"
 test "$(git rev-parse HEAD)" = "$MINICC_EXPECTED_SHA"
 test "$(git rev-parse HEAD^{tree})" = "$TREE"
-test "$(git rev-parse HEAD^)" = "$PARENT"
+test "$(git cat-file -p HEAD | awk '$1=="parent" {print $2; exit}')" = "$PARENT"
 test -z "$(git status --porcelain --untracked-files=no)"
 mkdir -p "$BITRISE_DEPLOY_DIR"
 export RUNNER_TEMP="$(mktemp -d)"
